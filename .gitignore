@@ -1,4 +1,4 @@
-/cliswap
+/subdub
 *.test
 *.out
 coverage.txt

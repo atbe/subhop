@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/store"
 )
 
 const (
@@ -51,7 +51,7 @@ type TokenFile struct {
 	WriterID         string     `json:"writer_id,omitempty"`
 }
 
-// SnapshotEnvelope wraps TokenFile inside the cliswap vault so stable SlotID
+// SnapshotEnvelope wraps TokenFile inside the subdub vault so stable SlotID
 // and monotonic Generation survive refresh-token rotations without leaking extra
 // fields into agy's live credential file.
 type SnapshotEnvelope struct {

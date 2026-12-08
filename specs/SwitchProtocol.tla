@@ -1,7 +1,7 @@
 ---- MODULE SwitchProtocol ----
 EXTENDS Naturals, FiniteSets
 
-\* Formal model of cliswap's concurrent credential switching, single-use refresh
+\* Formal model of subdub's concurrent credential switching, single-use refresh
 \* token rotation with durable refresh-intent recovery, fingerprint-bound outgoing
 \* credential classification, crash-safe journaled two-phase writes with
 \* generation-reconciling rollback, and serialized stale-lock takeover.

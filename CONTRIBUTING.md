@@ -1,6 +1,6 @@
-# Contributing to cliswap
+# Contributing to subdub
 
-Thanks for contributing to `cliswap`! This project stays **zero external Go dependencies** (Go 1.24 standard library only) and prioritizes credential safety, atomic state transitions, and crisp CLI ergonomics.
+Thanks for contributing to `subdub`! This project stays **zero external Go dependencies** (Go 1.24 standard library only) and prioritizes credential safety, atomic state transitions, and crisp CLI ergonomics.
 
 ## Local Setup
 

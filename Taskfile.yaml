@@ -1,7 +1,7 @@
 version: "3"
 
 vars:
-  BIN_NAME: cliswap
+  BIN_NAME: subdub
   INSTALL_DIR: '{{.INSTALL_DIR | default (printf "%s/.local/bin" .HOME)}}'
   VERSION:
     sh: git describe --tags --exact-match 2>/dev/null || echo "dev"
@@ -57,10 +57,10 @@ tasks:
     env:
       CGO_ENABLED: "1"
     cmds:
-      - go test -race -count=1 -coverprofile=/tmp/cliswap.cover ./internal/...
-      - go tool cover -func=/tmp/cliswap.cover | tail -n 20
+      - go test -race -count=1 -coverprofile=/tmp/subdub.cover ./internal/...
+      - go tool cover -func=/tmp/subdub.cover | tail -n 20
       - |
-        pct=$(go tool cover -func=/tmp/cliswap.cover | awk '/^total:/ {gsub("%","",$3); print $3}')
+        pct=$(go tool cover -func=/tmp/subdub.cover | awk '/^total:/ {gsub("%","",$3); print $3}')
         echo "Total coverage: ${pct}%"
         awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
 
@@ -98,12 +98,12 @@ tasks:
         $EVERYSTATE -config specs/SwitchProtocol.cfg specs/SwitchProtocol.tla
 
   build:
-    desc: Build cliswap for the current platform
+    desc: Build subdub for the current platform
     cmds:
       - go build -trimpath -ldflags="-s -w -X main.Version={{.VERSION}}" -o "{{.BIN_NAME}}" .
 
   install:
-    desc: Build and atomically install cliswap into INSTALL_DIR (~/.local/bin)
+    desc: Build and atomically install subdub into INSTALL_DIR (~/.local/bin)
     cmds:
       - mkdir -p "{{.INSTALL_DIR}}"
       - go build -trimpath -ldflags="-s -w -X main.Version={{.VERSION}}" -o "{{.INSTALL_DIR}}/{{.BIN_NAME}}.new" .
@@ -111,14 +111,14 @@ tasks:
       - '"{{.INSTALL_DIR}}/{{.BIN_NAME}}" version --verbose'
 
   cross:
-    desc: Cross-compile cliswap for linux/darwin amd64/arm64
+    desc: Cross-compile subdub for linux/darwin amd64/arm64
     cmds:
       - |
         for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
           os="${target%/*}"
           arch="${target#*/}"
           echo "Building ${os}/${arch}..."
-          CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/cliswap-${os}-${arch}" .
+          CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/subdub-${os}-${arch}" .
         done
 
   dist:
@@ -134,18 +134,18 @@ tasks:
           CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
             -trimpath \
             -ldflags="-s -w -X main.Version={{.VERSION}}" \
-            -o "${stage}/cliswap" .
+            -o "${stage}/subdub" .
           cp LICENSE README.md "$stage/"
-          tar -C "$stage" -czf "dist/cliswap_{{.VERSION}}_${os}_${arch}.tar.gz" cliswap LICENSE README.md
+          tar -C "$stage" -czf "dist/subdub_{{.VERSION}}_${os}_${arch}.tar.gz" subdub LICENSE README.md
           rm -rf "$stage"
         done
-        (cd dist && sha256sum cliswap_*.tar.gz > checksums.txt)
+        (cd dist && sha256sum subdub_*.tar.gz > checksums.txt)
         cat dist/checksums.txt
 
   clean:
     desc: Remove local build artifacts
     cmds:
-      - rm -rf dist "{{.BIN_NAME}}" /tmp/cliswap.cover /tmp/cliswap-linux-amd64 /tmp/cliswap-linux-arm64 /tmp/cliswap-darwin-amd64 /tmp/cliswap-darwin-arm64
+      - rm -rf dist "{{.BIN_NAME}}" /tmp/subdub.cover /tmp/subdub-linux-amd64 /tmp/subdub-linux-arm64 /tmp/subdub-darwin-amd64 /tmp/subdub-darwin-arm64
 
   check:
     desc: Full local verification gate (fmt, lint, vet, race tests, cover, cross-compile, TLA+ model)

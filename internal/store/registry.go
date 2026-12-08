@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
+	"github.com/atbe/subdub/internal/config"
 )
 
 const (

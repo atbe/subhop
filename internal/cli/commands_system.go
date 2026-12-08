@@ -9,10 +9,10 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/atbe/cliswap/internal/config"
-	"github.com/atbe/cliswap/internal/lock"
-	"github.com/atbe/cliswap/internal/provider"
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/config"
+	"github.com/atbe/subdub/internal/lock"
+	"github.com/atbe/subdub/internal/provider"
+	"github.com/atbe/subdub/internal/store"
 )
 
 func (a *App) cmdInit(ctx context.Context, g GlobalFlags, args []string) int {
@@ -125,14 +125,14 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 			Name:        "vault.dir",
 			Status:      "warn",
 			Detail:      fmt.Sprintf("%s does not exist yet", a.Paths.DataDir),
-			Remediation: "cliswap init",
+			Remediation: "subdub init",
 		})
 	} else if info.Mode()&os.ModeSymlink != 0 {
 		checks = append(checks, provider.DoctorCheck{
 			Name:        "vault.dir",
 			Status:      "fail",
 			Detail:      fmt.Sprintf("%s is a symlink", a.Paths.DataDir),
-			Remediation: "Replace CLISWAP_HOME with a regular private directory (chmod 0700)",
+			Remediation: "Replace SUBDUB_HOME with a regular private directory (chmod 0700)",
 		})
 	} else if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		checks = append(checks, provider.DoctorCheck{
@@ -175,7 +175,7 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 				Name:        item.name,
 				Status:      "fail",
 				Detail:      fmt.Sprintf("%s is not a regular file", item.path),
-				Remediation: fmt.Sprintf("Remove symlink/special file at %q and run 'cliswap rebuild'", item.path),
+				Remediation: fmt.Sprintf("Remove symlink/special file at %q and run 'subdub rebuild'", item.path),
 			})
 			continue
 		}
@@ -203,7 +203,7 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 				Name:        "vault.journal",
 				Status:      "fail",
 				Detail:      "corrupt journal file: " + ScrubError(err),
-				Remediation: "Inspect backups with 'cliswap backup list' then run 'cliswap rebuild'",
+				Remediation: "Inspect backups with 'subdub backup list' then run 'subdub rebuild'",
 			})
 		} else {
 			matched := 0
@@ -220,7 +220,7 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 					Name:        checkName,
 					Status:      "warn",
 					Detail:      fmt.Sprintf("pending switch journal for %s (phase=%s, target=%s)", j.Provider, j.Phase, j.TargetID),
-					Remediation: "cliswap rebuild --recover-journal",
+					Remediation: "subdub rebuild --recover-journal",
 				})
 			}
 			if matched == 0 {
@@ -243,7 +243,7 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 				Name:        "vault.registry.parse",
 				Status:      "fail",
 				Detail:      ScrubError(err),
-				Remediation: "cliswap rebuild",
+				Remediation: "subdub rebuild",
 			})
 			reg = store.NewRegistry()
 		}
@@ -269,7 +269,7 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 						Name:        fmt.Sprintf("vault.refresh_intent.%s.%s", p.Name(), acct.ID),
 						Status:      "warn",
 						Detail:      fmt.Sprintf("unresolved refresh intent since %s", intent.StartedAt.Format("2006-01-02T15:04:05Z")),
-						Remediation: fmt.Sprintf("Re-authenticate %s account %s: cliswap login --provider %s", p.Name(), accountDisplayName(acct.Alias, acct.Email, acct.ID), p.Name()),
+						Remediation: fmt.Sprintf("Re-authenticate %s account %s: subdub login --provider %s", p.Name(), accountDisplayName(acct.Alias, acct.Email, acct.ID), p.Name()),
 					})
 				}
 			}
@@ -427,7 +427,7 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 		outPath = strings.TrimSpace(fs.Arg(0))
 	}
 	if outPath == "" {
-		return a.fail(g, 2, errors.New("output path required (usage: cliswap export -o <file> [--passphrase-file <path> | --passphrase-stdin])"))
+		return a.fail(g, 2, errors.New("output path required (usage: subdub export -o <file> [--passphrase-file <path> | --passphrase-stdin])"))
 	}
 
 	passphrase, err := ReadPassphrase(a.Stdin, a.Stderr, *passFile, *passStdin, a.Getenv, a.IsTTY(), true)
@@ -445,7 +445,7 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 		return a.fail(g, 1, err)
 	}
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{"ok": true, "path": outPath, "format": "cliswap-export:v1"})
+		return writeJSON(a.Stdout, map[string]any{"ok": true, "path": outPath, "format": "subdub-export:v1"})
 	}
 	if !g.Quiet {
 		_, _ = fmt.Fprintf(a.Stdout, "Exported encrypted archive to %s\n", outPath)
@@ -478,7 +478,7 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 		inPath = strings.TrimSpace(fs.Arg(0))
 	}
 	if inPath == "" {
-		return a.fail(g, 2, errors.New("input archive path required (usage: cliswap import <file> [--purge --yes])"))
+		return a.fail(g, 2, errors.New("input archive path required (usage: subdub import <file> [--purge --yes])"))
 	}
 
 	if *purge {
@@ -627,7 +627,7 @@ func (a *App) cmdRestore(ctx context.Context, g GlobalFlags, args []string) int 
 		relPath = backups[0]
 	}
 	if relPath == "" {
-		return a.fail(g, 2, errors.New("backup path or --latest is required (run 'cliswap backup list')"))
+		return a.fail(g, 2, errors.New("backup path or --latest is required (run 'subdub backup list')"))
 	}
 	if !strings.HasPrefix(relPath, "backups"+string(os.PathSeparator)) && !strings.HasPrefix(relPath, "backups/") {
 		relPath = filepath.Join("backups", relPath)
@@ -689,7 +689,7 @@ func (a *App) cmdRestore(ctx context.Context, g GlobalFlags, args []string) int 
 	if g.JSON {
 		return writeJSON(a.Stdout, map[string]any{"ok": true, "restored": true, "backup": relPath, "account": rec})
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "Restored %s account %s from %s (run 'cliswap use %s %s' to activate)\n",
+	_, _ = fmt.Fprintf(a.Stdout, "Restored %s account %s from %s (run 'subdub use %s %s' to activate)\n",
 		p.Name(), accountDisplayName(rec.Alias, rec.Email, rec.ID), relPath, p.Name(), rec.ID)
 	return 0
 }

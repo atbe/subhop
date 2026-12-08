@@ -1,6 +1,6 @@
-# cliswap Contributor & Agent Instructions
+# subdub Contributor & Agent Instructions
 
-`cliswap` is a zero-dependency Go 1.24 single-binary CLI for safely managing and switching local accounts across Claude Code (`claude`) and Antigravity (`agy`).
+`subdub` is a zero-dependency Go 1.24 single-binary CLI for safely managing and switching local accounts across Claude Code (`claude`) and Antigravity (`agy`).
 
 ## Architecture & Source Layout
 

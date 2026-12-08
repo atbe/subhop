@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
-	"github.com/atbe/cliswap/internal/provider"
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/config"
+	"github.com/atbe/subdub/internal/provider"
+	"github.com/atbe/subdub/internal/store"
 )
 
 type mockKeyring struct {
@@ -75,12 +75,12 @@ func newTestProvider(t *testing.T, kr Keyring) (*Provider, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
-	dataDir := filepath.Join(tmp, "cliswap")
+	dataDir := filepath.Join(tmp, "subdub")
 	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLISWAP_AGY_TOKEN_FILE", "")
-	t.Setenv("CLISWAP_AGY_STORAGE", "")
+	t.Setenv("SUBDUB_AGY_TOKEN_FILE", "")
+	t.Setenv("SUBDUB_AGY_STORAGE", "")
 	paths := config.ResolvePathsFor(home, dataDir)
 	settings := config.DefaultSettings()
 	vault, err := store.OpenVault(paths, settings)
@@ -463,22 +463,22 @@ func TestOAuthDiscoveryRefreshAndIsolatedLogin(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Env override discovery for consumer and GCP.
-	t.Setenv("CLISWAP_AGY_CLIENT_ID", "env-consumer-id")
-	t.Setenv("CLISWAP_AGY_CLIENT_SECRET", "env-consumer-sec")
+	t.Setenv("SUBDUB_AGY_CLIENT_ID", "env-consumer-id")
+	t.Setenv("SUBDUB_AGY_CLIENT_SECRET", "env-consumer-sec")
 	oc, err := DiscoverOAuthClient("", AuthMethodConsumer)
 	if err != nil || oc.ClientID != "env-consumer-id" {
 		t.Fatalf("DiscoverOAuthClient env consumer: %+v err=%v", oc, err)
 	}
-	t.Setenv("CLISWAP_AGY_GCP_CLIENT_ID", "env-gcp-id")
-	t.Setenv("CLISWAP_AGY_GCP_CLIENT_SECRET", "env-gcp-sec")
+	t.Setenv("SUBDUB_AGY_GCP_CLIENT_ID", "env-gcp-id")
+	t.Setenv("SUBDUB_AGY_GCP_CLIENT_SECRET", "env-gcp-sec")
 	ocG, err := DiscoverOAuthClient("", AuthMethodGCP)
 	if err != nil || ocG.ClientID != "env-gcp-id" {
 		t.Fatalf("DiscoverOAuthClient env gcp: %+v err=%v", ocG, err)
 	}
 
 	// 2. Binary scan + wrapper script unwrapping using synthetic fingerprint.
-	t.Setenv("CLISWAP_AGY_CLIENT_ID", "")
-	t.Setenv("CLISWAP_AGY_CLIENT_SECRET", "")
+	t.Setenv("SUBDUB_AGY_CLIENT_ID", "")
+	t.Setenv("SUBDUB_AGY_CLIENT_SECRET", "")
 	tmp := t.TempDir()
 	fakeID := "123456789012-synclient1234567890.apps.googleusercontent.com"
 	fakeSec := "GOCSPX-SyntheticTestSecret12345"

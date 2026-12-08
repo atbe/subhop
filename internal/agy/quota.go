@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/subdub/internal/provider"
 )
 
 const (
@@ -143,7 +143,7 @@ func cliUserAgent(authMethod string) string {
 	if authMethod == "" {
 		authMethod = AuthMethodConsumer
 	}
-	return fmt.Sprintf("%s (cliswap; os_type=%s; arch=%s; auth_method=%s)", defaultAgyCLIUserAgent, runtime.GOOS, runtime.GOARCH, authMethod)
+	return fmt.Sprintf("%s (subdub; os_type=%s; arch=%s; auth_method=%s)", defaultAgyCLIUserAgent, runtime.GOOS, runtime.GOARCH, authMethod)
 }
 
 // FetchActiveUsageCLI runs `agy usage --json` locally (zero extra Google API

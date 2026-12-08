@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/store"
 )
 
 func TestNormalizationAndRedactionAndNoSecretFieldInLiveIdentity(t *testing.T) {

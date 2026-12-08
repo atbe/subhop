@@ -1,6 +1,6 @@
 # CLI Reference & Troubleshooting
 
-Complete command, flag, environment variable, and troubleshooting guide for `cliswap`.
+Complete command, flag, environment variable, and troubleshooting guide for `subdub`.
 
 ---
 
@@ -14,49 +14,49 @@ Global flags can be placed before the subcommand (and `--json`, `--no-color`, `-
 | `--no-color` | Disable ANSI colors (also enabled automatically when `NO_COLOR` is set) |
 | `--color` | Force ANSI colors even when stdout is not a TTY |
 | `-q`, `--quiet` | Suppress non-essential status lines |
-| `-v`, `--version` | Print `cliswap` version |
+| `-v`, `--version` | Print `subdub` version |
 | `-h`, `--help` | Show CLI usage and examples |
 
 ---
 
 ## Account Commands
 
-### `cliswap status`
+### `subdub status`
 
 Show the active account per provider, normalized remaining quota headroom, 5h/weekly windows, and any health warnings (pending crash journal, wiped live token, keyring/file drift).
 
 ```sh
-cliswap status
-cliswap status --provider claude
-cliswap status --no-usage --json
+subdub status
+subdub status --provider claude
+subdub status --no-usage --json
 ```
 
 Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
-### `cliswap list` (`ls`)
+### `subdub list` (`ls`)
 
 List all saved accounts with active marker (`*`), 1-based slot number, provider, alias, email/ID, plan/auth mode, 5h & weekly remaining %, reset countdowns, and account status (`ok`, `quarantined`, `disabled`, `stale`).
 
 ```sh
-cliswap list
-cliswap ls --provider agy --json
+subdub list
+subdub ls --provider agy --json
 ```
 
 Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
-### `cliswap use` (`switch`)
+### `subdub use` (`switch`)
 
 Switch the active account for a provider. Targets resolve by exact ID, alias, email, 1-based slot number, unambiguous prefix, or `-` (toggle to the previous account). Switching to the already-active account is an idempotent no-op returning exit `0`.
 
-When run on an interactive terminal without a target, `cliswap use` opens a numbered picker showing normalized quota headroom for every saved account.
+When run on an interactive terminal without a target, `subdub use` opens a numbered picker showing normalized quota headroom for every saved account.
 
 ```sh
-cliswap use                                # interactive TTY picker
-cliswap use claude work                    # switch by provider + alias
-cliswap use personal@example.com           # unambiguous email across providers
-cliswap use claude -                       # toggle back to previous Claude account
-cliswap use agy paygo --dry-run            # preview without writing live files
-cliswap use agy main --sync-desktop --close-desktop --relaunch
+subdub use                                # interactive TTY picker
+subdub use claude work                    # switch by provider + alias
+subdub use personal@example.com           # unambiguous email across providers
+subdub use claude -                       # toggle back to previous Claude account
+subdub use agy paygo --dry-run            # preview without writing live files
+subdub use agy main --sync-desktop --close-desktop --relaunch
 ```
 
 Flags:
@@ -68,25 +68,25 @@ Flags:
 - `--relaunch`: (`agy`) relaunch Desktop after syncing
 - `--json`: structured JSON result
 
-### `cliswap add`
+### `subdub add`
 
 Adopt the currently logged-in `claude` or `agy` CLI session into the encrypted vault without re-authenticating.
 
 ```sh
-cliswap add --provider claude --alias work
-cliswap add --provider agy --alias main --json
+subdub add --provider claude --alias work
+subdub add --provider agy --alias main --json
 ```
 
 Flags: `--provider <claude|agy>`, `--alias <name>`, `--json`.
 
-### `cliswap login`
+### `subdub login`
 
 Authenticate a new account in an isolated environment and store it in the vault.
 
 ```sh
-cliswap login --provider claude --alias personal
-cliswap login --provider agy --alias consumer --method native
-cliswap login --provider agy --gcp --project my-gcp-proj --region us --alias paygo
+subdub login --provider claude --alias personal
+subdub login --provider agy --alias consumer --method native
+subdub login --provider agy --gcp --project my-gcp-proj --region us --alias paygo
 ```
 
 Flags:
@@ -98,35 +98,35 @@ Flags:
 - `--activate`: immediately activate the newly logged-in account
 - `--json`
 
-### `cliswap remove` (`rm`)
+### `subdub remove` (`rm`)
 
 Delete a saved account's vault snapshot, sidecars, and registry record. Does not revoke remote OAuth sessions.
 
 ```sh
-cliswap remove claude old-acct --yes
-cliswap rm agy paygo -y --json
+subdub remove claude old-acct --yes
+subdub rm agy paygo -y --json
 ```
 
 Flags: `--provider <claude|agy>`, `-y`/`--yes` (required in non-TTY mode), `--json`.
 
-### `cliswap alias`
+### `subdub alias`
 
 Assign or update a short alias for an existing account (alphanumeric, `-`, `_`; `-` alone is reserved for previous-account switching).
 
 ```sh
-cliswap alias claude work@example.com work
-cliswap alias agy acct_1a2b3c4d5e main
+subdub alias claude work@example.com work
+subdub alias agy acct_1a2b3c4d5e main
 ```
 
 Flags: `--provider <claude|agy>`, `--json`.
 
-### `cliswap run`
+### `subdub run`
 
 Launch an isolated parallel Claude Code session using a dedicated `CLAUDE_CONFIG_DIR` under `<DataDir>/sessions/claude/<id>/` while preserving your default active session untouched. Forwards all arguments after `--` and returns the child exit code.
 
 ```sh
-cliswap run --provider claude personal -- -p "Summarize this module"
-cliswap run claude work --share-history=false -- --version
+subdub run --provider claude personal -- -p "Summarize this module"
+subdub run claude work --share-history=false -- --version
 ```
 
 Flags: `--provider claude`, `--share-history` (default from `config.json`, `true`).
@@ -135,26 +135,26 @@ Flags: `--provider claude`, `--share-history` (default from `config.json`, `true
 
 ## Quota & Rotation Commands
 
-### `cliswap usage`
+### `subdub usage`
 
 Display normalized remaining quota (`% left`, `0..100`) and reset countdowns. Reads from `usage-cache.json` by default; pass `--refresh` to fetch fresh readings under short-lived leases (`UsageCache`) with AIMD backoff and stale-on-error preservation.
 
 ```sh
-cliswap usage
-cliswap usage --provider agy --refresh
-cliswap usage --refresh --json
+subdub usage
+subdub usage --provider agy --refresh
+subdub usage --refresh --json
 ```
 
 Flags: `--provider <claude|agy>`, `--refresh`, `--json`, `--no-color`, `--color`.
 
-### `cliswap rotate`
+### `subdub rotate`
 
 Select the highest-headroom eligible backup account (skipping disabled, quarantined, stale, and below-minimum accounts) when the active account falls at or below `--threshold` (or unconditionally with `--force`).
 
 ```sh
-cliswap rotate --provider claude --refresh
-cliswap rotate --provider agy --family gemini --min-remaining 20 --dry-run
-cliswap rotate --provider agy --family 3p --force --json
+subdub rotate --provider claude --refresh
+subdub rotate --provider agy --family gemini --min-remaining 20 --dry-run
+subdub rotate --provider agy --family 3p --force --json
 ```
 
 Flags:
@@ -171,82 +171,82 @@ Flags:
 
 ## Vault, Backup & System Commands
 
-### `cliswap init`
+### `subdub init`
 
 One-step onboarding: creates `config.json` (if missing), detects and adopts live `claude` and `agy` sessions, and runs a read-only `doctor` summary.
 
 ```sh
-cliswap init
-cliswap init --dry-run --json
+subdub init
+subdub init --dry-run --json
 ```
 
-### `cliswap doctor`
+### `subdub doctor`
 
 Strictly read-only diagnostic audit covering vault permissions (`0700`/`0600`), symlink safety, pending crash journals, unresolved refresh intents, and provider-specific checks (keyring/file sync, bypass markers, token expiry, Desktop/Hub processes). Prints copy-paste remediation commands next to any `warn` or `fail` check. Exits `0` if no `fail` checks exist, `1` otherwise.
 
 ```sh
-cliswap doctor
-cliswap doctor --provider agy --json
+subdub doctor
+subdub doctor --provider agy --json
 ```
 
-### `cliswap export` & `cliswap import`
+### `subdub export` & `subdub import`
 
-Create and restore portable, authenticated archives (`cliswap-export:v1`, PBKDF2-HMAC-SHA256 600,000 iterations + AAD-bound AES-256-GCM). Passphrases are never accepted on the command line (`argv`).
+Create and restore portable, authenticated archives (`subdub-export:v1`, PBKDF2-HMAC-SHA256 600,000 iterations + AAD-bound AES-256-GCM). Passphrases are never accepted on the command line (`argv`).
 
 ```sh
 # Export using a 0600 passphrase file or stdin
-cliswap export -o accounts.cliswap --passphrase-file ~/.cliswap-pass
-cat ~/.cliswap-pass | cliswap export -o accounts.cliswap --passphrase-stdin
+subdub export -o accounts.subdub --passphrase-file ~/.subdub-pass
+cat ~/.subdub-pass | subdub export -o accounts.subdub --passphrase-stdin
 
 # Import (merge by default, or --purge to replace all existing accounts)
-CLISWAP_EXPORT_PASSPHRASE="..." cliswap import accounts.cliswap
-cliswap import accounts.cliswap --purge --yes --passphrase-file ~/.cliswap-pass
+SUBDUB_EXPORT_PASSPHRASE="..." subdub import accounts.subdub
+subdub import accounts.subdub --purge --yes --passphrase-file ~/.subdub-pass
 ```
 
-### `cliswap backup`, `cliswap restore`, `cliswap rebuild`
+### `subdub backup`, `subdub restore`, `subdub rebuild`
 
 ```sh
-cliswap backup list --provider claude
-cliswap backup create --provider claude
-cliswap restore --provider claude --latest --yes
-cliswap rebuild                     # reconstruct registry.json from authoritative vault snapshots
-cliswap rebuild --recover-journal   # recover a pending crash journal then rebuild registry
+subdub backup list --provider claude
+subdub backup create --provider claude
+subdub restore --provider claude --latest --yes
+subdub rebuild                     # reconstruct registry.json from authoritative vault snapshots
+subdub rebuild --recover-journal   # recover a pending crash journal then rebuild registry
 ```
 
-### `cliswap config`
+### `subdub config`
 
 ```sh
-cliswap config
-cliswap config --init
-cliswap config --path
-cliswap config --json
+subdub config
+subdub config --init
+subdub config --path
+subdub config --json
 ```
 
-### `cliswap completion`
+### `subdub completion`
 
 Generate shell completion scripts with dynamic completion of saved account aliases, emails, and provider names:
 
 ```sh
 # Bash
-eval "$(cliswap completion bash)"
+eval "$(subdub completion bash)"
 
 # Zsh
-eval "$(cliswap completion zsh)"
+eval "$(subdub completion zsh)"
 
 # Fish
-cliswap completion fish | source
+subdub completion fish | source
 ```
 
-### `cliswap version`, `cliswap upgrade` (`update`), `cliswap verify`
+### `subdub version`, `subdub upgrade` (`update`), `subdub verify`
 
 ```sh
-cliswap version --verbose --json
-cliswap upgrade --check
-cliswap upgrade
-cliswap verify
+subdub version --verbose --json
+subdub upgrade --check
+subdub upgrade
+subdub verify
 ```
 
-`cliswap upgrade` detects Homebrew-managed installations (`/opt/homebrew/`, `/home/linuxbrew/`, `/usr/local/Cellar/`) and instructs you to run `brew upgrade cliswap` instead of overwriting the Cellar binary.
+`subdub upgrade` detects Homebrew-managed installations (`/opt/homebrew/`, `/home/linuxbrew/`, `/usr/local/Cellar/`) and instructs you to run `brew upgrade subdub` instead of overwriting the Cellar binary.
 
 ---
 
@@ -254,12 +254,12 @@ cliswap verify
 
 | Variable | Effect |
 | --- | --- |
-| `CLISWAP_HOME` | Override vault directory (default: `~/.config/cliswap` on Linux, `~/Library/Application Support/cliswap` on macOS, `%APPDATA%\cliswap` on Windows) |
+| `SUBDUB_HOME` | Override vault directory (default: `~/.config/subdub` on Linux, `~/Library/Application Support/subdub` on macOS, `%APPDATA%\subdub` on Windows) |
 | `NO_COLOR` | Disable ANSI colors when set |
-| `CLISWAP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
-| `CLISWAP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
-| `CLISWAP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |
-| `CLISWAP_AGY_CLIENT_ID` / `CLISWAP_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |
+| `SUBDUB_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
+| `SUBDUB_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
+| `SUBDUB_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |
+| `SUBDUB_AGY_CLIENT_ID` / `SUBDUB_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |
 | `CLAUDE_CONFIG_DIR` / `CLAUDE_SECURESTORAGE_CONFIG_DIR` | Respected identically to Claude Code's native path resolution |
 
 ---
@@ -267,20 +267,20 @@ cliswap verify
 ## Troubleshooting
 
 ### Pending crash journal reported by `status` or `doctor`
-If power was lost or a process was `SIGKILL`ed mid-switch, `.journal.json` remains in `CLISWAP_HOME`. Run:
+If power was lost or a process was `SIGKILL`ed mid-switch, `.journal.json` remains in `SUBDUB_HOME`. Run:
 ```sh
-cliswap rebuild --recover-journal
+subdub rebuild --recover-journal
 ```
 Recovery reconciles against the latest vault generation so it never reinstalls a spent refresh token.
 
 ### Quarantined account (`invalid_grant` or interrupted refresh)
-When a single-use refresh token fails or crashes mid-POST (leaving a `.refresh-intent-<id>.json` marker), `cliswap` quarantines the slot so `rotate` skips it and never loops on a spent grant. Re-authenticate cleanly:
+When a single-use refresh token fails or crashes mid-POST (leaving a `.refresh-intent-<id>.json` marker), `subdub` quarantines the slot so `rotate` skips it and never loops on a spent grant. Re-authenticate cleanly:
 ```sh
-cliswap login --provider claude --alias <alias> --activate
+subdub login --provider claude --alias <alias> --activate
 ```
 
 ### Antigravity keyring/file drift or headless Linux without Secret Service
-On headless Linux servers without a D-Bus keyring daemon, `agy` uses file fallback (`~/.gemini/antigravity-cli/antigravity-oauth-token`). Set `CLISWAP_AGY_STORAGE=file` (or `"agy_storage_mode": "file"` in `config.json`) if your system has no active Secret Service.
+On headless Linux servers without a D-Bus keyring daemon, `agy` uses file fallback (`~/.gemini/antigravity-cli/antigravity-oauth-token`). Set `SUBDUB_AGY_STORAGE=file` (or `"agy_storage_mode": "file"` in `config.json`) if your system has no active Secret Service.
 
 ### Antigravity Desktop running during `--sync-desktop`
-`cliswap` refuses to mutate Desktop SQLite/LevelDB files while Antigravity Desktop or `agy --hub` is open. Either switch CLI-only (default) or pass `--sync-desktop --close-desktop --relaunch`.
+`subdub` refuses to mutate Desktop SQLite/LevelDB files while Antigravity Desktop or `agy --hub` is open. Either switch CLI-only (default) or pass `--sync-desktop --close-desktop --relaunch`.

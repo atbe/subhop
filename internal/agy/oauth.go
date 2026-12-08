@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/subdub/internal/provider"
 )
 
 const (
@@ -66,21 +66,21 @@ type OAuthClient struct {
 func DiscoverOAuthClient(agyBin, authMethod string) (OAuthClient, error) {
 	isGCP := strings.EqualFold(strings.TrimSpace(authMethod), AuthMethodGCP)
 	if isGCP {
-		id := strings.TrimSpace(os.Getenv("CLISWAP_AGY_GCP_CLIENT_ID"))
-		sec := strings.TrimSpace(os.Getenv("CLISWAP_AGY_GCP_CLIENT_SECRET"))
+		id := strings.TrimSpace(os.Getenv("SUBDUB_AGY_GCP_CLIENT_ID"))
+		sec := strings.TrimSpace(os.Getenv("SUBDUB_AGY_GCP_CLIENT_SECRET"))
 		if id != "" && sec != "" {
 			return OAuthClient{ClientID: id, ClientSecret: sec}, nil
 		}
 	} else {
-		id := strings.TrimSpace(os.Getenv("CLISWAP_AGY_CLIENT_ID"))
-		sec := strings.TrimSpace(os.Getenv("CLISWAP_AGY_CLIENT_SECRET"))
+		id := strings.TrimSpace(os.Getenv("SUBDUB_AGY_CLIENT_ID"))
+		sec := strings.TrimSpace(os.Getenv("SUBDUB_AGY_CLIENT_SECRET"))
 		if id != "" && sec != "" {
 			return OAuthClient{ClientID: id, ClientSecret: sec}, nil
 		}
 	}
 
 	if agyBin == "" {
-		return OAuthClient{}, fmt.Errorf("%w: agy binary not found (set CLISWAP_AGY_CLIENT_ID/SECRET)", ErrClientDiscovery)
+		return OAuthClient{}, fmt.Errorf("%w: agy binary not found (set SUBDUB_AGY_CLIENT_ID/SECRET)", ErrClientDiscovery)
 	}
 	resolved, err := unwrapExecutable(agyBin)
 	if err != nil {
@@ -276,10 +276,10 @@ func IsolatedNativeLogin(ctx context.Context, agyBin string, stdin io.Reader, st
 		return TokenFile{}, errors.New("agy binary not found on PATH")
 	}
 	if runtime.GOOS == "windows" {
-		return TokenFile{}, errors.New("isolated native agy login is not safe with Windows Credential Manager; login via agy then run `cliswap add --provider agy`")
+		return TokenFile{}, errors.New("isolated native agy login is not safe with Windows Credential Manager; login via agy then run `subdub add --provider agy`")
 	}
 
-	tmpHome, err := os.MkdirTemp("", "cliswap-agy-login-*")
+	tmpHome, err := os.MkdirTemp("", "subdub-agy-login-*")
 	if err != nil {
 		return TokenFile{}, fmt.Errorf("create temp login home: %w", err)
 	}

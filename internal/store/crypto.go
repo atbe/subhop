@@ -14,11 +14,11 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/atbe/cliswap/internal/lock"
+	"github.com/atbe/subdub/internal/lock"
 )
 
 const (
-	encPrefix  = "cliswap-enc:v1:"
+	encPrefix  = "subdub-enc:v1:"
 	aesKeySize = 32
 )
 

@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
-	"github.com/atbe/cliswap/internal/lock"
-	"github.com/atbe/cliswap/internal/provider"
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/config"
+	"github.com/atbe/subdub/internal/lock"
+	"github.com/atbe/subdub/internal/provider"
+	"github.com/atbe/subdub/internal/store"
 )
 
 var (
@@ -41,7 +41,7 @@ type sharedManifest struct {
 
 // Login runs `claude auth login` inside an isolated scratch CLAUDE_CONFIG_DIR
 // (with CLAUDE_SECURESTORAGE_CONFIG_DIR unset) and imports the resulting
-// credentials safely into the cliswap vault without speaking OAuth directly.
+// credentials safely into the subdub vault without speaking OAuth directly.
 func (p *Provider) Login(ctx context.Context, opts provider.LoginOptions) (store.AccountRecord, error) {
 	if p.claudeBin == "" {
 		return store.AccountRecord{}, errors.New("claude binary not configured")
@@ -51,7 +51,7 @@ func (p *Provider) Login(ctx context.Context, opts provider.LoginOptions) (store
 		return store.AccountRecord{}, fmt.Errorf("claude binary not found in PATH: %w", err)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "cliswap-claude-login-*")
+	tmpDir, err := os.MkdirTemp("", "subdub-claude-login-*")
 	if err != nil {
 		return store.AccountRecord{}, fmt.Errorf("create login scratch dir: %w", err)
 	}
@@ -338,7 +338,7 @@ func (p *Provider) sessionDirFor(acctID string) string {
 }
 
 func (p *Provider) sessionLockPath(acctID string) string {
-	return filepath.Join(p.sessionDirFor(acctID), ".cliswap-session.lock")
+	return filepath.Join(p.sessionDirFor(acctID), ".subdub-session.lock")
 }
 
 func (p *Provider) isIsolatedSessionRunning(acctID string) bool {
@@ -409,7 +409,7 @@ func buildSessionGlobalConfig(existingSessCfg []byte, liveGlobalCfgPath string, 
 }
 
 func syncSharedSessionLinks(sourceDir, sessionDir string, shareHistory bool) error {
-	manifestPath := filepath.Join(sessionDir, ".cliswap-shared.json")
+	manifestPath := filepath.Join(sessionDir, ".subdub-shared.json")
 	var prev sharedManifest
 	if data, ok, err := readFileIfPresent(manifestPath); err == nil && ok {
 		_ = json.Unmarshal(data, &prev)

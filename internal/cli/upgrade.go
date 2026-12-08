@@ -20,10 +20,10 @@ import (
 	"time"
 )
 
-const homebrewUpgradeNotice = "Installed via Homebrew; run: brew upgrade cliswap"
+const homebrewUpgradeNotice = "Installed via Homebrew; run: brew upgrade subdub"
 
 // ErrHomebrewManaged is returned when self-updating a binary installed in a Homebrew prefix.
-var ErrHomebrewManaged = errors.New("installed via Homebrew; run: brew upgrade cliswap")
+var ErrHomebrewManaged = errors.New("installed via Homebrew; run: brew upgrade subdub")
 
 // IsHomebrewManagedPath reports whether binPath resides inside a Homebrew prefix/Cellar.
 func IsHomebrewManagedPath(binPath string) bool {
@@ -106,13 +106,13 @@ func (a *App) cmdVersion(g GlobalFlags, args []string) int {
 
 	d := a.collectBuildDetails()
 	if !*verbose && !g.JSON {
-		_, _ = fmt.Fprintf(a.Stdout, "cliswap %s\n", d.Version)
+		_, _ = fmt.Fprintf(a.Stdout, "subdub %s\n", d.Version)
 		return 0
 	}
 	if g.JSON {
 		return writeJSON(a.Stdout, d)
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "cliswap %s (%s/%s, %s)\n", d.Version, d.OS, d.Arch, d.GoVersion)
+	_, _ = fmt.Fprintf(a.Stdout, "subdub %s (%s/%s, %s)\n", d.Version, d.OS, d.Arch, d.GoVersion)
 	if d.Commit != "" && d.Commit != "unknown" {
 		rev := d.Commit
 		if len(rev) > 12 {
@@ -179,7 +179,7 @@ func (a *App) cmdUpgrade(ctx context.Context, g GlobalFlags, args []string) int 
 
 	exePath, err := a.ExecutablePath()
 	if err != nil {
-		return a.fail(g, 1, fmt.Errorf("locate current cliswap binary: %w", err))
+		return a.fail(g, 1, fmt.Errorf("locate current subdub binary: %w", err))
 	}
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = resolved
@@ -218,14 +218,14 @@ func (a *App) cmdUpgrade(ctx context.Context, g GlobalFlags, args []string) int 
 		return writeJSON(a.Stdout, res)
 	}
 	if res.AlreadyCurrent {
-		_, _ = fmt.Fprintf(a.Stdout, "cliswap is already up to date (%s)\n", res.CurrentVersion)
+		_, _ = fmt.Fprintf(a.Stdout, "subdub is already up to date (%s)\n", res.CurrentVersion)
 		return 0
 	}
 	if res.CheckOnly {
 		_, _ = fmt.Fprintf(a.Stdout, "update available: %s -> %s (%s)\n", res.CurrentVersion, res.TargetVersion, res.AssetName)
 		return 0
 	}
-	_, _ = fmt.Fprintf(a.Stdout, "Updated cliswap %s -> %s (%s)\n", res.CurrentVersion, res.TargetVersion, res.BinaryPath)
+	_, _ = fmt.Fprintf(a.Stdout, "Updated subdub %s -> %s (%s)\n", res.CurrentVersion, res.TargetVersion, res.BinaryPath)
 	return 0
 }
 
@@ -240,7 +240,7 @@ func (a *App) cmdVerify(ctx context.Context, g GlobalFlags, args []string) int {
 
 	exePath, err := a.ExecutablePath()
 	if err != nil {
-		return a.fail(g, 1, fmt.Errorf("locate current cliswap binary: %w", err))
+		return a.fail(g, 1, fmt.Errorf("locate current subdub binary: %w", err))
 	}
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = resolved
@@ -273,10 +273,10 @@ func (a *App) cmdVerify(ctx context.Context, g GlobalFlags, args []string) int {
 		return code
 	}
 	if res.Verified {
-		_, _ = fmt.Fprintf(a.Stdout, "Verified cliswap %s (%s)\nsha256: %s\n", res.Version, res.BinaryPath, res.LocalSHA256)
+		_, _ = fmt.Fprintf(a.Stdout, "Verified subdub %s (%s)\nsha256: %s\n", res.Version, res.BinaryPath, res.LocalSHA256)
 		return 0
 	}
-	_, _ = fmt.Fprintf(a.Stderr, "SHA-256 mismatch for cliswap %s\nlocal:    %s\nofficial: %s\n", res.Version, res.LocalSHA256, res.OfficialSHA256)
+	_, _ = fmt.Fprintf(a.Stderr, "SHA-256 mismatch for subdub %s\nlocal:    %s\nofficial: %s\n", res.Version, res.LocalSHA256, res.OfficialSHA256)
 	return 1
 }
 
@@ -301,7 +301,7 @@ func PerformUpgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, er
 			return UpgradeResult{}, err
 		}
 	}
-	asset := fmt.Sprintf("cliswap_%s_%s_%s.tar.gz", ver, opts.OS, opts.Arch)
+	asset := fmt.Sprintf("subdub_%s_%s_%s.tar.gz", ver, opts.OS, opts.Arch)
 	res := UpgradeResult{
 		CurrentVersion: opts.CurrentVersion,
 		TargetVersion:  ver,
@@ -321,7 +321,7 @@ func PerformUpgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, er
 	if err != nil {
 		return UpgradeResult{}, err
 	}
-	binBytes, err := extractBinaryFromTarGz(archiveBytes, "cliswap")
+	binBytes, err := extractBinaryFromTarGz(archiveBytes, "subdub")
 	if err != nil {
 		return UpgradeResult{}, err
 	}
@@ -351,7 +351,7 @@ func PerformVerify(ctx context.Context, opts UpgradeOptions) (VerifyResult, erro
 			return VerifyResult{}, err
 		}
 	}
-	asset := fmt.Sprintf("cliswap_%s_%s_%s.tar.gz", ver, opts.OS, opts.Arch)
+	asset := fmt.Sprintf("subdub_%s_%s_%s.tar.gz", ver, opts.OS, opts.Arch)
 	localHash, err := FileSHA256(opts.BinaryPath)
 	if err != nil {
 		return VerifyResult{}, fmt.Errorf("hash local binary: %w", err)
@@ -360,7 +360,7 @@ func PerformVerify(ctx context.Context, opts UpgradeOptions) (VerifyResult, erro
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	binBytes, err := extractBinaryFromTarGz(archiveBytes, "cliswap")
+	binBytes, err := extractBinaryFromTarGz(archiveBytes, "subdub")
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -500,7 +500,7 @@ func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
 
 func replaceExecutableAtomic(targetPath string, binBytes []byte) error {
 	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".cliswap-upgrade-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".subdub-upgrade-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp binary: %w", err)
 	}

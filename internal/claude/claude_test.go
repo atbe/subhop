@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
-	"github.com/atbe/cliswap/internal/lock"
-	"github.com/atbe/cliswap/internal/provider"
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/config"
+	"github.com/atbe/subdub/internal/lock"
+	"github.com/atbe/subdub/internal/provider"
+	"github.com/atbe/subdub/internal/store"
 )
 
 type mockKeychain struct {
@@ -98,7 +98,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
-	dataDir := filepath.Join(root, "cliswap")
+	dataDir := filepath.Join(root, "subdub")
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		t.Fatalf("mkdir home: %v", err)
 	}
@@ -986,7 +986,7 @@ func TestUsageAPINormalizationBackoffAndHaikuHeaderProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setup-token without probe: %v", err)
 	}
-	if !snapDisabled.Stale || !strings.Contains(snapDisabled.Error, "CLISWAP_CLAUDE_HEADER_PROBE") {
+	if !snapDisabled.Stale || !strings.Contains(snapDisabled.Error, "SUBDUB_CLAUDE_HEADER_PROBE") {
 		t.Fatalf("unexpected setup-token disabled response: %+v", snapDisabled)
 	}
 	// With opt-in enabled, calls 1-token Haiku header probe.

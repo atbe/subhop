@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/subdub/internal/provider"
 )
 
 type darwinKeyring struct {

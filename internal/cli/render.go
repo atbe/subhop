@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/subdub/internal/provider"
 )
 
 type palette struct {
@@ -45,7 +45,7 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`1//[A-Za-z0-9._-]{8,}`),
 	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}`),
 	regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
-	regexp.MustCompile(`cliswap-enc:v1:[A-Za-z0-9+/=]{12,}`),
+	regexp.MustCompile(`subdub-enc:v1:[A-Za-z0-9+/=]{12,}`),
 }
 
 // ScrubSecrets redacts token-shaped patterns from strings before rendering errors or logs.

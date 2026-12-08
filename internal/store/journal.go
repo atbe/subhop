@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
+	"github.com/atbe/subdub/internal/config"
 )
 
 // SurfaceJournal records pre-write state for one live credential/config surface.

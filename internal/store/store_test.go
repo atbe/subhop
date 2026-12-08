@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
+	"github.com/atbe/subdub/internal/config"
 )
 
 func openTestVault(t *testing.T, encrypt bool) *Vault {
@@ -183,7 +183,7 @@ func TestRegistryRebuildAndExportImportRoundTrip(t *testing.T) {
 	}
 
 	// Export encrypted bundle and import into a brand-new vault.
-	bundlePath := filepath.Join(t.TempDir(), "export.cliswap")
+	bundlePath := filepath.Join(t.TempDir(), "export.subdub")
 	pass := []byte("correct-horse-battery-staple")
 	if err := ExportBundle(v, pass, bundlePath); err != nil {
 		t.Fatalf("ExportBundle: %v", err)
@@ -334,7 +334,7 @@ func TestImportPurgeFailurePreservesExistingVault(t *testing.T) {
 		regSrc.UpsertAccount(AccountRecord{ID: id, Provider: "agy", Email: id + "@example.com"})
 	}
 	_ = vSrc.SaveRegistry(regSrc)
-	bundlePath := filepath.Join(t.TempDir(), "bundle.cliswap")
+	bundlePath := filepath.Join(t.TempDir(), "bundle.subdub")
 	pass := []byte("strong-test-passphrase")
 	if err := ExportBundle(vSrc, pass, bundlePath); err != nil {
 		t.Fatalf("ExportBundle: %v", err)

@@ -1,6 +1,6 @@
-# cliswap Documentation
+# subdub Documentation
 
-Focused guides for installing, operating, verifying, and extending `cliswap`.
+Focused guides for installing, operating, verifying, and extending `subdub`.
 
 ## Guides
 

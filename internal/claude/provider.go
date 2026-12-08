@@ -15,10 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/cliswap/internal/config"
-	"github.com/atbe/cliswap/internal/lock"
-	"github.com/atbe/cliswap/internal/provider"
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/config"
+	"github.com/atbe/subdub/internal/lock"
+	"github.com/atbe/subdub/internal/provider"
+	"github.com/atbe/subdub/internal/store"
 )
 
 const (
@@ -85,7 +85,7 @@ func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Prov
 // Name returns the canonical provider name ("claude").
 func (p *Provider) Name() string { return ProviderName }
 
-// SupportsRun reports that Claude Code supports isolated parallel `cliswap run` sessions.
+// SupportsRun reports that Claude Code supports isolated parallel `subdub run` sessions.
 func (p *Provider) SupportsRun() bool { return true }
 
 func (p *Provider) clock() time.Time {
@@ -370,7 +370,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, fmt.Errorf("read pending journal before switch: %w", jErr)
 	}
 	if otherPending != nil {
-		return provider.SwitchResult{}, fmt.Errorf("cannot switch claude while %q has an unrecovered switch journal; run `cliswap rebuild --recover-journal` first", otherPending.Provider)
+		return provider.SwitchResult{}, fmt.Errorf("cannot switch claude while %q has an unrecovered switch journal; run `subdub rebuild --recover-journal` first", otherPending.Provider)
 	}
 	if pending != nil {
 		if recErr := p.recoverJournalWithToolLock(ctx, *pending); recErr != nil {
@@ -1075,14 +1075,14 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 			Name:        "claude.journal",
 			Status:      "fail",
 			Detail:      fmt.Sprintf("unable to read switch journal: %v", err),
-			Remediation: "Inspect pending switch journal and run `cliswap rebuild --recover-journal`",
+			Remediation: "Inspect pending switch journal and run `subdub rebuild --recover-journal`",
 		})
 	} else if pending != nil {
 		checks = append(checks, provider.DoctorCheck{
 			Name:        "claude.journal",
 			Status:      "warn",
 			Detail:      fmt.Sprintf("pending switch journal (phase=%s target=%s started=%s)", pending.Phase, pending.TargetID, pending.StartedAt.Format(time.RFC3339)),
-			Remediation: "Run `cliswap use <account>` to automatically recover the interrupted switch journal",
+			Remediation: "Run `subdub use <account>` to automatically recover the interrupted switch journal",
 		})
 	} else {
 		checks = append(checks, provider.DoctorCheck{
@@ -1106,14 +1106,14 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 			Name:        "claude.keychain_drift",
 			Status:      "warn",
 			Detail:      "macOS Keychain and .credentials.json contain different OAuth credentials",
-			Remediation: "Run `cliswap use <account>` to resynchronize Keychain and .credentials.json",
+			Remediation: "Run `subdub use <account>` to resynchronize Keychain and .credentials.json",
 		})
 	} else if live.IsWiped() {
 		checks = append(checks, provider.DoctorCheck{
 			Name:        "claude.live_store",
 			Status:      "warn",
 			Detail:      "live Claude credentials are wiped (empty accessToken and refreshToken)",
-			Remediation: "Switch to a healthy account with `cliswap use <account>` or re-login with `cliswap login --provider claude`",
+			Remediation: "Switch to a healthy account with `subdub use <account>` or re-login with `subdub login --provider claude`",
 		})
 	} else {
 		checks = append(checks, provider.DoctorCheck{
@@ -1199,7 +1199,7 @@ func checkClaudeLocks(cp ClaudePaths) provider.DoctorCheck {
 			Name:        "claude.locks",
 			Status:      "warn",
 			Detail:      "stale Claude lock directories detected: " + strings.Join(stale, ", "),
-			Remediation: "Wait or run `cliswap use` (stale proper-lockfile dirs are reclaimed safely via .takeover)",
+			Remediation: "Wait or run `subdub use` (stale proper-lockfile dirs are reclaimed safely via .takeover)",
 		}
 	}
 	if len(active) > 0 {
@@ -1260,7 +1260,7 @@ func (p *Provider) checkRefreshIntentsAndExpiry(accounts []store.AccountRecord) 
 			Name:        "claude.refresh_intents",
 			Status:      "warn",
 			Detail:      strings.Join(intentWarns, "; "),
-			Remediation: "Re-authenticate quarantined accounts via `cliswap login --provider claude`",
+			Remediation: "Re-authenticate quarantined accounts via `subdub login --provider claude`",
 		})
 	} else {
 		out = append(out, provider.DoctorCheck{
@@ -1275,7 +1275,7 @@ func (p *Provider) checkRefreshIntentsAndExpiry(accounts []store.AccountRecord) 
 			Name:        "claude.token_expiry",
 			Status:      "warn",
 			Detail:      strings.Join(expiryWarns, "; "),
-			Remediation: "Re-login expiring accounts with `cliswap login --provider claude` before refresh tokens lapse",
+			Remediation: "Re-login expiring accounts with `subdub login --provider claude` before refresh tokens lapse",
 		})
 	} else {
 		out = append(out, provider.DoctorCheck{

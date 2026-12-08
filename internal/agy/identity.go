@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/atbe/cliswap/internal/store"
+	"github.com/atbe/subdub/internal/store"
 )
 
 const installIDSidecar = "installation_id"
