@@ -22,4 +22,5 @@ Focused guides for installing, operating, verifying, and extending `subhop`.
 Light and dark SVG assets live under [`docs/assets/`](assets/):
 
 - `banner-dark.svg` / `banner-light.svg`: README hero banner
+- `demo.gif`: Animated terminal walkthrough of the interactive `subhop` TUI and live quota bars
 - `how-it-works-dark.svg` / `how-it-works-light.svg`: 3-step atomic switch protocol diagram

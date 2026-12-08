@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-    <img alt="subhop: unified, crash-safe account switching for Claude Code and Antigravity" src="docs/assets/banner-dark.svg" width="840" />
+    <img alt="subhop: live-quota, crash-safe account switching for Claude Code and Antigravity" src="docs/assets/banner-dark.svg" width="840" />
   </picture>
 </p>
 
@@ -13,149 +13,114 @@
   <a href="specs/SwitchProtocol.tla"><img src="https://img.shields.io/badge/TLA%2B-everystate%20verified-27272a?labelColor=18181b" alt="TLA+ Verified" /></a>
 </p>
 
-**`subhop`** is a single-binary, zero-dependency Go CLI for safely managing and switching multiple accounts across **Claude Code (`claude`)** and **Antigravity (`agy`)**.
-
-Atomic credential swaps, normalized remaining-quota visibility across providers, isolated parallel Claude sessions, and formally verified crash recovery. Zero external Go dependencies.
-
----
-
-## Why `subhop`?
-
-Switching AI coding CLI accounts by copying files manually breaks fast: concurrent refreshes spend single-use OAuth refresh tokens, `invalid_grant` wipes can overwrite healthy backups, keyring/file split-brain leaves tools logged into the wrong profile, and raw file swaps wipe MCP OAuth tokens or project settings.
-
-`subhop` solves those failure modes from first principles:
-- **Crash-safe, lock-ordered swaps**: Cooperates with Claude Code's native `proper-lockfile` lock triad, classifies outgoing live credentials before saving (blocking wiped or foreign overwrites), writes via `temp + fsync + rename`, and journals every live surface for automatic rollback.
-- **Single-use refresh-token protection**: Writes a durable refresh intent before consuming a refresh token and reconciles rollback generations (`max(backupGen, journalGen)`) so recovery never reinstalls a spent grant.
-- **Normalized quota & smart rotation**: Reports **% remaining** and reset countdowns uniformly across both providers (inverting Claude's `% used` at the boundary), caches results with short-lived leases and AIMD backoff, and rotates to the highest-headroom healthy account.
-- **Preserves non-auth state**: Keeps `mcpOAuth`, `.claude.json` projects/MCP servers, and non-GCP `agy` settings intact on every switch.
-- **Zero hardcoded OAuth secrets**: Discovers Antigravity OAuth client metadata from your local `agy` binary at runtime (with env overrides) and stores vault snapshots encrypted at rest (`AES-256-GCM`, `0700`/`0600`).
-
----
-
-## How it works
+<p align="center">
+  <strong>Hop between Claude Code and Antigravity accounts in one keypress.</strong><br/>
+  Live remaining-quota bars, exact local reset times, TLA+ verified crash recovery, and zero Go dependencies.
+</p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/how-it-works-light.svg" />
-    <img alt="How subhop works: select or rotate an account, acquire ordered locks and classify outgoing credentials, then atomically sync live Claude Code or Antigravity state with rollback protection." src="docs/assets/how-it-works-dark.svg" width="880" />
-  </picture>
+  <img src="docs/assets/demo.gif" width="840" alt="Interactive subhop terminal demo showing live quota bars, provider tabs, and instant atomic account switching" />
 </p>
 
 ---
 
-## Install (30 seconds)
-
-### One-line installer (macOS / Linux, SHA-256 verified)
+## Install
 
 ```sh
+# macOS / Linux (SHA-256 verified release binary)
 curl -fsSL https://raw.githubusercontent.com/atbe/subhop/main/install.sh | sh
 ```
 
-### Or install with Homebrew
+Or install via Homebrew or Go 1.24+:
 
 ```sh
-brew tap atbe/tap
-brew install subhop
-```
-
-### Or install with Go
-
-```sh
+brew install atbe/tap/subhop
+# or
 go install github.com/atbe/subhop@latest
 ```
 
 ---
 
-## Quickstart
+## Start in 15 seconds
 
 ```sh
-# 1. Initialize config, adopt currently logged-in claude & agy accounts, and run doctor
+# 1. Adopt your active Claude Code and Antigravity logins, warm live quotas, and run doctor
 subhop init
 
-# 2. Check active accounts and normalized remaining quota
-subhop status
-subhop list
+# 2. Open the interactive switcher (arrow keys, Tab filter, r refresh, Enter switch)
+subhop
 
-# 3. Switch interactively (TTY picker) or directly by alias, email, ID, or "-" (previous)
-subhop use
-subhop use claude work
+# 3. Or hop directly by alias, email, ID, or "-" (toggle previous)
+subhop use claude personal
 subhop use claude -
 
-# 4. Refresh quota and rotate to the highest-headroom account
-subhop usage --refresh
+# 4. Auto-rotate to the highest-headroom account when a bucket runs low
 subhop rotate --provider agy --family gemini --dry-run
 
-# 5. Run an isolated parallel Claude Code session on another account
-subhop run --provider claude personal -- -p "Review this diff"
-
-# 6. Read-only health check (permissions, locks, journals, keyring/file sync)
-subhop doctor
+# 5. Run a second Claude Code session in parallel without touching your global login
+subhop run --provider claude work -- -p "Review this diff"
 ```
 
+Inside the interactive TUI (`subhop` or `subhop use`):
+- `↑` / `↓` (or `j` / `k`) moves between accounts
+- `Tab` (or `←` / `→`) filters `All` / `Claude` / `Antigravity`
+- `r` force-refreshes live quotas in place
+- `1`-`9` jumps straight to a slot
+- `Enter` switches atomically, `q` / `Esc` exits cleanly
+
 ---
 
-## Command Summary
+## Built for real multi-account failure modes
 
-| Command | Description |
+Copying dotfiles by hand breaks as soon as two terminals run at once: single-use refresh tokens get spent twice, `invalid_grant` wipes overwrite healthy backups, keyring/file stores drift apart, and raw swaps clobber MCP OAuth tokens and project settings.
+
+`subhop` treats account switching like a crash-recoverable transaction:
+- **Lock-ordered atomic swaps**: Cooperates with Claude Code's native `proper-lockfile` lock triad, classifies outgoing credentials before saving (never overwriting a healthy backup with a wiped or foreign session), writes via `temp + fsync + rename`, and journals every live surface for automatic rollback.
+- **Live quota across both providers**: Reports **% remaining** uniformly (inverting Claude's `% used` at the boundary), shows both **Gemini** and **Claude/GPT (3p)** `5h` + `7d` buckets for Antigravity and `5h` + `7d` + model-scoped buckets for Claude, and prints both relative countdowns and exact local reset timestamps (`resets in 2h 41m (Dec 8 18:10 PST)`).
+- **Single-use refresh protection**: Records a durable refresh intent before consuming a single-use grant and reconciles rollback generations (`max(backupGen, journalGen)`) so recovery never reinstalls a spent token.
+- **Preserves non-auth state**: Keeps `mcpOAuth`, `.claude.json` projects and MCP servers, and non-GCP `agy` settings untouched on every switch.
+- **Encrypted vault, zero hardcoded secrets**: Encrypts snapshots at rest with `AES-256-GCM` (`subhop-enc:v1:`, `0700`/`0600`), anchors reads with Go 1.24 `os.Root` (`O_NOFOLLOW`), discovers Antigravity OAuth client metadata from your local `agy` binary at runtime, and isolates per-account HTTP/TLS transports.
+
+---
+
+## Commands
+
+| Command | What it does |
 | --- | --- |
-| `status` | Active accounts per provider, normalized quota bars, and warnings (`--provider`, `--json`, `--no-usage`) |
-| `list` (`ls`) | Aligned account table with active marker, alias, plan/mode, 5h & weekly % left, reset timers, and status |
-| `use` (`switch`) | Switch active account (`[provider] <alias\|email\|id\|->` or interactive TTY picker, `--dry-run`, `--sync-desktop`) |
-| `add` | Adopt the currently logged-in `claude` or `agy` CLI account into the vault (`--provider`, `--alias`) |
+| `subhop` | Interactive arrow-key TUI dashboard & switcher on TTY (prints help on non-TTY) |
+| `status` | Active accounts per provider with live quota bars and local reset timestamps (`--no-usage`, `--json`) |
+| `list` (`ls`) | Grouped account view across providers with live quota headroom (`--provider`, `--no-usage`, `--json`) |
+| `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--dry-run`, `--sync-desktop`) |
+| `add` | Adopt the currently logged-in `claude` or `agy` account into the vault (`--provider`, `--alias`) |
 | `login` | Run isolated login for a new account (`claude auth login` or `agy` consumer / `--gcp` PayGo) |
-| `remove` (`rm`) | Remove a saved account from the vault (requires `-y`/`--yes` in non-TTY mode) |
-| `alias` | Assign or update a short alias for an account (`subhop alias [provider] <target> <alias>`) |
-| `usage` | Show cached or live (`--refresh`) normalized remaining % and reset countdowns |
-| `rotate` | Switch to the highest-headroom eligible account (`--provider`, `--family gemini\|3p`, `--min-remaining`, `--dry-run`) |
+| `usage` | Show normalized remaining % and local reset times (`--refresh` to bypass cache floor) |
+| `rotate` | Switch to the highest-headroom eligible account (`--provider`, `--family gemini\|3p`, `--dry-run`) |
 | `run` | Launch an isolated parallel Claude session via `CLAUDE_CONFIG_DIR` (`subhop run claude <target> -- [args...]`) |
-| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--passphrase-file` / `--passphrase-stdin` / env; never argv) |
-| `backup` / `restore` | List, create, or restore vault credential backups |
-| `rebuild` | Reconstruct `registry.json` from authoritative vault snapshots (`--recover-journal` for crash recovery) |
-| `init` / `config` | One-step onboarding and `config.json` inspection (`--init`, `--path`, `--dry-run`) |
-| `doctor` | Strictly read-only audit of permissions, locks, journals, refresh intents, and provider storage health |
-| `completion` | Dynamic `bash`, `zsh`, and `fish` completions including saved account aliases |
-| `upgrade` / `verify` | SHA-256 verified self-update (with Homebrew Cellar guard) and binary checksum verification |
+| `alias` / `remove` (`rm`) | Manage aliases or remove saved vault slots (`--yes` required in non-TTY) |
+| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--passphrase-file` / `--passphrase-stdin` / env) |
+| `backup` / `restore` / `rebuild` | Manage vault backups, reconstruct `registry.json`, or recover crash journals |
+| `init` / `doctor` / `config` | One-step onboarding, read-only health audit, and `config.json` inspection |
+| `completion` | Dynamic `bash`, `zsh`, and `fish` completions with live saved-account lookup |
+| `upgrade` / `verify` / `version` | SHA-256 verified self-update (with Homebrew guard), binary verification, and build info |
 
-See [docs/cli.md](docs/cli.md) for the complete command, flag, environment variable, and troubleshooting reference.
-
----
-
-## Security & Self-Healing Guarantees
-
-- **Directory-anchored vault (`os.Root`)**: Vault reads use Go 1.24 `os.OpenRoot`, blocking symlink traversal out of `SUBHOP_HOME`. External live credential reads use `O_NOFOLLOW` and reject symlinks or special files.
-- **Strict permissions & encryption**: Directories are `0700`; keys, snapshots, backups, and config files are `0600`. Vault snapshots encrypt at rest with AES-256-GCM (`subhop-enc:v1:`) and fail closed if `encryption.key` is missing.
-- **Zero secret leakage**: `LiveIdentity`, `--json` output, `doctor`, and redacted errors never emit OAuth access tokens, refresh tokens, or vault keys.
-- **Portable encrypted exports**: `subhop export` derives keys via Go 1.24 stdlib `crypto/pbkdf2` (HMAC-SHA256, 600,000 iterations) + AAD-bound AES-256-GCM. Passphrases are never accepted as CLI flags.
-- **Provider isolation**: `agy` uses per-account isolated HTTP/TLS transports (no shared sockets or TLS tickets across Google accounts), never calls `onboardUser` passively, never modifies generic Gemini CLI files (`~/.gemini/oauth_creds.json`), and keeps background auto-polling off by default.
+See [docs/cli.md](docs/cli.md) for every flag, environment variable, and troubleshooting guide.
 
 ---
 
-## Formal Verification (TLA+)
+## Formally verified switch protocol (TLA+)
 
-The switch, refresh-token consumption, crash-rollback, and stale-lock takeover protocol is modeled in [`specs/SwitchProtocol.tla`](specs/SwitchProtocol.tla) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) in CI:
+The switch, refresh-token consumption, crash-rollback, and stale-lock takeover protocol is modeled in [`specs/SwitchProtocol.tla`](specs/SwitchProtocol.tla) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit:
 
-- **Fixed protocol (`SwitchProtocol.cfg`, deadlock check ON)**: Passes all 6 safety invariants (`MutualExclusion`, `NoSlotPoisoning`, `NoLostRefreshToken`, `LiveCredentialFresh`, `NoFreshLockStolen`, `NoUnjournaledSplitBrain`) across **71,439 generated / 24,424 distinct states** with 0 errors.
-- **4 Buggy counterexample configs** (`ClassifyOutgoing=FALSE`, `SerializeRefresh=FALSE`, `JournalRollback=FALSE`, `SerializeStaleTakeover=FALSE`): Each fails deterministically with exit 12, proving every invariant catches real concurrency bugs.
-
-Run locally:
+- **Fixed spec (`SwitchProtocol.cfg`)**: 6 safety invariants (`MutualExclusion`, `NoSlotPoisoning`, `NoLostRefreshToken`, `LiveCredentialFresh`, `NoFreshLockStolen`, `NoUnjournaledSplitBrain`) verified across **71,439 generated / 24,424 distinct states** with 0 errors and deadlock checking enabled.
+- **4 Buggy counterexample configs**: Each fails deterministically with exit 12, proving every invariant catches real races.
 
 ```sh
-task check   # fmt, golangci-lint, vet, race tests (>=70% cover), 4-target cross-compile, everystate TLA+
+task check   # fmt, golangci-lint, vet, race tests (>=70% cover), cross-compile, everystate TLA+
 ```
 
 ---
 
-## Documentation
+## Documentation & License
 
-- [Documentation Index](docs/README.md)
-- [CLI Reference & Troubleshooting](docs/cli.md)
-- [Architecture & Switch Protocol](docs/architecture.md)
-- [Security Policy](SECURITY.md)
-- [Contributing](CONTRIBUTING.md)
-
----
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+- [Documentation Index](docs/README.md) · [CLI Reference](docs/cli.md) · [Architecture](docs/architecture.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+- MIT License. See [LICENSE](LICENSE).
