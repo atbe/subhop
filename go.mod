@@ -1,3 +1,3 @@
-module github.com/atbe/subdub
+module github.com/atbe/subhop
 
 go 1.24

@@ -25,14 +25,14 @@ const (
 
 func buildRealBinary(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "subdub")
+	bin := filepath.Join(t.TempDir(), "subhop")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
 	cmd := exec.Command("go", "build", "-trimpath", "-o", bin, "../..")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("build subdub binary: %v\n%s", err, string(out))
+		t.Fatalf("build subhop binary: %v\n%s", err, string(out))
 	}
 	return bin
 }
@@ -148,7 +148,7 @@ func TestBinaryE2EClaudeAgyAndConcurrency(t *testing.T) {
 	bin := buildRealBinary(t)
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
-	dataDir := filepath.Join(root, "subdub")
+	dataDir := filepath.Join(root, "subhop")
 	fakeBinDir := filepath.Join(root, "fakebin")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
@@ -215,9 +215,9 @@ exit 0
 
 	env := []string{
 		"HOME=" + home,
-		"SUBDUB_HOME=" + dataDir,
-		"SUBDUB_AGY_STORAGE=file",
-		"SUBDUB_NO_UPDATE_CHECK=1",
+		"SUBHOP_HOME=" + dataDir,
+		"SUBHOP_AGY_STORAGE=file",
+		"SUBHOP_NO_UPDATE_CHECK=1",
 		"NO_COLOR=1",
 		"PATH=" + fakeBinDir + ":" + os.Getenv("PATH"),
 	}
@@ -247,7 +247,7 @@ exit 0
 	writeClaudeLive(t, home, "work@example.com", "uuid-claude-a", "org-a", e2eCanaryClaudeA, "sk-ant-ort01-E2E_REF_A")
 	writeAgyLive(t, home, "sub-agy-1", "alice@example.com", "consumer", "", "", e2eCanaryAgyAcc, e2eCanaryAgyRef)
 
-	// 1. `subdub init --json` adopts both live accounts.
+	// 1. `subhop init --json` adopts both live accounts.
 	code, out, errOut := runBin(t, bin, env, "init", "--json")
 	if code != 0 || !strings.Contains(out, `"adopted"`) {
 		t.Fatalf("init failed: code=%d out=%s err=%s", code, out, errOut)
@@ -312,10 +312,10 @@ exit 0
 		t.Fatalf("use claude - failed: %d out=%s err=%s", code, out, errOut)
 	}
 
-	// 5. `subdub run` isolated Claude session.
+	// 5. `subhop run` isolated Claude session.
 	code, out, errOut = runBin(t, bin, env, "run", "--provider", "claude", "work", "--", "--check-isolated")
 	if code != 0 || !strings.Contains(out, "ISOLATED_DIR="+filepath.Join(dataDir, "sessions", "claude")) {
-		t.Fatalf("subdub run failed: %d out=%s err=%s", code, out, errOut)
+		t.Fatalf("subhop run failed: %d out=%s err=%s", code, out, errOut)
 	}
 
 	// 6. Switch Agy paygo -> consumer -> paygo: verify settings.json `gcp` sync + trustedWorkspaces + installation_id swap!
@@ -453,9 +453,9 @@ exit 0
 	if err := os.WriteFile(passFile, []byte("e2e-export-passphrase\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bundlePath := filepath.Join(root, "export.subdub")
+	bundlePath := filepath.Join(root, "export.subhop")
 	code, out, errOut = runBin(t, bin, env, "export", "-o", bundlePath, "--passphrase-file", passFile, "--json")
-	if code != 0 || !strings.Contains(out, `"subdub-export:v1"`) {
+	if code != 0 || !strings.Contains(out, `"subhop-export:v1"`) {
 		t.Fatalf("export failed: %d out=%s err=%s", code, out, errOut)
 	}
 	code, out, errOut = runBin(t, bin, env, "import", bundlePath, "--purge", "--yes", "--passphrase-file", passFile, "--json")
@@ -466,7 +466,7 @@ exit 0
 	// 11. Completions + dynamic __complete.
 	for _, sh := range []string{"bash", "zsh", "fish"} {
 		code, out, errOut = runBin(t, bin, env, "completion", sh)
-		if code != 0 || !strings.Contains(out, "subdub") {
+		if code != 0 || !strings.Contains(out, "subhop") {
 			t.Fatalf("completion %s failed: %d out=%s err=%s", sh, code, out, errOut)
 		}
 	}
@@ -475,7 +475,7 @@ exit 0
 		t.Fatalf("__complete failed: %d out=%s", code, out)
 	}
 
-	// 12. Concurrent stress simulation: 2 parallel `subdub use` racing on the same provider.
+	// 12. Concurrent stress simulation: 2 parallel `subhop use` racing on the same provider.
 	var wg sync.WaitGroup
 	errs := make(chan string, 2)
 	for _, target := range []string{"work", "personal"} {

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/subdub/internal/lock"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 func TestProviderBasicsAndHelpers(t *testing.T) {
@@ -427,10 +427,10 @@ func TestKeychainRollbackCorruptForceAndRotatedSelfSwitch(t *testing.T) {
 		t.Fatalf("expected expired refresh token warning in Doctor, got %+v", checks)
 	}
 
-	// Verify SUBDUB_CLAUDE_HEADER_PROBE env toggle.
-	te.envMap["SUBDUB_CLAUDE_HEADER_PROBE"] = "true"
+	// Verify SUBHOP_CLAUDE_HEADER_PROBE env toggle.
+	te.envMap["SUBHOP_CLAUDE_HEADER_PROBE"] = "true"
 	if !te.prov.headerProbeEnabled() {
-		t.Fatal("expected SUBDUB_CLAUDE_HEADER_PROBE=true to enable header probe")
+		t.Fatal("expected SUBHOP_CLAUDE_HEADER_PROBE=true to enable header probe")
 	}
 
 	// Verify RecoverJournal rejects wrong provider and cleans up prepared journal cleanly.

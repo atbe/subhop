@@ -7,8 +7,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 func freshnessForProvider(provName string) time.Duration {

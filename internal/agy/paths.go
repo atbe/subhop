@@ -25,12 +25,12 @@ type AgyPaths struct {
 }
 
 // ResolveAgyPaths constructs Antigravity paths rooted at home (with optional
-// SUBDUB_AGY_TOKEN_FILE override for isolated environments).
+// SUBHOP_AGY_TOKEN_FILE override for isolated environments).
 func ResolveAgyPaths(home, dataDir string) AgyPaths {
 	home = filepath.Clean(home)
 	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
 	tokenFile := filepath.Join(cliDir, "antigravity-oauth-token")
-	if override := strings.TrimSpace(os.Getenv("SUBDUB_AGY_TOKEN_FILE")); override != "" {
+	if override := strings.TrimSpace(os.Getenv("SUBHOP_AGY_TOKEN_FILE")); override != "" {
 		tokenFile = filepath.Clean(override)
 		cliDir = filepath.Dir(tokenFile)
 	}

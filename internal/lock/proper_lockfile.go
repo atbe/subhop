@@ -67,7 +67,7 @@ func (h *properHandle) Unlock() error {
 
 // AcquireProperLock acquires a proper-lockfile-compatible directory lock using
 // atomic mkdir, maintains mtime via background touch, and serializes stale-lock
-// cleanup across subdub waiters with a sibling .takeover directory.
+// cleanup across subhop waiters with a sibling .takeover directory.
 func AcquireProperLock(ctx context.Context, lockDir string, opts ProperLockOptions) (Handle, error) {
 	if opts.StaleAfter <= 0 {
 		opts.StaleAfter = ClaudeConfigStaleness

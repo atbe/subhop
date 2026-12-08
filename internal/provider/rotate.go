@@ -5,7 +5,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/store"
 )
 
 // RotateDecision summarizes the result of evaluating accounts for quota rotation.

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/subdub/internal/provider"
+	"github.com/atbe/subhop/internal/provider"
 )
 
 type linuxKeyring struct {

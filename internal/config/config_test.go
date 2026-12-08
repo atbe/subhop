@@ -10,7 +10,7 @@ import (
 func TestResolvePathsEnvOverride(t *testing.T) {
 	tmp := t.TempDir()
 	custom := filepath.Join(tmp, "custom-home")
-	t.Setenv("SUBDUB_HOME", custom)
+	t.Setenv("SUBHOP_HOME", custom)
 
 	paths, err := ResolvePaths()
 	if err != nil {
@@ -29,9 +29,9 @@ func TestResolvePathsEnvOverride(t *testing.T) {
 
 func TestSettingsRoundTripAndDefaults(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
-	t.Setenv("SUBDUB_NO_UPDATE_CHECK", "")
+	t.Setenv("SUBHOP_NO_UPDATE_CHECK", "")
 	t.Setenv("DO_NOT_TRACK", "")
-	t.Setenv("SUBDUB_AGY_STORAGE", "")
+	t.Setenv("SUBHOP_AGY_STORAGE", "")
 
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "sub", "config.json")
@@ -72,7 +72,7 @@ func TestSettingsRoundTripAndDefaults(t *testing.T) {
 
 	// Env overrides apply dynamically.
 	t.Setenv("NO_COLOR", "1")
-	t.Setenv("SUBDUB_AGY_STORAGE", "keyring")
+	t.Setenv("SUBHOP_AGY_STORAGE", "keyring")
 	envLoaded, err := LoadSettings(cfgPath)
 	if err != nil {
 		t.Fatalf("LoadSettings env: %v", err)
@@ -123,7 +123,7 @@ func TestExpandTildeAndDefaultDataDir(t *testing.T) {
 		t.Fatalf("expandTilde(/abs/path) = %q", got)
 	}
 	t.Setenv("XDG_CONFIG_HOME", "/tmp/xdg-test")
-	if got := defaultDataDir(home); got != filepath.Join("/tmp/xdg-test", "subdub") && runtime.GOOS != "windows" {
+	if got := defaultDataDir(home); got != filepath.Join("/tmp/xdg-test", "subhop") && runtime.GOOS != "windows" {
 		t.Fatalf("defaultDataDir with XDG = %q", got)
 	}
 	t.Setenv("XDG_CONFIG_HOME", "")

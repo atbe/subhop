@@ -3,7 +3,7 @@ package claude
 import (
 	"strings"
 
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/store"
 )
 
 // OutgoingClass classifies the live credentials found before switching away.

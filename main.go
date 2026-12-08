@@ -7,12 +7,12 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/atbe/subdub/internal/agy"
-	"github.com/atbe/subdub/internal/claude"
-	"github.com/atbe/subdub/internal/cli"
-	"github.com/atbe/subdub/internal/config"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/agy"
+	"github.com/atbe/subhop/internal/claude"
+	"github.com/atbe/subhop/internal/cli"
+	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 // Build metadata injected via -ldflags "-X main.Version=vX.Y.Z -X main.Commit=... -X main.Date=...".

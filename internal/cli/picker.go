@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 // PickAccount renders an interactive numbered selector on out and reads the user's choice from in.
@@ -91,7 +91,7 @@ func Confirm(in io.Reader, out io.Writer, prompt string, yes, isTTY bool) (bool,
 }
 
 // ErrEchoDisableUnsupported is returned when interactive terminal echo cannot be safely disabled.
-var ErrEchoDisableUnsupported = errors.New("cannot disable terminal echo for interactive passphrase prompt; use --passphrase-file, --passphrase-stdin, or SUBDUB_EXPORT_PASSPHRASE")
+var ErrEchoDisableUnsupported = errors.New("cannot disable terminal echo for interactive passphrase prompt; use --passphrase-file, --passphrase-stdin, or SUBHOP_EXPORT_PASSPHRASE")
 
 var disableTTYEcho = platformDisableTTYEcho
 
@@ -104,7 +104,7 @@ func platformDisableTTYEcho(in io.Reader) (func(), error) {
 }
 
 // ReadPassphrase retrieves an export/import passphrase securely without accepting argv flags.
-// Precedence: --passphrase-file > --passphrase-stdin > SUBDUB_EXPORT_PASSPHRASE > no-echo TTY prompt.
+// Precedence: --passphrase-file > --passphrase-stdin > SUBHOP_EXPORT_PASSPHRASE > no-echo TTY prompt.
 func ReadPassphrase(
 	in io.Reader,
 	errOut io.Writer,
@@ -138,12 +138,12 @@ func ReadPassphrase(
 		return []byte(pass), nil
 	}
 	if getenv != nil {
-		if envPass := strings.TrimRight(getenv("SUBDUB_EXPORT_PASSPHRASE"), "\r\n"); envPass != "" {
+		if envPass := strings.TrimRight(getenv("SUBHOP_EXPORT_PASSPHRASE"), "\r\n"); envPass != "" {
 			return []byte(envPass), nil
 		}
 	}
 	if !isTTY {
-		return nil, errors.New("passphrase required in non-interactive mode (use --passphrase-file, --passphrase-stdin, or SUBDUB_EXPORT_PASSPHRASE)")
+		return nil, errors.New("passphrase required in non-interactive mode (use --passphrase-file, --passphrase-stdin, or SUBHOP_EXPORT_PASSPHRASE)")
 	}
 	restore, err := disableTTYEcho(in)
 	if err != nil {

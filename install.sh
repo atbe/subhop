@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-REPO="atbe/subdub"
-INSTALL_DIR="${SUBDUB_INSTALL_DIR:-$HOME/.local/bin}"
-VERSION="${SUBDUB_VERSION:-}"
+REPO="atbe/subhop"
+INSTALL_DIR="${SUBHOP_INSTALL_DIR:-$HOME/.local/bin}"
+VERSION="${SUBHOP_VERSION:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -17,14 +17,14 @@ while [ $# -gt 0 ]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Install subdub from GitHub Releases (with SHA-256 verification and go install fallback).
+Install subhop from GitHub Releases (with SHA-256 verification and go install fallback).
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/atbe/subdub/main/install.sh | sh
-  curl -fsSL https://raw.githubusercontent.com/atbe/subdub/main/install.sh | sh -s -- --version v0.1.0
+  curl -fsSL https://raw.githubusercontent.com/atbe/subhop/main/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/atbe/subhop/main/install.sh | sh -s -- --version v0.1.0
 
 Options:
-  --dir <path>        Install directory (default: ~/.local/bin or $SUBDUB_INSTALL_DIR)
+  --dir <path>        Install directory (default: ~/.local/bin or $SUBHOP_INSTALL_DIR)
   --version <tag>     Install a specific release tag (e.g. v0.1.0)
 EOF
       exit 0
@@ -106,9 +106,9 @@ trap cleanup EXIT INT TERM
 
 INSTALLED_FROM_RELEASE=0
 if [ -n "$VERSION" ]; then
-  ARCHIVE="subdub_${VERSION}_${OS}_${ARCH}.tar.gz"
+  ARCHIVE="subhop_${VERSION}_${OS}_${ARCH}.tar.gz"
   BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
-  echo "Downloading subdub $VERSION ($OS/$ARCH)..."
+  echo "Downloading subhop $VERSION ($OS/$ARCH)..."
   if curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR_WORK/$ARCHIVE" 2>/dev/null \
     && curl -fsSL "$BASE_URL/checksums.txt" -o "$TMPDIR_WORK/checksums.txt" 2>/dev/null; then
     EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) {print $1; exit}' "$TMPDIR_WORK/checksums.txt")"
@@ -124,7 +124,7 @@ if [ -n "$VERSION" ]; then
     echo "SHA-256 verified ($ACTUAL)."
     tar -xzf "$TMPDIR_WORK/$ARCHIVE" -C "$TMPDIR_WORK"
     mkdir -p "$INSTALL_DIR"
-    install -m 0755 "$TMPDIR_WORK/subdub" "$INSTALL_DIR/subdub"
+    install -m 0755 "$TMPDIR_WORK/subhop" "$INSTALL_DIR/subhop"
     INSTALLED_FROM_RELEASE=1
   else
     echo "Release archive not found for $VERSION ($OS/$ARCH)."
@@ -135,7 +135,7 @@ if [ "$INSTALLED_FROM_RELEASE" -eq 0 ]; then
   fallback_go_install
 fi
 
-echo "Installed subdub to $INSTALL_DIR/subdub"
+echo "Installed subhop to $INSTALL_DIR/subhop"
 
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;
@@ -148,7 +148,7 @@ esac
 
 echo ""
 echo "Next steps:"
-echo "  1. Initialize subdub and inspect detected accounts:"
-echo "       subdub init"
+echo "  1. Initialize subhop and inspect detected accounts:"
+echo "       subhop init"
 echo "  2. Check credentials, permissions, and storage health:"
-echo "       subdub doctor"
+echo "       subhop doctor"

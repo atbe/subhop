@@ -71,10 +71,10 @@ func (s Settings) Normalize() Settings {
 	if envTruthy(os.Getenv("NO_COLOR")) {
 		s.NoColor = true
 	}
-	if envTruthy(os.Getenv("SUBDUB_NO_UPDATE_CHECK")) || envTruthy(os.Getenv("DO_NOT_TRACK")) {
+	if envTruthy(os.Getenv("SUBHOP_NO_UPDATE_CHECK")) || envTruthy(os.Getenv("DO_NOT_TRACK")) {
 		s.NoUpdateCheck = true
 	}
-	if mode := strings.ToLower(strings.TrimSpace(os.Getenv("SUBDUB_AGY_STORAGE"))); mode == "auto" || mode == "file" || mode == "keyring" {
+	if mode := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_AGY_STORAGE"))); mode == "auto" || mode == "file" || mode == "keyring" {
 		s.AgyStorageMode = mode
 	}
 	return s

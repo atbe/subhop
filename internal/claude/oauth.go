@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/subdub/internal/lock"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 const (
@@ -199,7 +199,7 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	}
 	defer func() { _ = consumeLock.Unlock() }()
 
-	// Refuse to consume if an isolated `subdub run` session currently owns this slot.
+	// Refuse to consume if an isolated `subhop run` session currently owns this slot.
 	if p.isIsolatedSessionRunning(acctID) {
 		return nil, fmt.Errorf("cannot refresh %s while an isolated claude session is running for this slot", acctID)
 	}
@@ -524,7 +524,7 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 
 	if oauth.IsSetupToken() {
 		if !p.headerProbeEnabled() {
-			msg := "setup-token (user:inference only) cannot query /api/oauth/usage; set SUBDUB_CLAUDE_HEADER_PROBE=1 for 1-token Haiku header probe"
+			msg := "setup-token (user:inference only) cannot query /api/oauth/usage; set SUBHOP_CLAUDE_HEADER_PROBE=1 for 1-token Haiku header probe"
 			_ = p.usageCache.RecordFailure(ctx, key, lease, msg, false, 0)
 			return provider.QuotaSnapshot{
 				Provider:       ProviderName,
@@ -790,7 +790,7 @@ func (p *Provider) headerProbeEnabled() bool {
 	if p.enableHeaderProbe {
 		return true
 	}
-	if v, ok := p.envLookup("SUBDUB_CLAUDE_HEADER_PROBE"); ok {
+	if v, ok := p.envLookup("SUBHOP_CLAUDE_HEADER_PROBE"); ok {
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "1", "true", "yes", "on":
 			return true

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/store"
 )
 
 // Bucket represents a single canonical quota window for an account.

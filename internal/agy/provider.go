@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/subdub/internal/config"
-	"github.com/atbe/subdub/internal/lock"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 var _ provider.Provider = (*Provider)(nil)
@@ -63,7 +63,7 @@ func (p *Provider) Name() string { return "agy" }
 
 func (p *Provider) storageMode() string {
 	mode := strings.ToLower(strings.TrimSpace(p.settings.AgyStorageMode))
-	if env := strings.ToLower(strings.TrimSpace(os.Getenv("SUBDUB_AGY_STORAGE"))); env != "" {
+	if env := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_AGY_STORAGE"))); env != "" {
 		mode = env
 	}
 	switch mode {
@@ -916,7 +916,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 			Name:        "agy.token_file",
 			Status:      "warn",
 			Detail:      "antigravity-oauth-token not present",
-			Remediation: "run `agy` to login or `subdub use --provider agy <account>`",
+			Remediation: "run `agy` to login or `subhop use --provider agy <account>`",
 		})
 	} else {
 		checks = append(checks, provider.DoctorCheck{
@@ -943,7 +943,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Name:        "agy.keyring_drift",
 				Status:      "warn",
 				Detail:      "OS keyring and antigravity-oauth-token file disagree",
-				Remediation: "run `subdub use --provider agy <account> --force` to resync both stores",
+				Remediation: "run `subhop use --provider agy <account> --force` to resync both stores",
 			})
 		} else {
 			checks = append(checks, provider.DoctorCheck{
@@ -970,7 +970,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Name:        "agy.settings_gcp",
 				Status:      "warn",
 				Detail:      detail,
-				Remediation: "re-run `subdub use --provider agy <account>` to sync settings.json",
+				Remediation: "re-run `subhop use --provider agy <account>` to sync settings.json",
 			})
 		}
 		_ = matchAccountID(tf, accts)
@@ -1004,7 +1004,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 			Name:        "agy.journal",
 			Status:      "warn",
 			Detail:      fmt.Sprintf("pending switch journal for target %s", pending.TargetID),
-			Remediation: "run `subdub use --provider agy <account>` to trigger automatic journal recovery",
+			Remediation: "run `subhop use --provider agy <account>` to trigger automatic journal recovery",
 		})
 	} else {
 		checks = append(checks, provider.DoctorCheck{Name: "agy.journal", Status: "ok", Detail: "no pending journal"})
@@ -1030,7 +1030,7 @@ func (p *Provider) SupportsRun() bool { return false }
 
 // RunIsolated returns an unsupported error for agy.
 func (p *Provider) RunIsolated(_ context.Context, _ store.AccountRecord, _ []string, _ bool) (int, error) {
-	return 1, errors.New("isolated parallel `run` is supported for `claude` only; use `subdub use --provider agy <account>`")
+	return 1, errors.New("isolated parallel `run` is supported for `claude` only; use `subhop use --provider agy <account>`")
 }
 
 func describeAccount(rec store.AccountRecord) string {

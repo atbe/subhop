@@ -41,7 +41,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return fmt.Errorf("mkdir parent %s: %w", parent, err)
 	}
-	tmp, err := os.CreateTemp(parent, ".subdub-*.tmp")
+	tmp, err := os.CreateTemp(parent, ".subhop-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}

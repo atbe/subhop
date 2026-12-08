@@ -1,6 +1,6 @@
-# Architecture: `subdub`
+# Architecture: `subhop`
 
-`subdub` is a single, zero-dependency Go 1.24 static binary for managing multiple accounts across AI coding CLIs (`claude` and `agy`, extensible to `codex` and future providers).
+`subhop` is a single, zero-dependency Go 1.24 static binary for managing multiple accounts across AI coding CLIs (`claude` and `agy`, extensible to `codex` and future providers).
 
 Design goals:
 - **Zero external Go dependencies**: Go 1.24 stdlib only (`CGO_ENABLED=0`, using `os.Root`, `crypto/pbkdf2`, `crypto/aes`, `crypto/cipher`), trivial cross-compilation (`linux`/`darwin`/`windows` x `amd64`/`arm64`).
@@ -13,9 +13,9 @@ Design goals:
 ## 1. Repository & Package Layout
 
 ```text
-subdub/
+subhop/
 ├── main.go                           # Thin entry: ldflags Version/Commit + cli.Run(os.Args[1:])
-├── go.mod                            # module github.com/atbe/subdub (go 1.24, zero deps)
+├── go.mod                            # module github.com/atbe/subhop (go 1.24, zero deps)
 ├── docs/
 │   ├── architecture.md               # This document
 │   └── assets/                       # Light/dark SVG hero + architecture diagrams
@@ -55,10 +55,10 @@ No sibling imports between `internal/claude` and `internal/agy`. Lower layers (`
 
 ## 2. Core Data Directory Layout
 
-Default data root (`SUBDUB_HOME` overrides everywhere):
-- Linux / WSL: `${XDG_CONFIG_HOME:-~/.config}/subdub` (mode `0700`)
-- macOS: `~/Library/Application Support/subdub` (or `~/.config/subdub` if `XDG_CONFIG_HOME` is set; mode `0700`)
-- Windows: `%APPDATA%\subdub`
+Default data root (`SUBHOP_HOME` overrides everywhere):
+- Linux / WSL: `${XDG_CONFIG_HOME:-~/.config}/subhop` (mode `0700`)
+- macOS: `~/Library/Application Support/subhop` (or `~/.config/subhop` if `XDG_CONFIG_HOME` is set; mode `0700`)
+- Windows: `%APPDATA%\subhop`
 
 ```text
 <data-root>/
@@ -66,7 +66,7 @@ Default data root (`SUBDUB_HOME` overrides everywhere):
 ├── encryption.key                     # 32-byte random key (0600, created under exclusive lock)
 ├── registry.json                      # Non-authoritative index of accounts, aliases, priority, active/previous
 ├── usage-cache.json                   # Shared multi-surface quota table with claimUntil leases & AIMD backoff
-├── .subdub.lock                      # Global tool mutation lock
+├── .subhop.lock                      # Global tool mutation lock
 ├── .usage-cache.lock                  # Short-lived usage-cache RMW lock (never held across network)
 ├── .journal.json                      # Per-surface rollback journal (present only during live switch commit)
 ├── accounts/
@@ -83,12 +83,12 @@ Default data root (`SUBDUB_HOME` overrides everywhere):
 │   ├── foreign-<provider>-<ts>.enc    # Quarantined unrecognized/foreign live credentials (never overwritten)
 │   └── registry-<ts>.json             # Previous registry backups (keep newest 5)
 └── sessions/
-    └── claude/<id>/                   # Isolated CLAUDE_CONFIG_DIR profiles for `subdub run`
+    └── claude/<id>/                   # Isolated CLAUDE_CONFIG_DIR profiles for `subhop run`
 ```
 
 Security boundary note:
 - Every directory is `0700`; every secret, snapshot, key, registry, and backup file is `0600`.
-- `encryption.key` protects snapshots against casual scraping/leakage of individual files, but copying the entire `<data-root>` includes `encryption.key`. Off-machine backups MUST use `subdub export --encrypt` (passphrase-derived key, never `encryption.key`).
+- `encryption.key` protects snapshots against casual scraping/leakage of individual files, but copying the entire `<data-root>` includes `encryption.key`. Off-machine backups MUST use `subhop export --encrypt` (passphrase-derived key, never `encryption.key`).
 - Fail closed: if any `.enc` snapshot exists while `encryption.key` is missing or unreadable, refuse to overwrite or silently recreate the key; surface a clear error.
 
 ---
@@ -104,12 +104,12 @@ package config
 
 type Paths struct {
     Home          string // User home directory
-    DataDir       string // SUBDUB_HOME or OS config dir
+    DataDir       string // SUBHOP_HOME or OS config dir
     ConfigFile    string // <DataDir>/config.json
     EncryptionKey string // <DataDir>/encryption.key
     RegistryFile  string // <DataDir>/registry.json
     UsageCache    string // <DataDir>/usage-cache.json
-    ToolLock      string // <DataDir>/.subdub.lock
+    ToolLock      string // <DataDir>/.subhop.lock
     UsageLock     string // <DataDir>/.usage-cache.lock
     JournalFile   string // <DataDir>/.journal.json
     AccountsDir   string // <DataDir>/accounts
@@ -158,7 +158,7 @@ Rules & lock ownership:
    - Atomic `os.Mkdir(lockDir, 0o700)`.
    - Background heartbeat touches `os.Chtimes` every `3s`. Exposes `Lost() <-chan struct{}` so holders abort before mutating live files if heartbeat refresh fails past staleness.
    - Staleness: `60s` for Claude credential locks (`.oauth_refresh.lock`, `~/.claude.lock`), `10s` for `~/.claude.json.lock`.
-   - **Serialized stale-lock takeover**: sibling `<lockDir>.takeover` (`5s` staleness) serializes `subdub` waiters against each other (re-checks `stat` mtime before `os.Remove`). Because native Claude Code does not observe `.takeover`, any ambiguous ownership or `ENOENT`/`ENOTEMPTY` race fails closed rather than force-deleting.
+   - **Serialized stale-lock takeover**: sibling `<lockDir>.takeover` (`5s` staleness) serializes `subhop` waiters against each other (re-checks `stat` mtime before `os.Remove`). Because native Claude Code does not observe `.takeover`, any ambiguous ownership or `ENOENT`/`ENOTEMPTY` race fails closed rather than force-deleting.
 
 ```go
 package lock
@@ -196,11 +196,11 @@ Safety invariants:
   - Credential reads open without following symlinks (`O_NOFOLLOW` on Unix) and verify `fstat` is a regular file before reading.
 - **Account ID validation**: Every account ID MUST match `^[a-zA-Z0-9_-]{1,64}$` before constructing any path.
 - **AES-256-GCM Snapshot Vault (`crypto.go`)**:
-  - Prefix `subdub-enc:v1:` + base64(`12B nonce || GCM(ciphertext+tag)`).
+  - Prefix `subhop-enc:v1:` + base64(`12B nonce || GCM(ciphertext+tag)`).
   - 32-byte key in `encryption.key` (`0600`), created atomically under exclusive lock. Fail closed if `.enc` files exist and key is missing.
   - Plaintext snapshot reading is disabled by default when `EncryptSnapshots == true` (accepted only during explicit migration / `--allow-plaintext`).
 - **Authenticated Export/Import (`export.go`)**:
-  - Format: `subdub-export:v1` JSON envelope containing `version`, `kdf` (`pbkdf2-sha256`), `iterations` (`600000`, stdlib `crypto/pbkdf2`), `salt` (16B random), `nonce` (12B random), `aad` (header metadata), `ciphertext` (AES-256-GCM).
+  - Format: `subhop-export:v1` JSON envelope containing `version`, `kdf` (`pbkdf2-sha256`), `iterations` (`600000`, stdlib `crypto/pbkdf2`), `salt` (16B random), `nonce` (12B random), `aad` (header metadata), `ciphertext` (AES-256-GCM).
   - Passphrase read from TTY, stdin (`--passphrase-stdin`), or env var/file; NEVER accepted as a CLI flag value (`argv`).
   - Full bundle is authenticated, decrypted, and schema/ID-validated in memory BEFORE any vault write or `--purge` mutation occurs.
 - **Per-Surface Rollback Journal (`journal.go`)**:
@@ -213,7 +213,7 @@ package store
 import (
     "os"
     "time"
-    "github.com/atbe/subdub/internal/config"
+    "github.com/atbe/subhop/internal/config"
 )
 
 type AccountRecord struct {
@@ -326,7 +326,7 @@ package provider
 import (
     "context"
     "time"
-    "github.com/atbe/subdub/internal/store"
+    "github.com/atbe/subhop/internal/store"
 )
 
 type Bucket struct {
@@ -455,7 +455,7 @@ Exact contracts:
    - Surface `refreshTokenExpiresAt` warnings when `< 7 days` remain.
 6. **Isolated login & parallel `run` (`session.go`)**:
    - `login`: runs `claude auth login` in temp `CLAUDE_CONFIG_DIR` (unsetting `CLAUDE_SECURESTORAGE_CONFIG_DIR`), captures credential + `oauthAccount`, cleans up temp dir.
-   - `run`: seeds `<DataDir>/sessions/claude/<id>/` with `.credentials.json` + `.claude.json` (`oauthAccount` + mirrored `mcpServers`), symlinks `settings.json`, `keybindings.json`, `CLAUDE.md`, `skills/`, `commands/`, `agents/`, `rules/` (plus `projects/` and `history.jsonl` if `shareHistory`, tracked in `.subdub-shared.json`), execs `claude`. If the target is already the active default account, runs plain `claude` to avoid duplicate refresh-token drift.
+   - `run`: seeds `<DataDir>/sessions/claude/<id>/` with `.credentials.json` + `.claude.json` (`oauthAccount` + mirrored `mcpServers`), symlinks `settings.json`, `keybindings.json`, `CLAUDE.md`, `skills/`, `commands/`, `agents/`, `rules/` (plus `projects/` and `history.jsonl` if `shareHistory`, tracked in `.subhop-shared.json`), execs `claude`. If the target is already the active default account, runs plain `claude` to avoid duplicate refresh-token drift.
 
 ### 3.6 `internal/agy`
 
@@ -485,18 +485,18 @@ Exact contracts:
    - `~/.gemini/antigravity-cli/installation_id` (`0600` UUID): claim existing live UUID for first bound account, mint fresh UUIDv4 for subsequent accounts, store in `accounts/agy/<id>.installation_id`, swap atomically on switch.
    - `~/.gemini/antigravity-cli/settings.json` (`0600`): field-level merge `gcp: {project, location}` for `gcp` accounts; remove `gcp` for `consumer`; preserve all other keys (`trustedWorkspaces`, etc.).
 4. **OAuth client discovery & isolated login (`oauth.go`)**:
-   - **Zero hardcoded client IDs/secrets in repo**. Runtime SHA-256 fingerprint scan of installed `agy` binary (unwrapping `#!` scripts up to 3 hops) + env overrides `SUBDUB_AGY_CLIENT_ID` / `SUBDUB_AGY_CLIENT_SECRET` (and GCP equivalents).
+   - **Zero hardcoded client IDs/secrets in repo**. Runtime SHA-256 fingerprint scan of installed `agy` binary (unwrapping `#!` scripts up to 3 hops) + env overrides `SUBHOP_AGY_CLIENT_ID` / `SUBHOP_AGY_CLIENT_SECRET` (and GCP equivalents).
    - Login isolation: on Linux without active Secret Service (or when file-backend bypass marker `antigravity-keyring-unavailable` is pre-seeded inside temp `HOME` with `DBUS_SESSION_BUS_ADDRESS`/`XDG_RUNTIME_DIR` cleared), `--method native` runs `agy` safely in temp `HOME`. On macOS/Windows where `agy` still targets OS Keychain/WinCred regardless of `HOME`, require `--method oauth` (PKCE S256 to `https://accounts.google.com/o/oauth2/auth` -> `https://antigravity.google/oauth-callback`) or a verified pre-seeded keyring bypass marker before spawning `agy`.
 5. **Quota fetching (`quota.go`)**:
    - **Active account fast path**: invoke `agy usage --json` (local first-party CLI, parses `command.data.groups[]`: `Gemini Models` [`gemini-weekly`, `gemini-5h`] and `Claude and GPT models` [`3p-weekly`, `3p-5h`]).
    - **Inactive accounts (explicit refresh / `rotate` only; background auto-polling off by default)**:
      - Per-account isolated `http.Transport` (`TLSClientConfig.ClientSessionCache = nil`, fresh TCP/TLS/H2 connection per account).
      - `POST https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` (fallback `cloudcode-pa.googleapis.com`; 24h project/tier memo; **NEVER call `onboardUser` passively**).
-     - `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` with `User-Agent: antigravity/cli/1.5.26 (subdub/<ver>; os_type=<goos>; arch=<goarch>; auth_method=<method>)`.
+     - `POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` with `User-Agent: antigravity/cli/1.5.26 (subhop/<ver>; os_type=<goos>; arch=<goarch>; auth_method=<method>)`.
      - Parse `Date` header clock skew (>5s), honor `Retry-After` (clamped 30m), cap concurrency at `2` with `200-500ms` jitter.
      - Persist rotated access/refresh tokens back into `Vault` only after verifying token identity matches `acct.Email`/`acct.Subject`.
 6. **Desktop sync guard (`desktop.go`)**:
-   - Opt-in (`--target=desktop|all`, off by default). Detect running Desktop / `agy --hub` via `/proc` (Linux), `ps` (macOS), `tasklist` (Windows), excluding `subdub` PID.
+   - Opt-in (`--target=desktop|all`, off by default). Detect running Desktop / `agy --hub` via `/proc` (Linux), `ps` (macOS), `tasklist` (Windows), excluding `subhop` PID.
    - Refuse Desktop DB mutation while Desktop is running unless `--close-desktop` or `--relaunch` is passed; verify process exit before copying complete SQLite WAL triplet (`Cookies`, `Cookies-wal`, `Cookies-shm`) and complete `Local Storage/leveldb/` directory atomically. Re-verify Desktop is still absent before committing restore.
 
 ### 3.7 `internal/cli`
@@ -528,7 +528,7 @@ Checked-in configs verified via `bunx everystate`:
 
 ## 5. Parallel Implementation Split (Zero File Collisions)
 
-4 build workers implement `subdub` with strictly disjoint file ownership:
+4 build workers implement `subhop` with strictly disjoint file ownership:
 
 | Worker | Owned Paths | Depends On |
 |---|---|---|

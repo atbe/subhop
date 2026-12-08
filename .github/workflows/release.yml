@@ -41,12 +41,12 @@ jobs:
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
               -trimpath \
               -ldflags="-s -w -X main.Version=${VERSION}" \
-              -o "${stage}/subdub" .
+              -o "${stage}/subhop" .
             cp LICENSE README.md "$stage/"
-            tar -C "$stage" -czf "dist/subdub_${VERSION}_${os}_${arch}.tar.gz" subdub LICENSE README.md
+            tar -C "$stage" -czf "dist/subhop_${VERSION}_${os}_${arch}.tar.gz" subhop LICENSE README.md
             rm -rf "$stage"
           done
-          (cd dist && sha256sum subdub_*.tar.gz > checksums.txt)
+          (cd dist && sha256sum subhop_*.tar.gz > checksums.txt)
           cat dist/checksums.txt
           {
             echo "version=${VERSION}"
@@ -60,7 +60,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            dist/subdub_*.tar.gz \
+            dist/subhop_*.tar.gz \
             dist/checksums.txt \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes
@@ -96,7 +96,7 @@ jobs:
         with:
           repository: atbe/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      - name: Update Formula/subdub.rb
+      - name: Update Formula/subhop.rb
         if: steps.check-auth.outputs.mode != 'none'
         env:
           VERSION: ${{ needs.release.outputs.version }}
@@ -107,49 +107,49 @@ jobs:
         run: |
           VER_NO_V="${VERSION#v}"
           mkdir -p Formula
-          cat > Formula/subdub.rb <<EOF
-          class Subdub < Formula
+          cat > Formula/subhop.rb <<EOF
+          class Subhop < Formula
             desc "Unified, crash-safe account switcher for Claude Code and Antigravity CLIs"
-            homepage "https://github.com/atbe/subdub"
+            homepage "https://github.com/atbe/subhop"
             version "${VER_NO_V}"
             license "MIT"
 
             on_macos do
               if Hardware::CPU.arm?
-                url "https://github.com/atbe/subdub/releases/download/${VERSION}/subdub_${VERSION}_darwin_arm64.tar.gz"
+                url "https://github.com/atbe/subhop/releases/download/${VERSION}/subhop_${VERSION}_darwin_arm64.tar.gz"
                 sha256 "${DARWIN_ARM64_SHA}"
               else
-                url "https://github.com/atbe/subdub/releases/download/${VERSION}/subdub_${VERSION}_darwin_amd64.tar.gz"
+                url "https://github.com/atbe/subhop/releases/download/${VERSION}/subhop_${VERSION}_darwin_amd64.tar.gz"
                 sha256 "${DARWIN_AMD64_SHA}"
               end
             end
 
             on_linux do
               if Hardware::CPU.arm?
-                url "https://github.com/atbe/subdub/releases/download/${VERSION}/subdub_${VERSION}_linux_arm64.tar.gz"
+                url "https://github.com/atbe/subhop/releases/download/${VERSION}/subhop_${VERSION}_linux_arm64.tar.gz"
                 sha256 "${LINUX_ARM64_SHA}"
               else
-                url "https://github.com/atbe/subdub/releases/download/${VERSION}/subdub_${VERSION}_linux_amd64.tar.gz"
+                url "https://github.com/atbe/subhop/releases/download/${VERSION}/subhop_${VERSION}_linux_amd64.tar.gz"
                 sha256 "${LINUX_AMD64_SHA}"
               end
             end
 
             def install
-              bin.install "subdub"
+              bin.install "subhop"
             end
 
             test do
-              assert_match "subdub", shell_output("#{bin}/subdub version")
+              assert_match "subhop", shell_output("#{bin}/subhop version")
             end
           end
           EOF
-          sed -i 's/^          //' Formula/subdub.rb
+          sed -i 's/^          //' Formula/subhop.rb
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/subdub.rb
+          git add Formula/subhop.rb
           if git diff --cached --quiet; then
-            echo "Formula/subdub.rb already up to date for ${VERSION}."
+            echo "Formula/subhop.rb already up to date for ${VERSION}."
           else
-            git commit -m "subdub ${VERSION}"
+            git commit -m "subhop ${VERSION}"
             git push origin HEAD
           fi

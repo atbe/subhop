@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/atbe/subdub/internal/config"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
-const defaultReleaseBaseURL = "https://github.com/atbe/subdub"
+const defaultReleaseBaseURL = "https://github.com/atbe/subhop"
 
 // App bundles all CLI dependencies for production wiring and deterministic unit tests.
 type App struct {
@@ -113,7 +113,7 @@ func stdoutIsTerminal() bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
-// Run executes the subdub CLI and returns the process exit code.
+// Run executes the subhop CLI and returns the process exit code.
 func Run(ctx context.Context, app *App, args []string) int {
 	if app == nil {
 		return 1
@@ -215,10 +215,10 @@ func printHelp(w io.Writer, build config.BuildInfo) {
 	if ver == "" {
 		ver = "dev"
 	}
-	_, _ = fmt.Fprintf(w, `subdub (%s) - unified, crash-safe account switcher for Claude Code and Antigravity CLIs
+	_, _ = fmt.Fprintf(w, `subhop (%s) - unified, crash-safe account switcher for Claude Code and Antigravity CLIs
 
 Usage:
-  subdub [global-flags] <command> [flags]
+  subhop [global-flags] <command> [flags]
 
 Global Flags:
   --json         Emit structured JSON output
@@ -252,21 +252,21 @@ Vault & System Commands:
   rebuild        Reconstruct registry.json from authoritative vault snapshots
   config         Inspect or initialize config.json (--init, --path, --json)
   completion     Generate dynamic shell completions (bash, zsh, fish)
-  upgrade        Self-update subdub from GitHub Releases with SHA-256 verification (alias: update)
+  upgrade        Self-update subhop from GitHub Releases with SHA-256 verification (alias: update)
   verify         Verify the running binary SHA-256 against official GitHub Release checksums
   version        Print version, VCS metadata, and binary SHA-256 (--verbose, --json)
 
 Examples:
-  subdub init
-  subdub status
-  subdub list --provider claude
-  subdub use claude work
-  subdub use -
-  subdub rotate --provider agy --family gemini --dry-run
-  subdub run --provider claude work -- -p "hello"
-  subdub export -o accounts.subdub --passphrase-file ~/.secret
-  subdub doctor --json
-  subdub completion zsh
+  subhop init
+  subhop status
+  subhop list --provider claude
+  subhop use claude work
+  subhop use -
+  subhop rotate --provider agy --family gemini --dry-run
+  subhop run --provider claude work -- -p "hello"
+  subhop export -o accounts.subhop --passphrase-file ~/.secret
+  subhop doctor --json
+  subhop completion zsh
 `, ver)
 }
 
@@ -317,7 +317,7 @@ func (a *App) resolveAccount(reg *store.Registry, provFilter, target string) (st
 		if provFilter == "" {
 			provFilter = a.inferSingleProvider(reg)
 			if provFilter == "" {
-				return store.AccountRecord{}, errors.New("specify provider when using '-' with multiple providers (e.g. 'subdub use claude -')")
+				return store.AccountRecord{}, errors.New("specify provider when using '-' with multiple providers (e.g. 'subhop use claude -')")
 			}
 		}
 		st, ok := reg.Providers[provFilter]
@@ -336,7 +336,7 @@ func (a *App) resolveAccount(reg *store.Registry, provFilter, target string) (st
 		if provFilter != "" {
 			return store.AccountRecord{}, fmt.Errorf("no saved accounts for provider %q", provFilter)
 		}
-		return store.AccountRecord{}, errors.New("no saved accounts found (run 'subdub add' or 'subdub init')")
+		return store.AccountRecord{}, errors.New("no saved accounts found (run 'subhop add' or 'subhop init')")
 	}
 
 	// 1) Exact ID match.
@@ -436,7 +436,7 @@ func ambiguousAccountError(target string, matches []store.AccountRecord) error {
 	for _, m := range matches {
 		parts = append(parts, fmt.Sprintf("%s:%s", m.Provider, accountDisplayName(m.Alias, m.Email, m.ID)))
 	}
-	return fmt.Errorf("ambiguous account %q matches %s (specify provider, e.g. 'subdub use <provider> %s')", target, strings.Join(parts, ", "), target)
+	return fmt.Errorf("ambiguous account %q matches %s (specify provider, e.g. 'subhop use <provider> %s')", target, strings.Join(parts, ", "), target)
 }
 
 // buildSlots resolves live identity and cached quota for every account under the selected providers.

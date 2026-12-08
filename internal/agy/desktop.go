@@ -109,7 +109,7 @@ func detectWindowsTasklist(ctx context.Context) DesktopStatus {
 
 func classifyProcessLine(cmd string, pid int, st *DesktopStatus) {
 	lower := strings.ToLower(cmd)
-	if strings.Contains(lower, "subdub") {
+	if strings.Contains(lower, "subhop") {
 		return
 	}
 	if strings.Contains(lower, "antigravity.app/contents/macos/antigravity") ||

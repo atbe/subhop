@@ -1,6 +1,6 @@
-# subdub Contributor & Agent Instructions
+# subhop Contributor & Agent Instructions
 
-`subdub` is a zero-dependency Go 1.24 single-binary CLI for safely managing and switching local accounts across Claude Code (`claude`) and Antigravity (`agy`).
+`subhop` is a zero-dependency Go 1.24 single-binary CLI for safely managing and switching local accounts across Claude Code (`claude`) and Antigravity (`agy`).
 
 ## Architecture & Source Layout
 

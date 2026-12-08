@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug or unexpected behavior in subdub
+about: Report a bug or unexpected behavior in subhop
 title: "bug: "
 labels: bug
 ---
@@ -13,7 +13,7 @@ A clear, concise description of the bug.
 2. Observe `...`
 
 ## Environment
-- `subdub version --verbose` output:
-- `subdub doctor` output (redact emails or personal paths if desired; never paste OAuth tokens):
+- `subhop version --verbose` output:
+- `subhop doctor` output (redact emails or personal paths if desired; never paste OAuth tokens):
 - OS & architecture:
 - Installed provider CLI versions (`claude --version`, `agy --version`):

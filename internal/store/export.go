@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	exportFormatVersion = "subdub-export:v1"
+	exportFormatVersion = "subhop-export:v1"
 	exportKDF           = "pbkdf2-sha256"
 	exportIterations    = 600000
 	exportMinIterations = 100000

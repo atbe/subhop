@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest a new capability or UX improvement for subdub
+about: Suggest a new capability or UX improvement for subhop
 title: "feat: "
 labels: enhancement
 ---
@@ -9,4 +9,4 @@ labels: enhancement
 What feels awkward, unsafe, or unsupported today?
 
 ## Proposed solution
-How should `subdub` behave (commands, flags, output format, or provider integration)?
+How should `subhop` behave (commands, flags, output format, or provider integration)?

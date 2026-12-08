@@ -1,6 +1,6 @@
-# subdub Documentation
+# subhop Documentation
 
-Focused guides for installing, operating, verifying, and extending `subdub`.
+Focused guides for installing, operating, verifying, and extending `subhop`.
 
 ## Guides
 

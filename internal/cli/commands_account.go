@@ -9,9 +9,9 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/atbe/subdub/internal/lock"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 const toolLockTimeout = 10 * time.Second
@@ -77,7 +77,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 			if *provFlag != "" && !strings.EqualFold(j.Provider, *provFlag) {
 				continue
 			}
-			warnings = append(warnings, fmt.Sprintf("pending crash journal for %s (target=%s); run 'subdub rebuild --recover-journal' or 'subdub doctor'", j.Provider, j.TargetID))
+			warnings = append(warnings, fmt.Sprintf("pending crash journal for %s (target=%s); run 'subhop rebuild --recover-journal' or 'subhop doctor'", j.Provider, j.TargetID))
 		}
 	}
 
@@ -115,7 +115,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 			warnings = append(warnings, fmt.Sprintf("%s: live credential appears wiped (re-login or switch to a healthy account)", p.Name()))
 		}
 		if psRow.Live.KeyringFileDrift {
-			warnings = append(warnings, fmt.Sprintf("%s: keyring/file storage drift detected (run 'subdub doctor')", p.Name()))
+			warnings = append(warnings, fmt.Sprintf("%s: keyring/file storage drift detected (run 'subhop doctor')", p.Name()))
 		}
 		summaries = append(summaries, psRow)
 	}
@@ -158,7 +158,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 						_, _ = fmt.Fprintf(a.Stdout, "  windows: 5h %s | weekly %s\n", fiveH, wk)
 					}
 				} else {
-					_, _ = fmt.Fprintf(a.Stdout, "  quota: %snot cached (run 'subdub usage --refresh')%s\n", pal.dim, pal.reset)
+					_, _ = fmt.Fprintf(a.Stdout, "  quota: %snot cached (run 'subhop usage --refresh')%s\n", pal.dim, pal.reset)
 				}
 			}
 		} else if s.Live.Found {
@@ -166,7 +166,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 			if liveDesc == "" {
 				liveDesc = s.Live.Source
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "  %sunmanaged live session%s (%s) - run 'subdub add --provider %s'\n", pal.amber, pal.reset, liveDesc, s.Provider)
+			_, _ = fmt.Fprintf(a.Stdout, "  %sunmanaged live session%s (%s) - run 'subhop add --provider %s'\n", pal.amber, pal.reset, liveDesc, s.Provider)
 		} else {
 			_, _ = fmt.Fprintf(a.Stdout, "  %sno active session%s (%d saved)\n", pal.dim, pal.reset, s.TotalAccounts)
 		}
@@ -214,7 +214,7 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 		})
 	}
 	if len(slots) == 0 {
-		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts. Run 'subdub init' or 'subdub add --provider <claude|agy>'.")
+		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts. Run 'subhop init' or 'subhop add --provider <claude|agy>'.")
 		return 0
 	}
 
@@ -295,7 +295,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	switch len(pos) {
 	case 0:
 		if !a.IsTTY() {
-			return a.fail(g, 2, errors.New("account target required in non-interactive mode (usage: subdub use [provider] <alias|email|id|->)"))
+			return a.fail(g, 2, errors.New("account target required in non-interactive mode (usage: subhop use [provider] <alias|email|id|->)"))
 		}
 		ps, err := a.selectedProviders(provFilter)
 		if err != nil {
@@ -337,7 +337,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 		provFilter = strings.ToLower(pos[0])
 		target = pos[1]
 	default:
-		return a.fail(g, 2, errors.New("usage: subdub use [provider] <alias|email|id|->"))
+		return a.fail(g, 2, errors.New("usage: subhop use [provider] <alias|email|id|->"))
 	}
 
 	rec, err := a.resolveAccount(reg, provFilter, target)
@@ -500,7 +500,7 @@ func (a *App) cmdRemove(ctx context.Context, g GlobalFlags, args []string) int {
 		provFilter = strings.ToLower(pos[0])
 		target = pos[1]
 	default:
-		return a.fail(g, 2, errors.New("usage: subdub remove [provider] <target> [--yes]"))
+		return a.fail(g, 2, errors.New("usage: subhop remove [provider] <target> [--yes]"))
 	}
 
 	reg, err := a.Vault.LoadRegistry()
@@ -580,7 +580,7 @@ func (a *App) cmdAlias(ctx context.Context, g GlobalFlags, args []string) int {
 		target = pos[1]
 		newAlias = strings.TrimSpace(pos[2])
 	default:
-		return a.fail(g, 2, errors.New("usage: subdub alias [provider] <target> <new-alias>"))
+		return a.fail(g, 2, errors.New("usage: subhop alias [provider] <target> <new-alias>"))
 	}
 
 	if newAlias == "-" {
@@ -659,10 +659,10 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 			provName = strings.ToLower(pos[0])
 			target = pos[1]
 		} else {
-			return a.fail(g, 2, errors.New("usage: subdub run [--provider claude] <target> -- [args...]"))
+			return a.fail(g, 2, errors.New("usage: subhop run [--provider claude] <target> -- [args...]"))
 		}
 	default:
-		return a.fail(g, 2, errors.New("usage: subdub run [--provider claude] <target> -- [args...]"))
+		return a.fail(g, 2, errors.New("usage: subhop run [--provider claude] <target> -- [args...]"))
 	}
 
 	p, err := a.providerByName(provName)

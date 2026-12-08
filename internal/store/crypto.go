@@ -14,11 +14,11 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/atbe/subdub/internal/lock"
+	"github.com/atbe/subhop/internal/lock"
 )
 
 const (
-	encPrefix  = "subdub-enc:v1:"
+	encPrefix  = "subhop-enc:v1:"
 	aesKeySize = 32
 )
 

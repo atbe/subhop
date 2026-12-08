@@ -11,8 +11,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/atbe/subdub/internal/lock"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/store"
 )
 
 const (

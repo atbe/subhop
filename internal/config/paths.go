@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// Paths holds resolved filesystem paths for subdub state and locks.
+// Paths holds resolved filesystem paths for subhop state and locks.
 type Paths struct {
 	Home          string
 	DataDir       string
@@ -24,13 +24,13 @@ type Paths struct {
 	SessionsDir   string
 }
 
-// ResolvePaths resolves subdub paths from the current process environment.
+// ResolvePaths resolves subhop paths from the current process environment.
 func ResolvePaths() (Paths, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return Paths{}, errors.New("cannot determine user home directory")
 	}
-	dataDir := strings.TrimSpace(os.Getenv("SUBDUB_HOME"))
+	dataDir := strings.TrimSpace(os.Getenv("SUBHOP_HOME"))
 	if dataDir != "" {
 		dataDir = expandTilde(home, dataDir)
 	} else {
@@ -50,7 +50,7 @@ func ResolvePathsFor(home, dataDir string) Paths {
 		EncryptionKey: filepath.Join(dataDir, "encryption.key"),
 		RegistryFile:  filepath.Join(dataDir, "registry.json"),
 		UsageCache:    filepath.Join(dataDir, "usage-cache.json"),
-		ToolLock:      filepath.Join(dataDir, ".subdub.lock"),
+		ToolLock:      filepath.Join(dataDir, ".subhop.lock"),
 		UsageLock:     filepath.Join(dataDir, ".usage-cache.lock"),
 		JournalFile:   filepath.Join(dataDir, ".journal.json"),
 		AccountsDir:   filepath.Join(dataDir, "accounts"),
@@ -65,23 +65,23 @@ func defaultDataDir(home string) string {
 		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 			p := expandTilde(home, xdg)
 			if filepath.IsAbs(p) {
-				return filepath.Join(p, "subdub")
+				return filepath.Join(p, "subhop")
 			}
 		}
-		return filepath.Join(home, "Library", "Application Support", "subdub")
+		return filepath.Join(home, "Library", "Application Support", "subhop")
 	case "windows":
 		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-			return filepath.Join(appData, "subdub")
+			return filepath.Join(appData, "subhop")
 		}
-		return filepath.Join(home, "AppData", "Roaming", "subdub")
+		return filepath.Join(home, "AppData", "Roaming", "subhop")
 	default:
 		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 			p := expandTilde(home, xdg)
 			if filepath.IsAbs(p) {
-				return filepath.Join(p, "subdub")
+				return filepath.Join(p, "subhop")
 			}
 		}
-		return filepath.Join(home, ".config", "subdub")
+		return filepath.Join(home, ".config", "subhop")
 	}
 }
 

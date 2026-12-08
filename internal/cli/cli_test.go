@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/subdub/internal/config"
-	"github.com/atbe/subdub/internal/provider"
-	"github.com/atbe/subdub/internal/store"
+	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 const (
@@ -235,7 +235,7 @@ type testHarness struct {
 func newHarness(t *testing.T) *testHarness {
 	t.Helper()
 	dir := t.TempDir()
-	paths := config.ResolvePathsFor(dir, filepath.Join(dir, "subdub"))
+	paths := config.ResolvePathsFor(dir, filepath.Join(dir, "subhop"))
 	settings := config.DefaultSettings()
 	vault, err := store.OpenVault(paths, settings)
 	if err != nil {
@@ -397,12 +397,12 @@ func assertNoCanaries(t *testing.T, label, out, errOut string) {
 func TestHelpAndVersion(t *testing.T) {
 	h := newHarness(t)
 	code, out, _ := h.run("--help")
-	if code != 0 || !strings.Contains(out, "subdub (v0.1.0)") {
+	if code != 0 || !strings.Contains(out, "subhop (v0.1.0)") {
 		t.Fatalf("help failed: code=%d out=%q", code, out)
 	}
 
 	code, out, _ = h.run("version")
-	if code != 0 || strings.TrimSpace(out) != "subdub v0.1.0" {
+	if code != 0 || strings.TrimSpace(out) != "subhop v0.1.0" {
 		t.Fatalf("version failed: code=%d out=%q", code, out)
 	}
 
@@ -659,19 +659,19 @@ func TestExportImportBackupRestoreRebuildInitConfigAndCompletion(t *testing.T) {
 	if err := os.WriteFile(passPath, []byte("strong-test-passphrase\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	exportPath := filepath.Join(h.dir, "bundle.subdub")
+	exportPath := filepath.Join(h.dir, "bundle.subhop")
 	code, out, errOut := h.run("export", "-o", exportPath, "--passphrase-file", passPath, "--json")
-	if code != 0 || !strings.Contains(out, `"subdub-export:v1"`) {
+	if code != 0 || !strings.Contains(out, `"subhop-export:v1"`) {
 		t.Fatalf("export failed: %d out=%q err=%q", code, out, errOut)
 	}
 
 	// Import --purge --yes via env var.
-	h.env["SUBDUB_EXPORT_PASSPHRASE"] = "strong-test-passphrase"
+	h.env["SUBHOP_EXPORT_PASSPHRASE"] = "strong-test-passphrase"
 	code, out, errOut = h.run("import", exportPath, "--purge", "--yes", "--json")
 	if code != 0 || !strings.Contains(out, `"imported": 4`) {
 		t.Fatalf("import failed: %d out=%q err=%q", code, out, errOut)
 	}
-	delete(h.env, "SUBDUB_EXPORT_PASSPHRASE")
+	delete(h.env, "SUBHOP_EXPORT_PASSPHRASE")
 
 	// Backup create, list, restore --latest.
 	code, out, errOut = h.run("backup", "create", "--provider", "claude", "--json")
@@ -742,17 +742,17 @@ func buildTestTarGz(t *testing.T, name string, payload []byte) []byte {
 }
 
 func TestUpgradeVerifyAndHomebrewGuard(t *testing.T) {
-	if !IsHomebrewManagedPath("/opt/homebrew/Cellar/subdub/0.1.0/bin/subdub") {
+	if !IsHomebrewManagedPath("/opt/homebrew/Cellar/subhop/0.1.0/bin/subhop") {
 		t.Fatal("expected /opt/homebrew/ to be detected as Homebrew")
 	}
-	if IsHomebrewManagedPath("/home/user/.local/bin/subdub") {
+	if IsHomebrewManagedPath("/home/user/.local/bin/subhop") {
 		t.Fatal("did not expect ~/.local/bin to be detected as Homebrew")
 	}
 
 	h := newHarness(t)
-	newBin := []byte("#!/bin/sh\necho subdub v0.2.0\n")
-	assetName := fmt.Sprintf("subdub_v0.2.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
-	archive := buildTestTarGz(t, "subdub", newBin)
+	newBin := []byte("#!/bin/sh\necho subhop v0.2.0\n")
+	assetName := fmt.Sprintf("subhop_v0.2.0_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	archive := buildTestTarGz(t, "subhop", newBin)
 	sum := sha256.Sum256(archive)
 	checksums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
 
@@ -774,7 +774,7 @@ func TestUpgradeVerifyAndHomebrewGuard(t *testing.T) {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	exePath := filepath.Join(binDir, "subdub")
+	exePath := filepath.Join(binDir, "subhop")
 	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -811,7 +811,7 @@ func TestUpgradeVerifyAndHomebrewGuard(t *testing.T) {
 
 	// Verify confirms local binary matches v0.2.0 release byte-for-byte (text & json).
 	code, out, errOut = h.run("verify")
-	if code != 0 || !strings.Contains(out, "Verified subdub v0.2.0") {
+	if code != 0 || !strings.Contains(out, "Verified subhop v0.2.0") {
 		t.Fatalf("verify text failed: %d out=%q err=%q", code, out, errOut)
 	}
 	code, out, errOut = h.run("verify", "--json")
@@ -829,10 +829,10 @@ func TestUpgradeVerifyAndHomebrewGuard(t *testing.T) {
 	}
 
 	// Homebrew Cellar guard blocks self-update cleanly (text & json).
-	h.app.ExecutablePath = func() (string, error) { return "/opt/homebrew/Cellar/subdub/0.1.0/bin/subdub", nil }
+	h.app.ExecutablePath = func() (string, error) { return "/opt/homebrew/Cellar/subhop/0.1.0/bin/subhop", nil }
 	h.app.Build.Version = "v0.1.0"
 	code, out, _ = h.run("upgrade")
-	if code != 1 || !strings.Contains(out, "brew upgrade subdub") {
+	if code != 1 || !strings.Contains(out, "brew upgrade subhop") {
 		t.Fatalf("expected Homebrew guard text exit 1, got %d out=%q", code, out)
 	}
 	code, out, _ = h.run("upgrade", "--json")
@@ -967,10 +967,10 @@ func TestEdgeCasesPickerPassphraseResolutionAndTextOutputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.claude.doctorChecks = []provider.DoctorCheck{
-		{Name: "claude.broken", Status: "fail", Detail: "missing creds", Remediation: "subdub login --provider claude"},
+		{Name: "claude.broken", Status: "fail", Detail: "missing creds", Remediation: "subhop login --provider claude"},
 	}
 	code, out, _ = h.run("doctor")
-	if code != 1 || !strings.Contains(out, "refresh_intent") || !strings.Contains(out, "fix: subdub login") {
+	if code != 1 || !strings.Contains(out, "refresh_intent") || !strings.Contains(out, "fix: subhop login") {
 		t.Fatalf("doctor fail/intent check failed: %d out=%q", code, out)
 	}
 

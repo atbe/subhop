@@ -8,7 +8,7 @@ import (
 
 func (a *App) cmdCompletion(g GlobalFlags, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(a.Stdout, "Usage: subdub completion <bash|zsh|fish>")
+		_, _ = fmt.Fprintln(a.Stdout, "Usage: subhop completion <bash|zsh|fish>")
 		return 0
 	}
 	script, err := CompletionScript(args[0])
@@ -22,9 +22,9 @@ func (a *App) cmdCompletion(g GlobalFlags, args []string) int {
 // cmdDynamicComplete prints completion candidates (read-only, zero secrets) for shell scripts.
 // Supported forms:
 //
-//	subdub __complete accounts [provider] [prefix]
-//	subdub __complete providers [prefix]
-//	subdub __complete-accounts [provider] [prefix]
+//	subhop __complete accounts [provider] [prefix]
+//	subhop __complete providers [prefix]
+//	subhop __complete-accounts [provider] [prefix]
 func (a *App) cmdDynamicComplete(args []string) int {
 	kind := "accounts"
 	rest := args
@@ -120,8 +120,8 @@ func CompletionScript(shell string) (string, error) {
 	}
 }
 
-const bashCompletionScript = `# bash completion for subdub
-_subdub_completions() {
+const bashCompletionScript = `# bash completion for subhop
+_subhop_completions() {
   local cur prev cmd cmds
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
@@ -136,7 +136,7 @@ _subdub_completions() {
   cmd="${COMP_WORDS[1]}"
   case "${prev}" in
     --provider)
-      COMPREPLY=( $(compgen -W "$(subdub __complete providers 2>/dev/null)" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       return 0
       ;;
     --family)
@@ -155,7 +155,7 @@ _subdub_completions() {
           prov="${COMP_WORDS[2]}"
         fi
         local dyn
-        dyn="$(subdub __complete providers 2>/dev/null) $(subdub __complete accounts "${prov}" "${cur}" 2>/dev/null)"
+        dyn="$(subhop __complete providers 2>/dev/null) $(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
         COMPREPLY=( $(compgen -W "${dyn}" -- "${cur}") )
       fi
       ;;
@@ -206,24 +206,24 @@ _subdub_completions() {
       ;;
   esac
 }
-complete -F _subdub_completions subdub
+complete -F _subhop_completions subhop
 `
 
-const zshCompletionScript = `#compdef subdub
+const zshCompletionScript = `#compdef subhop
 
-_subdub_accounts() {
+_subhop_accounts() {
   local -a accts
-  accts=(${(f)"$(subdub __complete accounts "$1" 2>/dev/null)"})
+  accts=(${(f)"$(subhop __complete accounts "$1" 2>/dev/null)"})
   _describe 'account' accts
 }
 
-_subdub_providers() {
+_subhop_providers() {
   local -a provs
-  provs=(${(f)"$(subdub __complete providers 2>/dev/null)"})
+  provs=(${(f)"$(subhop __complete providers 2>/dev/null)"})
   _describe 'provider' provs
 }
 
-_subdub() {
+_subhop() {
   local -a commands
   commands=(
     'status:Show active accounts, quota headroom, and warnings'
@@ -248,7 +248,7 @@ _subdub() {
     'doctor:Run read-only vault and provider health checks'
     'config:Show or initialize config.json'
     'completion:Generate shell completion scripts (bash, zsh, fish)'
-    'upgrade:Self-update subdub from GitHub Releases'
+    'upgrade:Self-update subhop from GitHub Releases'
     'update:Alias for upgrade'
     'verify:Verify binary SHA-256 against GitHub Release'
     'version:Print version and binary SHA-256'
@@ -261,8 +261,8 @@ _subdub() {
 
   case "$words[2]" in
     use|switch|remove|rm|alias|run)
-      _subdub_providers
-      _subdub_accounts "$words[3]"
+      _subhop_providers
+      _subhop_accounts "$words[3]"
       ;;
     completion)
       _values 'shell' bash zsh fish
@@ -279,33 +279,33 @@ _subdub() {
   esac
 }
 
-_subdub "$@"
+_subhop "$@"
 `
 
-const fishCompletionScript = `# fish completion for subdub
-complete -c subdub -f
-complete -c subdub -n "__fish_use_subcommand" -a "status" -d "Show active accounts and quota headroom"
-complete -c subdub -n "__fish_use_subcommand" -a "list ls" -d "List saved accounts"
-complete -c subdub -n "__fish_use_subcommand" -a "use switch" -d "Switch active account"
-complete -c subdub -n "__fish_use_subcommand" -a "add" -d "Adopt live CLI account"
-complete -c subdub -n "__fish_use_subcommand" -a "login" -d "Run isolated account login"
-complete -c subdub -n "__fish_use_subcommand" -a "remove rm" -d "Remove saved account"
-complete -c subdub -n "__fish_use_subcommand" -a "alias" -d "Set account alias"
-complete -c subdub -n "__fish_use_subcommand" -a "usage" -d "Show quota and reset timers"
-complete -c subdub -n "__fish_use_subcommand" -a "rotate" -d "Rotate to highest-headroom account"
-complete -c subdub -n "__fish_use_subcommand" -a "run" -d "Launch isolated parallel session"
-complete -c subdub -n "__fish_use_subcommand" -a "export" -d "Export encrypted account archive"
-complete -c subdub -n "__fish_use_subcommand" -a "import" -d "Import encrypted account archive"
-complete -c subdub -n "__fish_use_subcommand" -a "backup" -d "Manage vault backups"
-complete -c subdub -n "__fish_use_subcommand" -a "restore" -d "Restore vault backup"
-complete -c subdub -n "__fish_use_subcommand" -a "rebuild" -d "Rebuild registry from snapshots"
-complete -c subdub -n "__fish_use_subcommand" -a "init" -d "One-step onboarding"
-complete -c subdub -n "__fish_use_subcommand" -a "doctor" -d "Read-only health diagnostics"
-complete -c subdub -n "__fish_use_subcommand" -a "config" -d "Show or initialize config"
-complete -c subdub -n "__fish_use_subcommand" -a "completion" -d "Generate shell completions"
-complete -c subdub -n "__fish_use_subcommand" -a "upgrade update" -d "Self-update from GitHub Releases"
-complete -c subdub -n "__fish_use_subcommand" -a "verify" -d "Verify binary SHA-256"
-complete -c subdub -n "__fish_use_subcommand" -a "version" -d "Print version info"
-complete -c subdub -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
-complete -c subdub -n "__fish_seen_subcommand_from use switch remove rm alias run" -a "(subdub __complete providers 2>/dev/null; subdub __complete accounts 2>/dev/null)"
+const fishCompletionScript = `# fish completion for subhop
+complete -c subhop -f
+complete -c subhop -n "__fish_use_subcommand" -a "status" -d "Show active accounts and quota headroom"
+complete -c subhop -n "__fish_use_subcommand" -a "list ls" -d "List saved accounts"
+complete -c subhop -n "__fish_use_subcommand" -a "use switch" -d "Switch active account"
+complete -c subhop -n "__fish_use_subcommand" -a "add" -d "Adopt live CLI account"
+complete -c subhop -n "__fish_use_subcommand" -a "login" -d "Run isolated account login"
+complete -c subhop -n "__fish_use_subcommand" -a "remove rm" -d "Remove saved account"
+complete -c subhop -n "__fish_use_subcommand" -a "alias" -d "Set account alias"
+complete -c subhop -n "__fish_use_subcommand" -a "usage" -d "Show quota and reset timers"
+complete -c subhop -n "__fish_use_subcommand" -a "rotate" -d "Rotate to highest-headroom account"
+complete -c subhop -n "__fish_use_subcommand" -a "run" -d "Launch isolated parallel session"
+complete -c subhop -n "__fish_use_subcommand" -a "export" -d "Export encrypted account archive"
+complete -c subhop -n "__fish_use_subcommand" -a "import" -d "Import encrypted account archive"
+complete -c subhop -n "__fish_use_subcommand" -a "backup" -d "Manage vault backups"
+complete -c subhop -n "__fish_use_subcommand" -a "restore" -d "Restore vault backup"
+complete -c subhop -n "__fish_use_subcommand" -a "rebuild" -d "Rebuild registry from snapshots"
+complete -c subhop -n "__fish_use_subcommand" -a "init" -d "One-step onboarding"
+complete -c subhop -n "__fish_use_subcommand" -a "doctor" -d "Read-only health diagnostics"
+complete -c subhop -n "__fish_use_subcommand" -a "config" -d "Show or initialize config"
+complete -c subhop -n "__fish_use_subcommand" -a "completion" -d "Generate shell completions"
+complete -c subhop -n "__fish_use_subcommand" -a "upgrade update" -d "Self-update from GitHub Releases"
+complete -c subhop -n "__fish_use_subcommand" -a "verify" -d "Verify binary SHA-256"
+complete -c subhop -n "__fish_use_subcommand" -a "version" -d "Print version info"
+complete -c subhop -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
+complete -c subhop -n "__fish_seen_subcommand_from use switch remove rm alias run" -a "(subhop __complete providers 2>/dev/null; subhop __complete accounts 2>/dev/null)"
 `
