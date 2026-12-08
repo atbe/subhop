@@ -1000,6 +1000,49 @@ func TestUsageAPINormalizationBackoffAndHaikuHeaderProbe(t *testing.T) {
 	}
 }
 
+func TestBuildClaudeUsageBucketsPreciseAndScopedLimits(t *testing.T) {
+	raw := []byte(`{
+		"five_hour": null,
+		"seven_day": {
+			"utilization": 11.0,
+			"utilization_precise": 10.6,
+			"resets_at": "2026-12-09T03:59:59.973084+00:00"
+		},
+		"limits": [
+			{
+				"kind": "weekly_all",
+				"group": "weekly",
+				"percent": 11,
+				"percent_precise": 10.6,
+				"resets_at": "2026-12-09T03:59:59.973084+00:00",
+				"scope": null
+			},
+			{
+				"kind": "weekly_scoped",
+				"group": "weekly",
+				"percent": 15,
+				"percent_precise": 15.0,
+				"resets_at": "2026-12-09T03:59:59.973201+00:00",
+				"scope": {"model": {"id": null, "display_name": "Fable"}}
+			}
+		]
+	}`)
+	var parsed usageAPIResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	buckets := buildClaudeUsageBuckets(parsed)
+	if len(buckets) != 2 {
+		t.Fatalf("expected 2 deduplicated buckets (Claude 7d + Fable 7d), got %d: %+v", len(buckets), buckets)
+	}
+	if buckets[0].Group != "Claude" || buckets[0].RemainingPct != 89.4 || buckets[0].ResetsAt == nil {
+		t.Fatalf("unexpected primary bucket: %+v", buckets[0])
+	}
+	if buckets[1].Group != "Fable" || buckets[1].ID != "7d-fable" || buckets[1].RemainingPct != 85.0 {
+		t.Fatalf("unexpected scoped model bucket: %+v", buckets[1])
+	}
+}
+
 func TestIsolatedLoginAndParallelRun(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell fake claude binary test")

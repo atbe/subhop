@@ -26,32 +26,30 @@ func PickAccount(in io.Reader, out io.Writer, title string, slots []provider.Slo
 	for i, s := range slots {
 		marker := " "
 		if s.Active {
-			marker = p.green + "*" + p.reset
+			marker = p.green + "●" + p.reset
 		}
 		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
-		quotaStr := ""
-		if s.Quota != nil && s.Quota.BindingRemPct != nil {
-			quotaStr = "  " + RenderQuotaBar(*s.Quota.BindingRemPct, p)
-			if s.Quota.Stale {
-				quotaStr += " " + p.amber + "(stale)" + p.reset
-			}
-		} else {
-			quotaStr = "  " + p.dim + "[quota unavailable]" + p.reset
+		planBadge := RenderPlanBadge(s.Record.Plan, s.Record.AuthMethod, p)
+		var badges []string
+		if planBadge != "" {
+			badges = append(badges, planBadge)
 		}
-		flags := ""
+		if s.Active {
+			badges = append(badges, p.green+"active"+p.reset)
+		}
 		if s.Record.Quarantined {
-			flags += " " + p.red + "[quarantined]" + p.reset
+			badges = append(badges, p.red+"[quarantined]"+p.reset)
 		}
 		if s.Record.Disabled {
-			flags += " " + p.dim + "[disabled]" + p.reset
+			badges = append(badges, p.dim+"[disabled]"+p.reset)
 		}
-		_, _ = fmt.Fprintf(out, "  %s %2d) [%s] %-32s%s%s\n", marker, i+1, s.Record.Provider, name, quotaStr, flags)
-		if s.Quota != nil && len(s.Quota.Buckets) > 0 {
-			fiveH := formatBucketSummary(s.Quota, "5h", now)
-			wk := formatBucketSummary(s.Quota, "weekly", now)
-			if fiveH != "-" || wk != "-" {
-				_, _ = fmt.Fprintf(out, "        %s5h: %s | weekly: %s%s\n", p.dim, fiveH, wk, p.reset)
-			}
+		row := fmt.Sprintf("  %s %2d) %s  %s%s%s", marker, i+1, RenderProviderTag(s.Record.Provider, p), p.bold, name, p.reset)
+		if len(badges) > 0 {
+			row += " " + strings.Join(badges, " ")
+		}
+		_, _ = fmt.Fprintln(out, row)
+		for _, ql := range RenderQuotaLines(s.Record.Provider, s.Quota, p, now, "        ") {
+			_, _ = fmt.Fprintln(out, ql)
 		}
 	}
 	_, _ = fmt.Fprintf(out, "Select account [1-%d] (or q to cancel): ", len(slots))

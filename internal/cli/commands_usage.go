@@ -4,11 +4,17 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"text/tabwriter"
+	"sync"
 	"time"
 
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
+)
+
+const (
+	autoFetchTimeout     = 5 * time.Second
+	forceRefreshTimeout  = 15 * time.Second
+	maxQuotaFetchWorkers = 4
 )
 
 func freshnessForProvider(provName string) time.Duration {
@@ -18,16 +24,34 @@ func freshnessForProvider(provName string) time.Duration {
 	return provider.DefaultAgyFreshness
 }
 
-// loadQuotas coordinates lease-based UsageCache reservations with unlocked FetchQuota calls.
+type quotaFetchOptions struct {
+	AutoFetch    bool
+	ForceRefresh bool
+	ShowProgress bool
+}
+
+type quotaFetchTask struct {
+	prov     provider.Provider
+	acct     store.AccountRecord
+	key      string
+	isActive bool
+	floor    time.Duration
+}
+
+// loadQuotas coordinates concurrent, bounded-timeout quota fetching across providers
+// while honoring UsageCache leases, freshness floors, and rate-limit backoff.
 func (a *App) loadQuotas(
 	ctx context.Context,
 	ps []provider.Provider,
 	reg *store.Registry,
 	liveByProv map[string]provider.LiveIdentity,
-	refresh bool,
+	opts quotaFetchOptions,
 ) (map[string]provider.QuotaSnapshot, []string) {
 	quotas := make(map[string]provider.QuotaSnapshot)
 	var warnings []string
+
+	var tasks []quotaFetchTask
+	needsProgress := false
 
 	for _, p := range ps {
 		accts := reg.AccountsForProvider(p.Name())
@@ -38,88 +62,210 @@ func (a *App) loadQuotas(
 		if activeID == "" {
 			activeID = reg.Providers[p.Name()].ActiveID
 		}
-
+		floor := freshnessForProvider(p.Name())
 		keys := make([]string, 0, len(accts))
-		byKey := make(map[string]store.AccountRecord, len(accts))
 		for _, acct := range accts {
 			k := provider.CacheKey(acct.Provider, acct.ID)
 			keys = append(keys, k)
-			byKey[k] = acct
+			tasks = append(tasks, quotaFetchTask{
+				prov:     p,
+				acct:     acct,
+				key:      k,
+				isActive: acct.ID == activeID,
+				floor:    floor,
+			})
 		}
-
-		floor := freshnessForProvider(p.Name())
-		if a.Cache == nil {
-			for _, acct := range accts {
-				if !refresh {
-					continue
-				}
-				snap, err := p.FetchQuota(ctx, acct, acct.ID == activeID)
-				if err != nil {
-					warnings = append(warnings, fmt.Sprintf("%s/%s: %s", acct.Provider, acct.ID, ScrubError(err)))
-					continue
-				}
-				quotas[provider.CacheKey(acct.Provider, acct.ID)] = snap
+		if opts.ForceRefresh {
+			needsProgress = true
+		} else if opts.AutoFetch {
+			if a.Cache == nil {
+				needsProgress = true
+			} else if nf, err := a.Cache.NeedsFetch(ctx, keys, floor, false); err == nil && nf {
+				needsProgress = true
 			}
-			continue
-		}
-
-		if !refresh {
-			for _, k := range keys {
-				if snap, ok, err := a.Cache.Get(ctx, k); err == nil && ok && snap != nil {
-					quotas[k] = *snap
-				}
-			}
-			continue
-		}
-
-		toFetch, cached, lease, err := a.Cache.Reserve(ctx, keys, floor, true)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s: reserve usage cache: %s", p.Name(), ScrubError(err)))
-			continue
-		}
-		for k, snap := range cached {
-			quotas[k] = snap
-		}
-		for _, k := range toFetch {
-			acct := byKey[k]
-			snap, fetchErr := p.FetchQuota(ctx, acct, acct.ID == activeID)
-			if fetchErr != nil {
-				msg := ScrubError(fetchErr)
-				is429 := strings.Contains(msg, "429") || strings.Contains(strings.ToLower(msg), "rate limit")
-				_ = a.Cache.RecordFailure(ctx, k, lease, msg, is429, 0)
-				warnings = append(warnings, fmt.Sprintf("%s/%s: %s", acct.Provider, acct.ID, msg))
-				if prev, ok := cached[k]; ok {
-					prev.Stale = true
-					prev.Error = msg
-					quotas[k] = prev
-				} else {
-					quotas[k] = provider.QuotaSnapshot{
-						Provider:  acct.Provider,
-						AccountID: acct.ID,
-						Source:    "error",
-						Stale:     true,
-						Error:     msg,
-						FetchedAt: a.now(),
-					}
-				}
-				continue
-			}
-			if snap.BindingRemPct == nil && len(snap.Buckets) > 0 {
-				rem, grp := provider.ComputeBinding(snap.Buckets)
-				snap.BindingRemPct = rem
-				snap.LimitingGroup = grp
-			}
-			_ = a.Cache.RecordSuccess(ctx, k, lease, snap, floor)
-			quotas[k] = snap
 		}
 	}
+
+	if len(tasks) == 0 {
+		return quotas, warnings
+	}
+
+	// Cache-only mode: read UsageCache without issuing provider calls.
+	if !opts.AutoFetch && !opts.ForceRefresh {
+		if a.Cache != nil {
+			for _, t := range tasks {
+				if snap, ok, err := a.Cache.Get(ctx, t.key); err == nil && ok && snap != nil {
+					quotas[t.key] = *snap
+				} else if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok && entry.LastError != "" {
+					quotas[t.key] = provider.QuotaSnapshot{
+						Provider:     t.acct.Provider,
+						AccountID:    t.acct.ID,
+						Plan:         t.acct.Plan,
+						Source:       "cache",
+						Stale:        true,
+						Error:        entry.LastError,
+						BackoffUntil: entry.BackoffUntil,
+					}
+				}
+			}
+		}
+		return quotas, warnings
+	}
+
+	showIndicator := opts.ShowProgress && needsProgress && a.IsTTY()
+	if showIndicator {
+		_, _ = fmt.Fprint(a.Stderr, "Fetching live quotas...")
+		defer func() {
+			_, _ = fmt.Fprint(a.Stderr, "\r\x1b[K")
+		}()
+	}
+
+	timeout := autoFetchTimeout
+	if opts.ForceRefresh {
+		timeout = forceRefreshTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, maxQuotaFetchWorkers)
+	)
+
+	for _, task := range tasks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(t quotaFetchTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			snap, warn := a.fetchSingleQuota(fetchCtx, t, opts.ForceRefresh)
+			mu.Lock()
+			if snap != nil {
+				quotas[t.key] = *snap
+			}
+			if warn != "" {
+				warnings = append(warnings, warn)
+			}
+			mu.Unlock()
+		}(task)
+	}
+	wg.Wait()
 	return quotas, warnings
+}
+
+func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool) (*provider.QuotaSnapshot, string) {
+	// Providers implementing ForceQuotaFetcher own their UsageCache leases directly.
+	if fq, ok := t.prov.(provider.ForceQuotaFetcher); ok {
+		snap, err := fq.FetchQuotaWithForce(ctx, t.acct, t.isActive, force)
+		if err != nil {
+			msg := ScrubError(err)
+			if snap.Provider == "" {
+				snap.Provider = t.acct.Provider
+			}
+			if snap.AccountID == "" {
+				snap.AccountID = t.acct.ID
+			}
+			if snap.Error == "" {
+				snap.Error = msg
+			}
+			snap.Stale = true
+			return &snap, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
+		}
+		if snap.BindingRemPct == nil && len(snap.Buckets) > 0 {
+			rem, grp := provider.ComputeBinding(snap.Buckets)
+			snap.BindingRemPct = rem
+			snap.LimitingGroup = grp
+		}
+		return &snap, ""
+	}
+
+	// Fallback for providers without built-in UsageCache management (e.g. test doubles).
+	if a.Cache == nil {
+		snap, err := t.prov.FetchQuota(ctx, t.acct, t.isActive)
+		if err != nil {
+			msg := ScrubError(err)
+			return &provider.QuotaSnapshot{
+				Provider:  t.acct.Provider,
+				AccountID: t.acct.ID,
+				Plan:      t.acct.Plan,
+				Source:    "error",
+				Stale:     true,
+				Error:     msg,
+				FetchedAt: a.now(),
+			}, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
+		}
+		if snap.BindingRemPct == nil && len(snap.Buckets) > 0 {
+			rem, grp := provider.ComputeBinding(snap.Buckets)
+			snap.BindingRemPct = rem
+			snap.LimitingGroup = grp
+		}
+		return &snap, ""
+	}
+
+	toFetch, cached, lease, err := a.Cache.Reserve(ctx, []string{t.key}, t.floor, force)
+	if err != nil {
+		return nil, fmt.Sprintf("%s: reserve usage cache: %s", t.acct.Provider, ScrubError(err))
+	}
+	if len(toFetch) == 0 {
+		if snap, ok := cached[t.key]; ok {
+			snap.Source = "cache"
+			return &snap, ""
+		}
+		if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok {
+			return &provider.QuotaSnapshot{
+				Provider:     t.acct.Provider,
+				AccountID:    t.acct.ID,
+				Plan:         t.acct.Plan,
+				Source:       "cache",
+				Stale:        true,
+				Error:        entry.LastError,
+				BackoffUntil: entry.BackoffUntil,
+			}, ""
+		}
+		return nil, ""
+	}
+
+	snap, fetchErr := t.prov.FetchQuota(ctx, t.acct, t.isActive)
+	if fetchErr != nil {
+		msg := ScrubError(fetchErr)
+		is429 := strings.Contains(msg, "429") || strings.Contains(strings.ToLower(msg), "rate limit")
+		_ = a.Cache.RecordFailure(ctx, t.key, lease, msg, is429, 0)
+		var backoff *time.Time
+		if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok {
+			backoff = entry.BackoffUntil
+		}
+		if prev, ok := cached[t.key]; ok {
+			prev.Stale = true
+			prev.Error = msg
+			prev.BackoffUntil = backoff
+			return &prev, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
+		}
+		return &provider.QuotaSnapshot{
+			Provider:     t.acct.Provider,
+			AccountID:    t.acct.ID,
+			Plan:         t.acct.Plan,
+			Source:       "error",
+			Stale:        true,
+			Error:        msg,
+			BackoffUntil: backoff,
+			FetchedAt:    a.now(),
+		}, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
+	}
+	if snap.BindingRemPct == nil && len(snap.Buckets) > 0 {
+		rem, grp := provider.ComputeBinding(snap.Buckets)
+		snap.BindingRemPct = rem
+		snap.LimitingGroup = grp
+	}
+	_ = a.Cache.RecordSuccess(ctx, t.key, lease, snap, t.floor)
+	return &snap, ""
 }
 
 func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("usage")
 	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy)")
-	refresh := fs.Bool("refresh", false, "fetch fresh quota readings via provider API/CLI")
+	refresh := fs.Bool("refresh", false, "bypass cache freshness floor and fetch live quota")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
@@ -150,7 +296,11 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 		}
 	}
 
-	quotas, fetchWarnings := a.loadQuotas(ctx, ps, reg, liveByProv, *refresh)
+	quotas, fetchWarnings := a.loadQuotas(ctx, ps, reg, liveByProv, quotaFetchOptions{
+		AutoFetch:    true,
+		ForceRefresh: *refresh,
+		ShowProgress: !g.JSON && !g.Quiet,
+	})
 	warnings = append(warnings, fetchWarnings...)
 
 	type usageRow struct {
@@ -196,43 +346,34 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 
 	pal := makePalette(a.useColor(g))
 	now := a.now()
-	tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ACTIVE\tPROVIDER\tACCOUNT\tHEADROOM\t5H LEFT\tWEEKLY LEFT\tSOURCE\tFRESHNESS")
-	for _, r := range rows {
-		mark := ""
+	_, _ = fmt.Fprintf(a.Stdout, "%sQUOTA HEADROOM%s\n", pal.bold, pal.reset)
+	for i, r := range rows {
+		if i > 0 {
+			_, _ = fmt.Fprintln(a.Stdout)
+		}
+		activeBadge := " "
 		if r.Active {
-			mark = "*"
+			activeBadge = pal.green + "●" + pal.reset
 		}
 		name := accountDisplayName(r.Account.Alias, r.Account.Email, r.Account.ID)
-		headroom := "-"
-		fiveH := "-"
-		wk := "-"
-		src := "-"
-		fresh := "uncached"
-		if r.Quota != nil {
-			if r.Quota.BindingRemPct != nil {
-				headroom = RenderQuotaBar(*r.Quota.BindingRemPct, pal)
-			}
-			fiveH = formatBucketSummary(r.Quota, "5h", now)
-			wk = formatBucketSummary(r.Quota, "weekly", now)
-			src = r.Quota.Source
-			switch {
-			case r.Quota.BackoffUntil != nil && now.Before(*r.Quota.BackoffUntil):
-				fresh = fmt.Sprintf("backoff (%s)", FormatCountdown(r.Quota.BackoffUntil, now))
-			case r.Quota.Stale:
-				fresh = "stale"
-			case !r.Quota.FetchedAt.IsZero():
-				age := now.Sub(r.Quota.FetchedAt).Round(time.Second)
-				if age < 0 {
-					age = 0
-				}
-				fresh = fmt.Sprintf("%s ago", age)
-			}
+		planBadge := RenderPlanBadge(r.Account.Plan, r.Account.AuthMethod, pal)
+		meta := ""
+		if r.Quota != nil && !r.Quota.FetchedAt.IsZero() && len(r.Quota.Buckets) > 0 {
+			meta = fmt.Sprintf(" %s(%s, %s)%s", pal.dim, r.Quota.Source, FormatAge(r.Quota.FetchedAt, now), pal.reset)
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			mark, r.Provider, name, headroom, fiveH, wk, src, fresh)
+		line := fmt.Sprintf("%s %s  %s%s%s", activeBadge, RenderProviderTag(r.Provider, pal), pal.bold, name, pal.reset)
+		if planBadge != "" {
+			line += " " + planBadge
+		}
+		if r.Active {
+			line += " " + pal.green + "active" + pal.reset
+		}
+		line += meta
+		_, _ = fmt.Fprintln(a.Stdout, line)
+		for _, ql := range RenderQuotaLines(r.Provider, r.Quota, pal, now, "  ") {
+			_, _ = fmt.Fprintln(a.Stdout, ql)
+		}
 	}
-	_ = tw.Flush()
 	for _, w := range warnings {
 		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
 	}
@@ -313,7 +454,11 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 		activeID = reg.Providers[p.Name()].ActiveID
 	}
 
-	rawQuotas, warnings := a.loadQuotas(ctx, []provider.Provider{p}, reg, map[string]provider.LiveIdentity{p.Name(): live}, *refresh)
+	rawQuotas, warnings := a.loadQuotas(ctx, []provider.Provider{p}, reg, map[string]provider.LiveIdentity{p.Name(): live}, quotaFetchOptions{
+		AutoFetch:    true,
+		ForceRefresh: *refresh,
+		ShowProgress: !g.JSON && !g.Quiet,
+	})
 	byAccountID := make(map[string]provider.QuotaSnapshot, len(accts))
 	for _, acct := range accts {
 		k := provider.CacheKey(p.Name(), acct.ID)

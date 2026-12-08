@@ -116,6 +116,12 @@ type Provider interface {
 	RunIsolated(ctx context.Context, acct store.AccountRecord, args []string, shareHistory bool) (int, error)
 }
 
+// ForceQuotaFetcher is optionally implemented by providers that manage their own
+// UsageCache leases and support bypassing freshness/backoff floors on explicit refresh.
+type ForceQuotaFetcher interface {
+	FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (QuotaSnapshot, error)
+}
+
 // Registry holds registered Provider implementations keyed by name.
 type Registry struct {
 	providers map[string]Provider

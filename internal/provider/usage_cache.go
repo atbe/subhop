@@ -317,3 +317,55 @@ func (c *UsageCache) Get(ctx context.Context, key string) (*QuotaSnapshot, bool,
 	}
 	return &snap, true, nil
 }
+
+// Peek returns the raw CacheEntry (including last error and backoff window) without mutating leases.
+func (c *UsageCache) Peek(ctx context.Context, key string) (CacheEntry, bool, error) {
+	h, err := lock.AcquireFile(ctx, c.lockPath, cacheLockTimeout)
+	if err != nil {
+		return CacheEntry{}, false, err
+	}
+	defer func() { _ = h.Unlock() }()
+
+	doc, err := c.loadUnlocked()
+	if err != nil {
+		return CacheEntry{}, false, err
+	}
+	entry, ok := doc.Entries[key]
+	return entry, ok, nil
+}
+
+// NeedsFetch reports whether any key in keys is eligible for a live fetch without mutating leases.
+func (c *UsageCache) NeedsFetch(ctx context.Context, keys []string, freshnessFloor time.Duration, force bool) (bool, error) {
+	if len(keys) == 0 {
+		return false, nil
+	}
+	h, err := lock.AcquireFile(ctx, c.lockPath, cacheLockTimeout)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = h.Unlock() }()
+
+	doc, err := c.loadUnlocked()
+	if err != nil {
+		return false, err
+	}
+	now := c.clock()
+	for _, key := range keys {
+		entry := doc.Entries[key]
+		if entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
+			continue
+		}
+		if !force && entry.BackoffUntil != nil && now.Before(*entry.BackoffUntil) {
+			continue
+		}
+		effectiveFloor := freshnessFloor
+		if entry.PollIntervalSec > effectiveFloor.Seconds() {
+			effectiveFloor = time.Duration(entry.PollIntervalSec * float64(time.Second))
+		}
+		if !force && entry.LastGood != nil && now.Sub(entry.LastGood.FetchedAt) < effectiveFloor {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}

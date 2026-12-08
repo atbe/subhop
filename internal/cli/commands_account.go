@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/atbe/subhop/internal/lock"
@@ -71,7 +70,11 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 		return a.fail(g, 1, err)
 	}
 
-	slots, liveByProv, warnings := a.buildSlots(ctx, reg, ps, !*noUsage)
+	slots, liveByProv, warnings := a.buildSlotsWithOptions(ctx, reg, ps, !*noUsage, quotaFetchOptions{
+		AutoFetch:    !*noUsage,
+		ForceRefresh: false,
+		ShowProgress: !g.JSON && !g.Quiet,
+	})
 	if journals, err := a.Vault.PendingJournals(); err == nil {
 		for _, j := range journals {
 			if *provFlag != "" && !strings.EqualFold(j.Provider, *provFlag) {
@@ -130,35 +133,21 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 
 	pal := makePalette(a.useColor(g))
 	now := a.now()
-	for _, s := range summaries {
+	for i, s := range summaries {
+		if i > 0 {
+			_, _ = fmt.Fprintln(a.Stdout)
+		}
 		_, _ = fmt.Fprintf(a.Stdout, "%s%s%s", pal.bold, strings.ToUpper(s.Provider), pal.reset)
 		if s.ActiveAccount != nil {
 			label := accountDisplayName(s.ActiveAccount.Alias, s.ActiveAccount.Email, s.ActiveAccount.ID)
-			_, _ = fmt.Fprintf(a.Stdout, "  %s*%s %s", pal.green, pal.reset, label)
-			if s.ActiveAccount.Plan != "" {
-				_, _ = fmt.Fprintf(a.Stdout, " %s[%s]%s", pal.dim, s.ActiveAccount.Plan, pal.reset)
-			}
-			if s.ActiveAccount.AuthMethod != "" && s.ActiveAccount.AuthMethod != s.ActiveAccount.Plan {
-				_, _ = fmt.Fprintf(a.Stdout, " %s(%s)%s", pal.dim, s.ActiveAccount.AuthMethod, pal.reset)
+			_, _ = fmt.Fprintf(a.Stdout, "  %s● active%s  %s%s%s", pal.green, pal.reset, pal.bold, label, pal.reset)
+			if badge := RenderPlanBadge(s.ActiveAccount.Plan, s.ActiveAccount.AuthMethod, pal); badge != "" {
+				_, _ = fmt.Fprintf(a.Stdout, " %s", badge)
 			}
 			_, _ = fmt.Fprintln(a.Stdout)
 			if !*noUsage {
-				if s.Quota != nil && s.Quota.BindingRemPct != nil {
-					_, _ = fmt.Fprintf(a.Stdout, "  quota: %s", RenderQuotaBar(*s.Quota.BindingRemPct, pal))
-					if s.Quota.LimitingGroup != "" {
-						_, _ = fmt.Fprintf(a.Stdout, " %s(%s)%s", pal.dim, s.Quota.LimitingGroup, pal.reset)
-					}
-					if s.Quota.Stale {
-						_, _ = fmt.Fprintf(a.Stdout, " %s[stale]%s", pal.amber, pal.reset)
-					}
-					_, _ = fmt.Fprintln(a.Stdout)
-					fiveH := formatBucketSummary(s.Quota, "5h", now)
-					wk := formatBucketSummary(s.Quota, "weekly", now)
-					if fiveH != "-" || wk != "-" {
-						_, _ = fmt.Fprintf(a.Stdout, "  windows: 5h %s | weekly %s\n", fiveH, wk)
-					}
-				} else {
-					_, _ = fmt.Fprintf(a.Stdout, "  quota: %snot cached (run 'subhop usage --refresh')%s\n", pal.dim, pal.reset)
+				for _, ql := range RenderQuotaLines(s.Provider, s.Quota, pal, now, "  ") {
+					_, _ = fmt.Fprintln(a.Stdout, ql)
 				}
 			}
 		} else if s.Live.Found {
@@ -170,13 +159,16 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 		} else {
 			_, _ = fmt.Fprintf(a.Stdout, "  %sno active session%s (%d saved)\n", pal.dim, pal.reset, s.TotalAccounts)
 		}
-		_, _ = fmt.Fprintf(a.Stdout, "  accounts: %d saved", s.TotalAccounts)
+		_, _ = fmt.Fprintf(a.Stdout, "  %saccounts: %d saved%s", pal.dim, s.TotalAccounts, pal.reset)
 		if s.Quarantined > 0 {
 			_, _ = fmt.Fprintf(a.Stdout, ", %s%d quarantined%s", pal.red, s.Quarantined, pal.reset)
 		}
 		_, _ = fmt.Fprintln(a.Stdout)
 	}
 	for _, w := range warnings {
+		if strings.Contains(w, "/") && !strings.Contains(w, "journal") {
+			continue
+		}
 		_, _ = fmt.Fprintf(a.Stdout, "%swarning:%s %s\n", pal.amber, pal.reset, ScrubSecrets(w))
 	}
 	return 0
@@ -204,7 +196,11 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
-	slots, _, warnings := a.buildSlots(ctx, reg, ps, !*noUsage)
+	slots, _, warnings := a.buildSlotsWithOptions(ctx, reg, ps, !*noUsage, quotaFetchOptions{
+		AutoFetch:    !*noUsage,
+		ForceRefresh: false,
+		ShowProgress: !g.JSON && !g.Quiet,
+	})
 
 	if g.JSON {
 		return writeJSON(a.Stdout, map[string]any{
@@ -218,50 +214,45 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 		return 0
 	}
 
+	pal := makePalette(a.useColor(g))
 	now := a.now()
-	tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ACTIVE\t#\tPROVIDER\tALIAS\tACCOUNT\tPLAN\t5H LEFT\tWEEKLY LEFT\tSTATUS")
-	for _, s := range slots {
-		mark := ""
+	for i, s := range slots {
+		if i > 0 {
+			_, _ = fmt.Fprintln(a.Stdout)
+		}
+		mark := " "
 		if s.Active {
-			mark = "*"
+			mark = pal.green + "●" + pal.reset
 		}
-		alias := s.Record.Alias
-		if alias == "" {
-			alias = "-"
+		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
+		provTag := RenderProviderTag(s.Record.Provider, pal)
+		provPad := ""
+		if len(s.Record.Provider) < 6 {
+			provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
 		}
-		acctName := s.Record.Email
-		if acctName == "" {
-			acctName = s.Record.ID
+		var badges []string
+		if badge := RenderPlanBadge(s.Record.Plan, s.Record.AuthMethod, pal); badge != "" {
+			badges = append(badges, badge)
 		}
-		plan := s.Record.Plan
-		if plan == "" {
-			plan = s.Record.AuthMethod
+		if s.Active {
+			badges = append(badges, pal.green+"active"+pal.reset)
 		}
-		if plan == "" {
-			plan = "-"
+		if s.Record.Quarantined {
+			badges = append(badges, pal.red+"[quarantined]"+pal.reset)
 		}
-		fiveH := "-"
-		wk := "-"
-		if !*noUsage && s.Quota != nil {
-			fiveH = formatBucketSummary(s.Quota, "5h", now)
-			wk = formatBucketSummary(s.Quota, "weekly", now)
+		if s.Record.Disabled {
+			badges = append(badges, pal.dim+"[disabled]"+pal.reset)
 		}
-		status := "ok"
-		switch {
-		case s.Record.Quarantined:
-			status = "quarantined"
-		case s.Record.Disabled:
-			status = "disabled"
-		case s.Quota != nil && s.Quota.Stale:
-			status = "stale"
+		row := fmt.Sprintf("%s %s%d.%s %s%s  %s%s%s", mark, pal.dim, s.Number, pal.reset, provTag, provPad, pal.bold, name, pal.reset)
+		if len(badges) > 0 {
+			row += " " + strings.Join(badges, " ")
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			mark, s.Number, s.Record.Provider, alias, acctName, plan, fiveH, wk, status)
-	}
-	_ = tw.Flush()
-	for _, w := range warnings {
-		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
+		_, _ = fmt.Fprintln(a.Stdout, row)
+		if !*noUsage {
+			for _, ql := range RenderQuotaLines(s.Record.Provider, s.Quota, pal, now, "     ") {
+				_, _ = fmt.Fprintln(a.Stdout, ql)
+			}
+		}
 	}
 	return 0
 }
@@ -297,12 +288,36 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 		if !a.IsTTY() {
 			return a.fail(g, 2, errors.New("account target required in non-interactive mode (usage: subhop use [provider] <alias|email|id|->)"))
 		}
-		ps, err := a.selectedProviders(provFilter)
-		if err != nil {
-			return a.fail(g, 2, err)
+		pickerProviders := a.Registry.All()
+		if provFilter != "" {
+			if _, err := a.selectedProviders(provFilter); err != nil {
+				return a.fail(g, 2, err)
+			}
 		}
-		slots, _, _ := a.buildSlots(ctx, reg, ps, true)
-		picked, err := PickAccount(a.Stdin, a.Stdout, "Switch account", slots, a.useColor(g), a.now())
+		slots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
+			AutoFetch:    true,
+			ForceRefresh: false,
+			ShowProgress: !g.JSON && !g.Quiet,
+		})
+		picked, err := PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
+			Title:         "Switch account",
+			InitialFilter: provFilter,
+			Slots:         slots,
+			UseColor:      a.useColor(g),
+			Now:           a.Now,
+			Refresh: func(rctx context.Context) ([]provider.Slot, error) {
+				latestReg, rerr := a.Vault.LoadRegistry()
+				if rerr != nil {
+					return nil, rerr
+				}
+				refreshed, _, _ := a.buildSlotsWithOptions(rctx, latestReg, pickerProviders, true, quotaFetchOptions{
+					AutoFetch:    true,
+					ForceRefresh: true,
+					ShowProgress: false,
+				})
+				return refreshed, nil
+			},
+		})
 		if err != nil {
 			return a.fail(g, 1, err)
 		}
@@ -314,15 +329,38 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 				return a.fail(g, 2, fmt.Errorf("account target required for provider %q", pos[0]))
 			}
 			provFilter = strings.ToLower(pos[0])
-			ps, err := a.selectedProviders(provFilter)
-			if err != nil {
+			pickerProviders := a.Registry.All()
+			if _, err := a.selectedProviders(provFilter); err != nil {
 				return a.fail(g, 2, err)
 			}
-			slots, _, _ := a.buildSlots(ctx, reg, ps, true)
-			picked, err := PickAccount(a.Stdin, a.Stdout, "Switch "+provFilter+" account", slots, a.useColor(g), a.now())
+			slots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
+				AutoFetch:    true,
+				ForceRefresh: false,
+				ShowProgress: !g.JSON && !g.Quiet,
+			})
+			picked, err := PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
+				Title:         "Switch " + provFilter + " account",
+				InitialFilter: provFilter,
+				Slots:         slots,
+				UseColor:      a.useColor(g),
+				Now:           a.Now,
+				Refresh: func(rctx context.Context) ([]provider.Slot, error) {
+					latestReg, rerr := a.Vault.LoadRegistry()
+					if rerr != nil {
+						return nil, rerr
+					}
+					refreshed, _, _ := a.buildSlotsWithOptions(rctx, latestReg, pickerProviders, true, quotaFetchOptions{
+						AutoFetch:    true,
+						ForceRefresh: true,
+						ShowProgress: false,
+					})
+					return refreshed, nil
+				},
+			})
 			if err != nil {
 				return a.fail(g, 1, err)
 			}
+			provFilter = picked.Record.Provider
 			target = picked.Record.ID
 		} else {
 			target = pos[0]
@@ -416,11 +454,36 @@ func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+
+	// Best-effort live quota warm-up for the newly adopted account (bounded 5s, non-fatal).
+	var quotaSnap *provider.QuotaSnapshot
+	warmCtx, warmCancel := context.WithTimeout(ctx, autoFetchTimeout)
+	defer warmCancel()
+	if snap, _ := a.fetchSingleQuota(warmCtx, quotaFetchTask{
+		prov:     p,
+		acct:     rec,
+		key:      provider.CacheKey(rec.Provider, rec.ID),
+		isActive: true,
+		floor:    freshnessForProvider(rec.Provider),
+	}, false); snap != nil {
+		quotaSnap = snap
+	}
+
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{"ok": true, "account": rec})
+		out := map[string]any{"ok": true, "account": rec}
+		if quotaSnap != nil {
+			out["quota"] = quotaSnap
+		}
+		return writeJSON(a.Stdout, out)
 	}
 	if !g.Quiet {
+		pal := makePalette(a.useColor(g))
 		_, _ = fmt.Fprintf(a.Stdout, "Adopted %s account: %s (id: %s)\n", rec.Provider, accountDisplayName(rec.Alias, rec.Email, rec.ID), rec.ID)
+		if quotaSnap != nil && len(quotaSnap.Buckets) > 0 {
+			for _, ql := range RenderQuotaLines(rec.Provider, quotaSnap, pal, a.now(), "  ") {
+				_, _ = fmt.Fprintln(a.Stdout, ql)
+			}
+		}
 	}
 	return 0
 }

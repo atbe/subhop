@@ -13,14 +13,17 @@ import (
 )
 
 type palette struct {
-	reset string
-	bold  string
-	dim   string
-	green string
-	amber string
-	red   string
-	cyan  string
-	gray  string
+	reset   string
+	bold    string
+	dim     string
+	green   string
+	amber   string
+	red     string
+	cyan    string
+	magenta string
+	blue    string
+	gray    string
+	inverse string
 }
 
 func makePalette(color bool) palette {
@@ -28,14 +31,17 @@ func makePalette(color bool) palette {
 		return palette{}
 	}
 	return palette{
-		reset: "\x1b[0m",
-		bold:  "\x1b[1m",
-		dim:   "\x1b[2m",
-		green: "\x1b[32m",
-		amber: "\x1b[33m",
-		red:   "\x1b[31m",
-		cyan:  "\x1b[36m",
-		gray:  "\x1b[90m",
+		reset:   "\x1b[0m",
+		bold:    "\x1b[1m",
+		dim:     "\x1b[2m",
+		green:   "\x1b[32m",
+		amber:   "\x1b[33m",
+		red:     "\x1b[31m",
+		cyan:    "\x1b[36m",
+		magenta: "\x1b[35m",
+		blue:    "\x1b[34m",
+		gray:    "\x1b[90m",
+		inverse: "\x1b[7m",
 	}
 }
 
@@ -75,7 +81,7 @@ func writeJSON(w io.Writer, v any) int {
 	return 0
 }
 
-// RenderQuotaBar renders a 10-cell bar representing remaining percentage [0..100].
+// RenderQuotaBar renders a 10-cell color-coded progress bar representing remaining percentage [0..100].
 func RenderQuotaBar(remPct float64, p palette) string {
 	clamped := remPct
 	if clamped < 0 {
@@ -91,14 +97,43 @@ func RenderQuotaBar(remPct float64, p palette) string {
 	if filled > 10 {
 		filled = 10
 	}
-	bar := strings.Repeat("#", filled) + strings.Repeat("-", 10-filled)
 	col := p.green
 	if clamped < 20 {
 		col = p.red
 	} else if clamped < 50 {
 		col = p.amber
 	}
-	return fmt.Sprintf("%s[%s] %3.0f%%%s", col, bar, clamped, p.reset)
+	fullCells := strings.Repeat("█", filled)
+	emptyCells := strings.Repeat("░", 10-filled)
+	if p.reset == "" {
+		return fmt.Sprintf("%s%s %3.0f%%", fullCells, emptyCells, clamped)
+	}
+	return fmt.Sprintf("%s%s%s%s%s %3.0f%%%s", col, fullCells, p.gray, emptyCells, col, clamped, p.reset)
+}
+
+// RenderProviderTag renders a color-coded provider badge (claude / agy).
+func RenderProviderTag(prov string, p palette) string {
+	name := strings.ToLower(strings.TrimSpace(prov))
+	switch name {
+	case "claude":
+		return p.magenta + p.bold + "claude" + p.reset
+	case "agy":
+		return p.cyan + p.bold + "agy" + p.reset
+	default:
+		return p.bold + name + p.reset
+	}
+}
+
+// RenderPlanBadge renders a compact plan or auth tier tag (e.g. max, pro, consumer, gcp).
+func RenderPlanBadge(plan, authMethod string, p palette) string {
+	tag := strings.TrimSpace(plan)
+	if tag == "" {
+		tag = strings.TrimSpace(authMethod)
+	}
+	if tag == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s[%s]%s", p.dim, strings.ToLower(tag), p.reset)
 }
 
 // FormatCountdown formats a future reset time as a compact relative countdown.
@@ -121,39 +156,264 @@ func FormatCountdown(t *time.Time, now time.Time) string {
 		if remHours == 0 {
 			return fmt.Sprintf("%dd", days)
 		}
-		return fmt.Sprintf("%dd%dh", days, remHours)
+		return fmt.Sprintf("%dd %dh", days, remHours)
 	}
 	if hours > 0 {
 		if mins == 0 {
 			return fmt.Sprintf("%dh", hours)
 		}
-		return fmt.Sprintf("%dh%dm", hours, mins)
+		return fmt.Sprintf("%dh %dm", hours, mins)
 	}
 	return fmt.Sprintf("%dm", mins)
 }
 
-func formatBucketSummary(q *provider.QuotaSnapshot, window string, now time.Time) string {
+// FormatAge formats how long ago a timestamp occurred.
+func FormatAge(t time.Time, now time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	d := now.Sub(t)
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		secs := int(d.Seconds())
+		if secs <= 5 {
+			return "just now"
+		}
+		return fmt.Sprintf("%ds ago", secs)
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	}
+	if d < 48*time.Hour {
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours())/24)
+}
+
+// FormatQuotaReason turns a missing, stale, or failed QuotaSnapshot into a short actionable reason.
+func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 	if q == nil {
-		return "-"
+		return "not fetched yet"
 	}
-	var best *provider.Bucket
-	for i := range q.Buckets {
-		b := &q.Buckets[i]
-		if b.Window != window {
-			continue
+	if len(q.Buckets) > 0 && q.Stale {
+		base := "cached " + FormatAge(q.FetchedAt, now)
+		if q.BackoffUntil != nil && now.Before(*q.BackoffUntil) {
+			return fmt.Sprintf("%s, retry %s", base, FormatCountdown(q.BackoffUntil, now))
 		}
-		if best == nil || b.RemainingPct < best.RemainingPct {
-			best = b
+		return base
+	}
+	errLow := strings.ToLower(ScrubSecrets(strings.TrimSpace(q.Error)))
+	switch {
+	case strings.Contains(errLow, "429") || strings.Contains(errLow, "rate limit"):
+		if q.BackoffUntil != nil && now.Before(*q.BackoffUntil) {
+			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(q.BackoffUntil, now))
+		}
+		return "rate-limited"
+	case strings.Contains(errLow, "setup-token") || strings.Contains(errLow, "user:inference"):
+		return "setup-token (no usage scope)"
+	case strings.Contains(errLow, "401") || strings.Contains(errLow, "403") ||
+		strings.Contains(errLow, "invalid_grant") || strings.Contains(errLow, "re-login") ||
+		strings.Contains(errLow, "expired") || strings.Contains(errLow, "no access token"):
+		return "re-auth needed"
+	case strings.Contains(errLow, "deadline exceeded") || strings.Contains(errLow, "timeout"):
+		return "timed out"
+	case strings.Contains(errLow, "no such host") || strings.Contains(errLow, "connection refused") ||
+		strings.Contains(errLow, "network") || strings.Contains(errLow, "dial tcp") ||
+		strings.Contains(errLow, "unreachable") || strings.Contains(errLow, "eof"):
+		return "offline"
+	case strings.Contains(errLow, "agy binary not found"):
+		return "agy CLI not found"
+	case strings.Contains(errLow, "deferred by cache lease"):
+		if q.BackoffUntil != nil && now.Before(*q.BackoffUntil) {
+			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(q.BackoffUntil, now))
+		}
+		return "fetch in progress"
+	case errLow != "":
+		clean := ScrubSecrets(strings.TrimSpace(q.Error))
+		if len(clean) > 44 {
+			clean = clean[:41] + "..."
+		}
+		return clean
+	default:
+		return "no quota data"
+	}
+}
+
+type quotaGroupRow struct {
+	label  string
+	fiveH  *provider.Bucket
+	weekly *provider.Bucket
+	other  []*provider.Bucket
+}
+
+func groupQuotaBuckets(prov string, buckets []provider.Bucket) []quotaGroupRow {
+	var order []string
+	byKey := make(map[string]*quotaGroupRow)
+
+	addToGroup := func(key, label string, b provider.Bucket) {
+		bCopy := b
+		row, ok := byKey[key]
+		if !ok {
+			row = &quotaGroupRow{label: label}
+			byKey[key] = row
+			order = append(order, key)
+		}
+		switch bCopy.Window {
+		case "5h":
+			if row.fiveH == nil || bCopy.RemainingPct < row.fiveH.RemainingPct {
+				row.fiveH = &bCopy
+			}
+		case "weekly":
+			if row.weekly == nil || bCopy.RemainingPct < row.weekly.RemainingPct {
+				row.weekly = &bCopy
+			}
+		default:
+			row.other = append(row.other, &bCopy)
 		}
 	}
-	if best == nil {
-		return "-"
+
+	if strings.EqualFold(prov, "agy") {
+		for _, b := range buckets {
+			idLow := strings.ToLower(b.ID)
+			grpLow := strings.ToLower(b.Group)
+			switch {
+			case strings.HasPrefix(idLow, "gemini") || strings.Contains(grpLow, "gemini"):
+				addToGroup("gemini", "Gemini", b)
+			case strings.HasPrefix(idLow, "3p") || strings.Contains(grpLow, "claude") || strings.Contains(grpLow, "gpt"):
+				addToGroup("3p", "Claude/GPT", b)
+			default:
+				lbl := strings.TrimSpace(b.Group)
+				if lbl == "" {
+					lbl = b.ID
+				}
+				addToGroup(strings.ToLower(lbl), lbl, b)
+			}
+		}
+		// Keep deterministic Gemini -> Claude/GPT order when both exist.
+		var sorted []quotaGroupRow
+		for _, preferred := range []string{"gemini", "3p"} {
+			if row, ok := byKey[preferred]; ok {
+				sorted = append(sorted, *row)
+				delete(byKey, preferred)
+			}
+		}
+		for _, k := range order {
+			if row, ok := byKey[k]; ok {
+				sorted = append(sorted, *row)
+			}
+		}
+		return sorted
 	}
-	reset := FormatCountdown(best.ResetsAt, now)
-	if reset == "-" {
-		return fmt.Sprintf("%.0f%%", best.RemainingPct)
+
+	for _, b := range buckets {
+		lbl := strings.TrimSpace(b.Group)
+		if lbl == "" {
+			lbl = "Claude"
+		}
+		addToGroup(strings.ToLower(lbl), lbl, b)
 	}
-	return fmt.Sprintf("%.0f%% (%s)", best.RemainingPct, reset)
+	out := make([]quotaGroupRow, 0, len(order))
+	for _, k := range order {
+		if row, ok := byKey[k]; ok {
+			out = append(out, *row)
+		}
+	}
+	return out
+}
+
+// FormatResetDisplay formats both relative countdown and exact local reset date/time with timezone.
+func FormatResetDisplay(t *time.Time, now time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	rel := FormatCountdown(t, now)
+	localT := t.In(time.Local)
+	layout := "Jan 2 15:04 MST"
+	if localT.Year() != now.In(time.Local).Year() {
+		layout = "Jan 2 2006 15:04 MST"
+	}
+	abs := localT.Format(layout)
+	if rel == "soon" {
+		return fmt.Sprintf("resets soon (%s)", abs)
+	}
+	return fmt.Sprintf("resets in %s (%s)", rel, abs)
+}
+
+func formatWindowLine(indent, label, winLabel string, b *provider.Bucket, p palette, now time.Time, suffix string) string {
+	lbl := label
+	if len(lbl) > 10 {
+		lbl = lbl[:10]
+	}
+	bar := RenderQuotaBar(b.RemainingPct, p)
+	reset := FormatResetDisplay(b.ResetsAt, now)
+	line := fmt.Sprintf("%s%s%-10s%s  %s%-3s%s %s", indent, p.dim, lbl, p.reset, p.dim, winLabel, p.reset, bar)
+	if reset != "" {
+		line += fmt.Sprintf("  %s%s%s", p.dim, reset, p.reset)
+	}
+	if suffix != "" {
+		line += suffix
+	}
+	return line
+}
+
+// RenderQuotaLines renders aligned multi-family / multi-window quota progress bars
+// with both relative countdowns and exact local reset timestamps.
+func RenderQuotaLines(prov string, q *provider.QuotaSnapshot, p palette, now time.Time, indent string) []string {
+	if q == nil || len(q.Buckets) == 0 {
+		reason := FormatQuotaReason(q, now)
+		col := p.amber
+		if q == nil {
+			col = p.dim
+		}
+		return []string{fmt.Sprintf("%s%s%s%s", indent, col, reason, p.reset)}
+	}
+
+	groups := groupQuotaBuckets(prov, q.Buckets)
+	staleNote := ""
+	if q.Stale {
+		staleNote = fmt.Sprintf(" %s(%s)%s", p.amber, FormatQuotaReason(q, now), p.reset)
+	}
+
+	var lines []string
+	addedStale := false
+	for _, g := range groups {
+		type winEntry struct {
+			winLabel string
+			bucket   *provider.Bucket
+		}
+		var wins []winEntry
+		if g.fiveH != nil {
+			wins = append(wins, winEntry{winLabel: "5h", bucket: g.fiveH})
+		}
+		if g.weekly != nil {
+			wins = append(wins, winEntry{winLabel: "7d", bucket: g.weekly})
+		}
+		for _, ob := range g.other {
+			winLbl := ob.Window
+			if winLbl == "" || winLbl == "other" {
+				winLbl = ob.ID
+			}
+			wins = append(wins, winEntry{winLabel: winLbl, bucket: ob})
+		}
+		for idx, w := range wins {
+			lbl := ""
+			if idx == 0 {
+				lbl = g.label
+			}
+			suffix := ""
+			if !addedStale && staleNote != "" {
+				suffix = staleNote
+				addedStale = true
+			}
+			lines = append(lines, formatWindowLine(indent, lbl, w.winLabel, w.bucket, p, now, suffix))
+		}
+	}
+	if len(lines) == 0 {
+		return []string{fmt.Sprintf("%s%s%s%s", indent, p.amber, FormatQuotaReason(q, now), p.reset)}
+	}
+	return lines
 }
 
 func accountDisplayName(alias, email, id string) string {

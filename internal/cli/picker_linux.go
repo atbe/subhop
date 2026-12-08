@@ -39,3 +39,39 @@ func disableFileEcho(fd uintptr) (func(), error) {
 	}
 	return restore, nil
 }
+
+func enableFileRawMode(fd uintptr) (func(), error) {
+	var oldState syscall.Termios
+	if _, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		fd,
+		uintptr(syscall.TCGETS),
+		uintptr(unsafe.Pointer(&oldState)),
+	); errno != 0 {
+		return nil, ErrRawModeUnsupported
+	}
+
+	newState := oldState
+	newState.Iflag &^= syscall.ICRNL | syscall.IXON
+	newState.Lflag &^= syscall.ECHO | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
+	newState.Cc[syscall.VMIN] = 1
+	newState.Cc[syscall.VTIME] = 0
+	if _, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		fd,
+		uintptr(syscall.TCSETS),
+		uintptr(unsafe.Pointer(&newState)),
+	); errno != 0 {
+		return nil, ErrRawModeUnsupported
+	}
+
+	restore := func() {
+		_, _, _ = syscall.Syscall(
+			syscall.SYS_IOCTL,
+			fd,
+			uintptr(syscall.TCSETS),
+			uintptr(unsafe.Pointer(&oldState)),
+		)
+	}
+	return restore, nil
+}

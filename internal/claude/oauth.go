@@ -28,6 +28,7 @@ const (
 	DefaultOAuthClientID    = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 	AnthropicOAuthBeta      = "oauth-2025-04-20"
 	AnthropicAPIVersion     = "2023-06-01"
+	DefaultClaudeUserAgent  = "claude-code/2.1.0"
 	DefaultHaikuProbeModel  = "claude-haiku-4-5-20251001"
 	RefreshHTTPTimeout      = 30 * time.Second
 	UsageHTTPTimeout        = 15 * time.Second
@@ -53,8 +54,25 @@ type tokenRefreshResponse struct {
 }
 
 type usageWindowResp struct {
-	Utilization *float64 `json:"utilization"`
-	ResetsAt    string   `json:"resets_at"`
+	Utilization        *float64 `json:"utilization"`
+	UtilizationPrecise *float64 `json:"utilization_precise"`
+	ResetsAt           string   `json:"resets_at"`
+}
+
+type usageLimitScope struct {
+	Model *struct {
+		ID          string `json:"id"`
+		DisplayName string `json:"display_name"`
+	} `json:"model"`
+}
+
+type usageLimitResp struct {
+	Kind           string           `json:"kind"`
+	Group          string           `json:"group"`
+	Percent        *float64         `json:"percent"`
+	PercentPrecise *float64         `json:"percent_precise"`
+	ResetsAt       string           `json:"resets_at"`
+	Scope          *usageLimitScope `json:"scope"`
 }
 
 type usageAPIResponse struct {
@@ -63,7 +81,10 @@ type usageAPIResponse struct {
 	SevenDaySonnet    *usageWindowResp `json:"seven_day_sonnet"`
 	SevenDayOpus      *usageWindowResp `json:"seven_day_opus"`
 	SevenDayOAuthApps *usageWindowResp `json:"seven_day_oauth_apps"`
+	Limits            []usageLimitResp `json:"limits"`
 }
+
+var _ provider.ForceQuotaFetcher = (*Provider)(nil)
 
 type profileAPIResponse struct {
 	Account struct {
@@ -153,6 +174,7 @@ func (p *Provider) FetchProfile(ctx context.Context, accessToken, rawCredHash st
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("anthropic-beta", AnthropicOAuthBeta)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", DefaultClaudeUserAgent)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -472,14 +494,24 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 			snap.Source = "cache"
 			return snap, nil
 		}
-		// In backoff or leased with no LastGood.
+		errMsg := "quota fetch deferred by cache lease or rate-limit backoff"
+		var backoff *time.Time
+		if entry, ok, peekErr := p.usageCache.Peek(ctx, key); peekErr == nil && ok {
+			if strings.TrimSpace(entry.LastError) != "" {
+				errMsg = entry.LastError
+			}
+			if entry.BackoffUntil != nil && p.clock().Before(*entry.BackoffUntil) {
+				backoff = entry.BackoffUntil
+			}
+		}
 		return provider.QuotaSnapshot{
-			Provider:  ProviderName,
-			AccountID: acct.ID,
-			Plan:      acct.Plan,
-			Source:    "cache",
-			Stale:     true,
-			Error:     "quota fetch deferred by cache lease or rate-limit backoff",
+			Provider:     ProviderName,
+			AccountID:    acct.ID,
+			Plan:         acct.Plan,
+			Source:       "cache",
+			Stale:        true,
+			Error:        errMsg,
+			BackoffUntil: backoff,
 		}, nil
 	}
 
@@ -588,6 +620,7 @@ func (p *Provider) fetchUsageAPI(
 	req.Header.Set("Authorization", "Bearer "+oauth.AccessToken)
 	req.Header.Set("anthropic-beta", AnthropicOAuthBeta)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", DefaultClaudeUserAgent)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -641,20 +674,86 @@ func buildClaudeUsageBuckets(resp usageAPIResponse) []provider.Bucket {
 		{id: "7d-opus", group: "Opus", window: "weekly", win: resp.SevenDayOpus},
 		{id: "7d-oauth-apps", group: "OAuth Apps", window: "weekly", win: resp.SevenDayOAuthApps},
 	}
-	buckets := make([]provider.Bucket, 0, len(entries))
+	buckets := make([]provider.Bucket, 0, len(entries)+len(resp.Limits))
+	seen := make(map[string]struct{}, len(entries)+len(resp.Limits))
 	for _, e := range entries {
-		if e.win == nil || e.win.Utilization == nil {
+		if e.win == nil {
+			continue
+		}
+		used := e.win.UtilizationPrecise
+		if used == nil {
+			used = e.win.Utilization
+		}
+		if used == nil {
 			continue
 		}
 		buckets = append(buckets, provider.Bucket{
 			ID:           e.id,
 			Group:        e.group,
 			Window:       e.window,
-			RemainingPct: provider.NormalizeUsedToRemaining(*e.win.Utilization),
+			RemainingPct: provider.NormalizeUsedToRemaining(*used),
 			ResetsAt:     parseOptionalTimestamp(e.win.ResetsAt),
+		})
+		seen[strings.ToLower(e.group)+"|"+e.window] = struct{}{}
+	}
+	for _, lim := range resp.Limits {
+		used := lim.PercentPrecise
+		if used == nil {
+			used = lim.Percent
+		}
+		if used == nil {
+			continue
+		}
+		win := "weekly"
+		lowKind := strings.ToLower(strings.TrimSpace(lim.Kind))
+		lowGrp := strings.ToLower(strings.TrimSpace(lim.Group))
+		if strings.Contains(lowKind, "5h") || strings.Contains(lowKind, "five_hour") || lowGrp == "5h" {
+			win = "5h"
+		}
+		group := "Claude"
+		idPrefix := "7d"
+		if win == "5h" {
+			idPrefix = "5h"
+		}
+		id := idPrefix
+		if lim.Scope != nil && lim.Scope.Model != nil {
+			name := strings.TrimSpace(lim.Scope.Model.DisplayName)
+			if name == "" {
+				name = strings.TrimSpace(lim.Scope.Model.ID)
+			}
+			if name != "" {
+				group = name
+				id = idPrefix + "-" + slugifyBucketName(name)
+			}
+		} else if lowKind != "weekly_all" && lowKind != "five_hour" && lowKind != "" && !strings.HasPrefix(lowKind, "5h") {
+			continue
+		}
+		dedupKey := strings.ToLower(group) + "|" + win
+		if _, ok := seen[dedupKey]; ok {
+			continue
+		}
+		seen[dedupKey] = struct{}{}
+		buckets = append(buckets, provider.Bucket{
+			ID:           id,
+			Group:        group,
+			Window:       win,
+			RemainingPct: provider.NormalizeUsedToRemaining(*used),
+			ResetsAt:     parseOptionalTimestamp(lim.ResetsAt),
 		})
 	}
 	return buckets
+}
+
+func slugifyBucketName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if b.Len() > 0 {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
 }
 
 func (p *Provider) fetchHaikuHeaderProbe(

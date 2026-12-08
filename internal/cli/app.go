@@ -439,11 +439,25 @@ func ambiguousAccountError(target string, matches []store.AccountRecord) error {
 	return fmt.Errorf("ambiguous account %q matches %s (specify provider, e.g. 'subhop use <provider> %s')", target, strings.Join(parts, ", "), target)
 }
 
-// buildSlots resolves live identity and cached quota for every account under the selected providers.
+// buildSlots resolves live identity and quota (auto-fetching missing/stale readings
+// when includeUsage is true) for every account under the selected providers.
 func (a *App) buildSlots(ctx context.Context, reg *store.Registry, ps []provider.Provider, includeUsage bool) ([]provider.Slot, map[string]provider.LiveIdentity, []string) {
+	return a.buildSlotsWithOptions(ctx, reg, ps, includeUsage, quotaFetchOptions{
+		AutoFetch:    includeUsage,
+		ForceRefresh: false,
+		ShowProgress: false,
+	})
+}
+
+func (a *App) buildSlotsWithOptions(
+	ctx context.Context,
+	reg *store.Registry,
+	ps []provider.Provider,
+	includeUsage bool,
+	fetchOpts quotaFetchOptions,
+) ([]provider.Slot, map[string]provider.LiveIdentity, []string) {
 	liveByProv := make(map[string]provider.LiveIdentity, len(ps))
 	var warnings []string
-	var slots []provider.Slot
 
 	for _, p := range ps {
 		accts := reg.AccountsForProvider(p.Name())
@@ -453,15 +467,28 @@ func (a *App) buildSlots(ctx context.Context, reg *store.Registry, ps []provider
 		} else {
 			liveByProv[p.Name()] = live
 		}
-		activeID := live.MatchedID
+	}
+
+	var quotas map[string]provider.QuotaSnapshot
+	if includeUsage {
+		var fetchWarnings []string
+		quotas, fetchWarnings = a.loadQuotas(ctx, ps, reg, liveByProv, fetchOpts)
+		warnings = append(warnings, fetchWarnings...)
+	}
+
+	var slots []provider.Slot
+	for _, p := range ps {
+		accts := reg.AccountsForProvider(p.Name())
+		activeID := liveByProv[p.Name()].MatchedID
 		if activeID == "" {
 			activeID = reg.Providers[p.Name()].ActiveID
 		}
 		for idx, acct := range accts {
 			var q *provider.QuotaSnapshot
-			if includeUsage && a.Cache != nil {
-				if snap, ok, err := a.Cache.Get(ctx, provider.CacheKey(acct.Provider, acct.ID)); err == nil && ok {
-					q = snap
+			if includeUsage && quotas != nil {
+				if snap, ok := quotas[provider.CacheKey(acct.Provider, acct.ID)]; ok {
+					snapCopy := snap
+					q = &snapCopy
 				}
 			}
 			slots = append(slots, provider.Slot{

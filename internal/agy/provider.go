@@ -17,7 +17,10 @@ import (
 	"github.com/atbe/subhop/internal/store"
 )
 
-var _ provider.Provider = (*Provider)(nil)
+var (
+	_ provider.Provider          = (*Provider)(nil)
+	_ provider.ForceQuotaFetcher = (*Provider)(nil)
+)
 
 // Provider implements provider.Provider for Google Antigravity CLI & Desktop.
 type Provider struct {
@@ -777,8 +780,13 @@ func (p *Provider) Login(ctx context.Context, opts provider.LoginOptions) (store
 // UsageCache lease. Active accounts prefer the zero-API-call local `agy usage --json`
 // fast path; inactive accounts use isolated per-account HTTP transports.
 func (p *Provider) FetchQuota(ctx context.Context, acct store.AccountRecord, isActive bool) (provider.QuotaSnapshot, error) {
+	return p.FetchQuotaWithForce(ctx, acct, isActive, false)
+}
+
+// FetchQuotaWithForce allows callers to bypass the freshness and backoff floors on explicit refresh.
+func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (provider.QuotaSnapshot, error) {
 	key := provider.CacheKey("agy", acct.ID)
-	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, provider.DefaultAgyFreshness, false)
+	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, provider.DefaultAgyFreshness, force)
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
@@ -787,6 +795,25 @@ func (p *Provider) FetchQuota(ctx context.Context, acct store.AccountRecord, isA
 			snap.Source = "cache"
 			return snap, nil
 		}
+		errMsg := "quota fetch deferred by cache lease or rate-limit backoff"
+		var backoff *time.Time
+		if entry, ok, peekErr := p.cache.Peek(ctx, key); peekErr == nil && ok {
+			if strings.TrimSpace(entry.LastError) != "" {
+				errMsg = entry.LastError
+			}
+			if entry.BackoffUntil != nil && p.clock().Before(*entry.BackoffUntil) {
+				backoff = entry.BackoffUntil
+			}
+		}
+		return provider.QuotaSnapshot{
+			Provider:     "agy",
+			AccountID:    acct.ID,
+			Plan:         acct.Plan,
+			Source:       "cache",
+			Stale:        true,
+			Error:        errMsg,
+			BackoffUntil: backoff,
+		}, nil
 	}
 
 	now := p.clock()

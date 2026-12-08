@@ -82,7 +82,19 @@ func (a *App) cmdInit(ctx context.Context, g GlobalFlags, args []string) int {
 		actions = append(actions, initAction{Step: "adopt:" + p.Name(), Status: "adopted", Detail: accountDisplayName(rec.Alias, rec.Email, rec.ID)})
 	}
 
-	// 3) Read-only doctor summary.
+	// 3) Warm live quotas concurrently for managed accounts (best-effort, non-fatal).
+	var initSlots []provider.Slot
+	if !*dryRun {
+		if latestReg, rerr := a.Vault.LoadRegistry(); rerr == nil && len(latestReg.Accounts) > 0 {
+			initSlots, _, _ = a.buildSlotsWithOptions(ctx, latestReg, a.Registry.All(), true, quotaFetchOptions{
+				AutoFetch:    true,
+				ForceRefresh: false,
+				ShowProgress: !g.JSON && !g.Quiet,
+			})
+		}
+	}
+
+	// 4) Read-only doctor summary.
 	checks := a.collectDoctorChecks(ctx, "")
 	hasFail := false
 	for _, c := range checks {
@@ -92,23 +104,41 @@ func (a *App) cmdInit(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	if g.JSON {
-		code := writeJSON(a.Stdout, map[string]any{
+		out := map[string]any{
 			"ok":      !hasFail,
 			"dry_run": *dryRun,
 			"actions": actions,
 			"checks":  checks,
-		})
+		}
+		if len(initSlots) > 0 {
+			out["accounts"] = initSlots
+		}
+		code := writeJSON(a.Stdout, out)
 		if hasFail {
 			return 1
 		}
 		return code
 	}
 
+	pal := makePalette(a.useColor(g))
 	_, _ = fmt.Fprintln(a.Stdout, "1) Onboarding")
 	for _, act := range actions {
 		_, _ = fmt.Fprintf(a.Stdout, "   [%s] %s: %s\n", act.Status, act.Step, act.Detail)
 	}
-	_, _ = fmt.Fprintln(a.Stdout, "\n2) Health checks")
+	if len(initSlots) > 0 {
+		now := a.now()
+		_, _ = fmt.Fprintln(a.Stdout, "\n2) Live quotas")
+		for _, s := range initSlots {
+			name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
+			_, _ = fmt.Fprintf(a.Stdout, "   %s  %s%s%s\n", RenderProviderTag(s.Record.Provider, pal), pal.bold, name, pal.reset)
+			for _, ql := range RenderQuotaLines(s.Record.Provider, s.Quota, pal, now, "     ") {
+				_, _ = fmt.Fprintln(a.Stdout, ql)
+			}
+		}
+		_, _ = fmt.Fprintln(a.Stdout, "\n3) Health checks")
+	} else {
+		_, _ = fmt.Fprintln(a.Stdout, "\n2) Health checks")
+	}
 	a.renderDoctorChecks(checks, a.useColor(g))
 	if hasFail {
 		return 1

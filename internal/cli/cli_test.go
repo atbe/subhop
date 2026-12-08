@@ -1005,3 +1005,76 @@ func TestEdgeCasesPickerPassphraseResolutionAndTextOutputs(t *testing.T) {
 		t.Fatalf("expected exit 2 for invalid shell, got %d", code)
 	}
 }
+
+func TestFormatQuotaReasonRenderQuotaLinesAndAutoFetch(t *testing.T) {
+	h := newHarness(t)
+	now := h.now
+	retryIn2m := now.Add(2 * time.Minute)
+	fetched12mAgo := now.Add(-12 * time.Minute)
+
+	cases := []struct {
+		name string
+		q    *provider.QuotaSnapshot
+		want string
+	}{
+		{"nil", nil, "not fetched yet"},
+		{"rate_limit_retry", &provider.QuotaSnapshot{Error: "usage API rate limited (HTTP 429)", BackoffUntil: &retryIn2m}, "rate-limited (retry 2m)"},
+		{"offline", &provider.QuotaSnapshot{Error: "dial tcp: no such host"}, "offline"},
+		{"reauth", &provider.QuotaSnapshot{Error: "usage API returned HTTP 401"}, "re-auth needed"},
+		{"setup_token", &provider.QuotaSnapshot{Error: "setup-token (user:inference only)"}, "setup-token (no usage scope)"},
+		{"timeout", &provider.QuotaSnapshot{Error: "context deadline exceeded"}, "timed out"},
+		{"stale_cached", &provider.QuotaSnapshot{
+			Stale:     true,
+			FetchedAt: fetched12mAgo,
+			Buckets:   []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 60}},
+		}, "cached 12m ago"},
+	}
+	for _, tc := range cases {
+		got := FormatQuotaReason(tc.q, now)
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("FormatQuotaReason(%s): got %q want substring %q", tc.name, got, tc.want)
+		}
+		if strings.Contains(got, "[quota unavailable]") {
+			t.Fatalf("FormatQuotaReason(%s) must never return legacy placeholder: %q", tc.name, got)
+		}
+	}
+
+	// RenderQuotaLines for agy displays both Gemini and Claude/GPT rows with 5h + 7d bars and reset countdowns.
+	r5 := now.Add(2*time.Hour + 41*time.Minute)
+	r7 := now.Add(5*24*time.Hour + 5*time.Hour)
+	agyLines := RenderQuotaLines("agy", &provider.QuotaSnapshot{
+		Provider: "agy",
+		Buckets: []provider.Bucket{
+			{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 50, ResetsAt: &r5},
+			{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 5, ResetsAt: &r7},
+			{ID: "3p-5h", Group: "Claude and GPT models", Window: "5h", RemainingPct: 0, ResetsAt: &r5},
+			{ID: "3p-weekly", Group: "Claude and GPT models", Window: "weekly", RemainingPct: 49, ResetsAt: &r7},
+		},
+	}, makePalette(false), now, "  ")
+	joinedAgy := strings.Join(agyLines, "\n")
+	for _, want := range []string{"Gemini", "Claude/GPT", "5h", "7d", "resets in 2h 41m (", "resets in 5d 5h (", "█", "░"} {
+		if !strings.Contains(joinedAgy, want) {
+			t.Fatalf("agy RenderQuotaLines missing %q:\n%s", want, joinedAgy)
+		}
+	}
+	// Verify FormatResetDisplay includes exact local date/time and timezone abbreviation.
+	resetStr := FormatResetDisplay(&r5, now)
+	wantLocal := r5.In(time.Local).Format("Jan 2 15:04 MST")
+	if !strings.Contains(resetStr, "resets in 2h 41m") || !strings.Contains(resetStr, wantLocal) {
+		t.Fatalf("FormatResetDisplay mismatch: got %q want relative + %q", resetStr, wantLocal)
+	}
+
+	// Auto-fetch on status & list populates live quota bars without manual --refresh, while --no-usage skips bars.
+	code, out, errOut := h.run("status")
+	if code != 0 || !strings.Contains(out, "█") || !strings.Contains(out, "resets") {
+		t.Fatalf("status auto-fetch failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = h.run("status", "--no-usage")
+	if code != 0 || strings.Contains(out, "█") {
+		t.Fatalf("status --no-usage should skip quota bars: code=%d out=%q", code, out)
+	}
+	code, out, errOut = h.run("list")
+	if code != 0 || !strings.Contains(out, "Gemini") || !strings.Contains(out, "Claude/GPT") || strings.Contains(out, "[quota unavailable]") {
+		t.Fatalf("list auto-fetch failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+}

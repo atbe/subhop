@@ -4,13 +4,18 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 func openLinuxPTY(t *testing.T) (master, slave *os.File) {
@@ -130,5 +135,211 @@ func TestReadPassphraseDisablesAndRestoresEchoOnLinuxPTY(t *testing.T) {
 	n, _ := syscall.Read(mfd, buf)
 	if n > 0 && strings.Contains(string(buf[:n]), secret) {
 		t.Fatalf("PTY master received echoed passphrase bytes: %q", string(buf[:n]))
+	}
+}
+
+func sampleTUISlots(now time.Time) []provider.Slot {
+	r5 := now.Add(2*time.Hour + 41*time.Minute)
+	r7 := now.Add(5*24*time.Hour + 5*time.Hour)
+	clRem := 82.0
+	agRem := 5.0
+	return []provider.Slot{
+		{
+			Number: 1,
+			Active: true,
+			Record: store.AccountRecord{
+				ID:       "cl_work",
+				Provider: "claude",
+				Alias:    "work",
+				Email:    "work@example.com",
+				Plan:     "max",
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider:      "claude",
+				AccountID:     "cl_work",
+				Plan:          "max",
+				Source:        "api",
+				BindingRemPct: &clRem,
+				FetchedAt:     now,
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 82, ResetsAt: &r5},
+					{ID: "7d", Group: "Claude", Window: "weekly", RemainingPct: 89, ResetsAt: &r7},
+					{ID: "7d-fable", Group: "Fable", Window: "weekly", RemainingPct: 85, ResetsAt: &r7},
+				},
+			},
+		},
+		{
+			Number: 2,
+			Active: true,
+			Record: store.AccountRecord{
+				ID:         "ag_main",
+				Provider:   "agy",
+				Alias:      "main",
+				Email:      "main@example.com",
+				AuthMethod: "consumer",
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider:      "agy",
+				AccountID:     "ag_main",
+				Source:        "cli",
+				BindingRemPct: &agRem,
+				FetchedAt:     now,
+				Buckets: []provider.Bucket{
+					{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 50, ResetsAt: &r5},
+					{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 5, ResetsAt: &r7},
+					{ID: "3p-5h", Group: "Claude and GPT models", Window: "5h", RemainingPct: 0, ResetsAt: &r5},
+					{ID: "3p-weekly", Group: "Claude and GPT models", Window: "weekly", RemainingPct: 49, ResetsAt: &r7},
+				},
+			},
+		},
+	}
+}
+
+func waitForRawMode(t *testing.T, slave *os.File) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		term := getTermios(t, slave)
+		if term.Lflag&syscall.ECHO == 0 && term.Lflag&syscall.ICANON == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("slave TTY did not enter raw mode (ECHO and ICANON still set)")
+}
+
+func assertTTYRestored(t *testing.T, slave *os.File) {
+	t.Helper()
+	after := getTermios(t, slave)
+	if after.Lflag&syscall.ECHO == 0 || after.Lflag&syscall.ICANON == 0 {
+		t.Fatalf("slave TTY was not restored (Lflag=0x%x; want ECHO and ICANON set)", after.Lflag)
+	}
+}
+
+func TestPickAccountInteractiveRawModeArrowKeysTabRefreshAndRestoreOnLinuxPTY(t *testing.T) {
+	master, slave := openLinuxPTY(t)
+
+	// Ensure ECHO + ICANON are set initially.
+	before := getTermios(t, slave)
+	before.Lflag |= syscall.ECHO | syscall.ICANON
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
+
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	slots := sampleTUISlots(now)
+	var refreshCount atomic.Int32
+	var out bytes.Buffer
+
+	type pickRes struct {
+		slot provider.Slot
+		err  error
+	}
+	done := make(chan pickRes, 1)
+	go func() {
+		slot, err := PickAccountInteractive(context.Background(), slave, &out, PickOptions{
+			Title:    "Switch account",
+			Slots:    slots,
+			UseColor: true,
+			Now:      func() time.Time { return now },
+			Refresh: func(_ context.Context) ([]provider.Slot, error) {
+				refreshCount.Add(1)
+				updated := sampleTUISlots(now)
+				updated[0].Quota.Buckets[0].RemainingPct = 95
+				return updated, nil
+			},
+		})
+		done <- pickRes{slot: slot, err: err}
+	}()
+
+	waitForRawMode(t, slave)
+
+	// Drive Down, Up, Tab (Claude), r (refresh), Tab (Antigravity), Tab (All), Down (ag_main), Enter.
+	steps := [][]byte{
+		[]byte("\x1b[B"),
+		[]byte("\x1b[A"),
+		[]byte("\t"),
+		[]byte("r"),
+		[]byte("\t"),
+		[]byte("\t"),
+		[]byte("\x1b[B"),
+		[]byte("\r"),
+	}
+	for _, seq := range steps {
+		if _, err := master.Write(seq); err != nil {
+			t.Fatalf("write %q to PTY master: %v", seq, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("PickAccountInteractive failed: %v", res.err)
+		}
+		if res.slot.Record.ID != "ag_main" {
+			t.Fatalf("expected ag_main selected, got %q", res.slot.Record.ID)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("PickAccountInteractive timed out on PTY")
+	}
+
+	assertTTYRestored(t, slave)
+	if refreshCount.Load() != 1 {
+		t.Fatalf("expected refresh callback called once, got %d", refreshCount.Load())
+	}
+
+	rendered := out.String()
+	for _, want := range []string{"subhop", "Claude", "Antigravity", "Gemini", "Claude/GPT", "█", "░", "resets", "95%", "Live quotas refreshed", "● active"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered TUI missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "[quota unavailable]") {
+		t.Fatalf("rendered TUI must not contain legacy [quota unavailable]:\n%s", rendered)
+	}
+}
+
+func TestPickAccountInteractiveCancelQAndEscRestoresTTYOnLinuxPTY(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seq  []byte
+	}{
+		{name: "quit_q", seq: []byte("q")},
+		{name: "escape", seq: []byte{0x1b}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			master, slave := openLinuxPTY(t)
+			before := getTermios(t, slave)
+			before.Lflag |= syscall.ECHO | syscall.ICANON
+			_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
+
+			now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+			var out bytes.Buffer
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := PickAccountInteractive(context.Background(), slave, &out, PickOptions{
+					Title:    "Switch account",
+					Slots:    sampleTUISlots(now),
+					UseColor: false,
+					Now:      func() time.Time { return now },
+				})
+				errCh <- err
+			}()
+
+			waitForRawMode(t, slave)
+			if _, err := master.Write(tc.seq); err != nil {
+				t.Fatalf("write cancel seq: %v", err)
+			}
+
+			select {
+			case err := <-errCh:
+				if err == nil || !strings.Contains(err.Error(), "cancelled") {
+					t.Fatalf("expected cancellation error, got %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("cancel timed out on PTY")
+			}
+
+			assertTTYRestored(t, slave)
+		})
 	}
 }
