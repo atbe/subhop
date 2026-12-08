@@ -1,0 +1,1523 @@
+package claude
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/atbe/cliswap/internal/config"
+	"github.com/atbe/cliswap/internal/lock"
+	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/cliswap/internal/store"
+)
+
+const (
+	surfaceCreds    = "claude_creds"
+	surfaceKeychain = "claude_keychain"
+	surfaceConfig   = "claude_config"
+)
+
+// Provider implements provider.Provider for Claude Code.
+type Provider struct {
+	paths             config.Paths
+	vault             *store.Vault
+	settings          config.Settings
+	usageCache        *provider.UsageCache
+	keychain          Keychain
+	httpClient        *http.Client
+	claudeBin         string
+	tokenURL          string
+	usageURL          string
+	profileURL        string
+	messagesURL       string
+	oauthClientID     string
+	enableHeaderProbe bool
+	envLookup         func(string) (string, bool)
+	envList           func() []string
+	now               func() time.Time
+	stdin             io.Reader
+	stdout            io.Writer
+	stderr            io.Writer
+	lockTimeout       time.Duration
+	writeFileAtomic   func(string, []byte, os.FileMode) error
+	afterRefreshPOST  func() error
+}
+
+var _ provider.Provider = (*Provider)(nil)
+
+// New creates a Claude Code Provider wired to paths, vault, and settings.
+func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Provider {
+	settings = settings.Normalize()
+	return &Provider{
+		paths:           paths,
+		vault:           vault,
+		settings:        settings,
+		usageCache:      provider.NewUsageCache(paths.UsageCache, paths.UsageLock),
+		keychain:        newPlatformKeychain(),
+		httpClient:      &http.Client{Timeout: RefreshHTTPTimeout},
+		claudeBin:       "claude",
+		tokenURL:        DefaultTokenURL,
+		usageURL:        DefaultUsageURL,
+		profileURL:      DefaultProfileURL,
+		messagesURL:     DefaultMessagesURL,
+		oauthClientID:   DefaultOAuthClientID,
+		envLookup:       os.LookupEnv,
+		envList:         os.Environ,
+		now:             time.Now,
+		stdin:           os.Stdin,
+		stdout:          os.Stdout,
+		stderr:          os.Stderr,
+		lockTimeout:     lock.DefaultLockTimeout,
+		writeFileAtomic: store.WriteFileAtomic,
+	}
+}
+
+// Name returns the canonical provider name ("claude").
+func (p *Provider) Name() string { return ProviderName }
+
+// SupportsRun reports that Claude Code supports isolated parallel `cliswap run` sessions.
+func (p *Provider) SupportsRun() bool { return true }
+
+func (p *Provider) clock() time.Time {
+	if p != nil && p.now != nil {
+		return p.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (p *Provider) baseEnv() []string {
+	if p != nil && p.envList != nil {
+		return p.envList()
+	}
+	return os.Environ()
+}
+
+func (p *Provider) claudePaths() ClaudePaths {
+	return ResolveClaudePaths(p.paths.Home, p.envLookup)
+}
+
+// InspectLive reads the current live Claude Code credentials and matches them
+// against known accounts. Returns strictly non-secret metadata.
+func (p *Provider) InspectLive(ctx context.Context, accounts []store.AccountRecord) (provider.LiveIdentity, error) {
+	cp := p.claudePaths()
+	live, err := p.readLiveCredentials(ctx, cp)
+	if err != nil {
+		return provider.LiveIdentity{}, err
+	}
+	if !live.Found {
+		return provider.LiveIdentity{Found: false, Source: live.Source}, nil
+	}
+
+	id := provider.LiveIdentity{
+		Found:            true,
+		Source:           live.Source,
+		Email:            live.EffectiveEmail(),
+		Subject:          live.EffectiveSubject(),
+		OrgID:            live.EffectiveOrgID(),
+		AuthMethod:       detectAuthMethod(live.OAuth),
+		Fingerprint:      live.Fingerprint,
+		Wiped:            live.IsWiped(),
+		KeyringFileDrift: live.KeyringFileDrift,
+	}
+	if !live.Corrupt && !live.IsWiped() {
+		id.MatchedID = matchAccountID(live, accounts)
+	}
+	return id, nil
+}
+
+// CaptureLive adopts the currently active Claude Code session into the vault.
+func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.AccountRecord, error) {
+	cp := p.claudePaths()
+
+	// Pre-lock best-effort profile lookup if identity metadata is absent (never hold locks across HTTP).
+	var preProof *ProfileProof
+	if preLive, err := p.readLiveCredentials(ctx, cp); err == nil && preLive.Found && !preLive.Corrupt && !preLive.IsWiped() {
+		if (preLive.EffectiveEmail() == "" || preLive.EffectiveSubject() == "") && preLive.OAuth.AccessToken != "" {
+			if proof, profErr := p.FetchProfile(ctx, preLive.OAuth.AccessToken, preLive.RawCredHash); profErr == nil {
+				preProof = proof
+			}
+		}
+	}
+
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
+	if err != nil {
+		return store.AccountRecord{}, fmt.Errorf("acquire tool lock: %w", err)
+	}
+	defer func() { _ = toolLock.Unlock() }()
+
+	triad, err := lock.AcquireClaudeTriad(ctx, cp.ConfigHome, cp.GlobalConfig, p.lockTimeout)
+	if err != nil {
+		return store.AccountRecord{}, fmt.Errorf("acquire claude locks: %w", err)
+	}
+	defer func() { _ = triad.Unlock() }()
+
+	live, err := p.readLiveCredentials(ctx, cp)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if !live.Found {
+		return store.AccountRecord{}, errors.New("no live Claude Code credentials found")
+	}
+	if live.Corrupt {
+		return store.AccountRecord{}, errors.New("live Claude Code credentials file is corrupt")
+	}
+	if live.IsWiped() {
+		return store.AccountRecord{}, errors.New("live Claude Code credentials are wiped (empty tokens); log in first")
+	}
+
+	email := live.EffectiveEmail()
+	subject := live.EffectiveSubject()
+	orgID := live.EffectiveOrgID()
+	orgName := strings.TrimSpace(live.Account.OrganizationName)
+
+	// Only accept pre-lock profile proof if live bytes did not change before lock acquisition.
+	if preProof != nil && preProof.RawCredHash == live.RawCredHash {
+		if subject == "" {
+			subject = preProof.AccountUUID
+		}
+		if orgID == "" {
+			orgID = preProof.OrganizationUUID
+		}
+		if email == "" {
+			email = preProof.Email
+		}
+	}
+
+	rec, err := p.saveCapturedAccountLocked(captureInput{
+		Alias:     alias,
+		Email:     email,
+		Subject:   subject,
+		OrgID:     orgID,
+		OrgName:   orgName,
+		OAuth:     live.OAuth,
+		RawOAuth:  live.RawOAuth,
+		Account:   live.Account,
+		RawAcct:   live.RawAccount,
+		SetActive: true,
+	})
+	if err != nil {
+		return store.AccountRecord{}, redactSecrets(err, collectOAuthSecrets(live.OAuth)...)
+	}
+	return rec, nil
+}
+
+type captureInput struct {
+	Alias     string
+	Email     string
+	Subject   string
+	OrgID     string
+	OrgName   string
+	OAuth     OAuthCredential
+	RawOAuth  json.RawMessage
+	Account   OAuthAccount
+	RawAcct   json.RawMessage
+	SetActive bool
+}
+
+func (p *Provider) saveCapturedAccount(ctx context.Context, in captureInput) (store.AccountRecord, error) {
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
+	if err != nil {
+		return store.AccountRecord{}, fmt.Errorf("acquire tool lock: %w", err)
+	}
+	defer func() { _ = toolLock.Unlock() }()
+	return p.saveCapturedAccountLocked(in)
+}
+
+func (p *Provider) saveCapturedAccountLocked(in captureInput) (store.AccountRecord, error) {
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	now := p.clock()
+	fp := CredentialFingerprint(in.OAuth, in.RawOAuth)
+
+	// Reuse existing account ID when matching Subject+OrgID, Email, or Fingerprint.
+	existing, found := findExistingAccount(reg.AccountsForProvider(ProviderName), in.Subject, in.OrgID, in.Email, fp)
+	acctID := DeriveAccountID(in.Subject, in.OrgID, in.Email)
+	var prevSnap *Snapshot
+	if found {
+		acctID = existing.ID
+		if s, readErr := p.readSnapshot(acctID); readErr == nil {
+			prevSnap = s
+		}
+	}
+
+	snap := &Snapshot{
+		SchemaVersion: currentSnapshotSchema,
+		AccountID:     acctID,
+		Email:         in.Email,
+		Subject:       in.Subject,
+		OrgID:         in.OrgID,
+		OrgName:       in.OrgName,
+		Plan:          EffectivePlan(in.OAuth, in.Account),
+		AuthMethod:    detectAuthMethod(in.OAuth),
+		Generation:    1,
+		ClaudeAiOAuth: in.RawOAuth,
+		OAuthAccount:  in.RawAcct,
+		CapturedAt:    now,
+		UpdatedAt:     now,
+	}
+	if prevSnap != nil {
+		snap.CapturedAt = prevSnap.CapturedAt
+		snap.LineageHashes = append([]string(nil), prevSnap.LineageHashes...)
+		snap.SpentAncestorHashes = append([]string(nil), prevSnap.SpentAncestorHashes...)
+		prevFP := prevSnap.Fingerprint()
+		if prevFP != "" && prevFP != fp {
+			snap.RecordSpentAncestor(prevFP)
+			snap.Generation = prevSnap.Generation + 1
+		} else if prevSnap.Generation > 0 {
+			snap.Generation = prevSnap.Generation
+		}
+		if len(bytes.TrimSpace(snap.OAuthAccount)) == 0 && len(bytes.TrimSpace(prevSnap.OAuthAccount)) > 0 {
+			snap.OAuthAccount = prevSnap.OAuthAccount
+		}
+		if snap.Email == "" {
+			snap.Email = prevSnap.Email
+		}
+		if snap.Subject == "" {
+			snap.Subject = prevSnap.Subject
+		}
+		if snap.OrgID == "" {
+			snap.OrgID = prevSnap.OrgID
+		}
+		if snap.OrgName == "" {
+			snap.OrgName = prevSnap.OrgName
+		}
+	}
+
+	if err := p.writeSnapshot(snap); err != nil {
+		return store.AccountRecord{}, err
+	}
+
+	rec := store.AccountRecord{
+		ID:          acctID,
+		Provider:    ProviderName,
+		Email:       snap.Email,
+		Alias:       strings.TrimSpace(in.Alias),
+		Subject:     snap.Subject,
+		OrgID:       snap.OrgID,
+		OrgName:     snap.OrgName,
+		AuthMethod:  snap.AuthMethod,
+		Plan:        snap.Plan,
+		Fingerprint: fp,
+		Generation:  snap.Generation,
+		AddedAt:     now,
+		LastUsedAt:  now,
+	}
+	if found {
+		if rec.Alias == "" {
+			rec.Alias = existing.Alias
+		}
+		rec.Priority = existing.Priority
+		rec.Disabled = existing.Disabled
+		if !existing.AddedAt.IsZero() {
+			rec.AddedAt = existing.AddedAt
+		}
+	}
+	reg.UpsertAccount(rec)
+	if in.SetActive {
+		reg.SetActive(ProviderName, rec.ID)
+	}
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		return store.AccountRecord{}, err
+	}
+	return rec, nil
+}
+
+// Switch atomically switches Claude Code's active credentials and oauthAccount
+// metadata to targetID, cooperating with Claude's native proper-lockfile triad,
+// protecting outgoing slots from wiped/foreign tokens, preserving mcpOAuth and
+// all non-oauthAccount global config keys, and rolling back on partial failure.
+func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.SwitchOptions) (provider.SwitchResult, error) {
+	if err := p.vault.ValidateID(targetID); err != nil {
+		return provider.SwitchResult{}, err
+	}
+	cp := p.claudePaths()
+
+	// Pre-lock best-effort /api/oauth/profile proof bound to exact live credential bytes.
+	// Never called while holding any lock.
+	var preLockProof *ProfileProof
+	if !opts.DryRun {
+		if preLive, err := p.readLiveCredentials(ctx, cp); err == nil && preLive.Found && !preLive.Corrupt && !preLive.IsWiped() {
+			if preLive.OAuth.AccountUUID == "" && preLive.OAuth.AccessToken != "" {
+				if proof, profErr := p.FetchProfile(ctx, preLive.OAuth.AccessToken, preLive.RawCredHash); profErr == nil {
+					preLockProof = proof
+				}
+			}
+		}
+	}
+
+	// Strict lock order: ToolLock -> Claude proper-lockfile triad.
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
+	if err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("acquire tool lock: %w", err)
+	}
+	defer func() { _ = toolLock.Unlock() }()
+
+	// Recover any pending journal for Claude from a prior crashed switch before mutating.
+	pending, otherPending, jErr := p.pendingClaudeJournal()
+	if jErr != nil {
+		return provider.SwitchResult{}, fmt.Errorf("read pending journal before switch: %w", jErr)
+	}
+	if otherPending != nil {
+		return provider.SwitchResult{}, fmt.Errorf("cannot switch claude while %q has an unrecovered switch journal; run `cliswap rebuild --recover-journal` first", otherPending.Provider)
+	}
+	if pending != nil {
+		if recErr := p.recoverJournalWithToolLock(ctx, *pending); recErr != nil {
+			return provider.SwitchResult{}, fmt.Errorf("recover pending journal before switch: %w", recErr)
+		}
+	}
+
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return provider.SwitchResult{}, err
+	}
+	targetRec, ok := reg.FindAccount(ProviderName, targetID)
+	if !ok {
+		return provider.SwitchResult{}, fmt.Errorf("claude account %q not found", targetID)
+	}
+	if targetRec.Disabled && !opts.Force {
+		return provider.SwitchResult{}, fmt.Errorf("claude account %q is disabled", targetID)
+	}
+	if targetRec.Quarantined && !opts.Force {
+		return provider.SwitchResult{}, fmt.Errorf("claude account %q is quarantined (%s); re-login or pass --force", targetID, targetRec.QuarantineMsg)
+	}
+
+	// Block activating a slot while a refresh intent is pending so we never
+	// install an in-flight or uncertainly spent single-use refresh token.
+	intent, intentErr := p.vault.ReadRefreshIntent(ProviderName, targetID)
+	if intentErr != nil {
+		return provider.SwitchResult{}, fmt.Errorf("read refresh intent for %s: %w", targetID, intentErr)
+	}
+	if intent != nil {
+		return provider.SwitchResult{}, fmt.Errorf("cannot activate claude account %q while a refresh intent is pending (started %s); wait for refresh completion or re-login", targetID, intent.StartedAt.Format(time.RFC3339))
+	}
+
+	targetSnap, err := p.readSnapshot(targetID)
+	if err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("read target snapshot %s: %w", targetID, err)
+	}
+	targetOAuth, err := targetSnap.ParseOAuth()
+	if err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("invalid target snapshot %s: %w", targetID, err)
+	}
+	targetFP := CredentialFingerprint(targetOAuth, targetSnap.ClaudeAiOAuth)
+	secrets := collectOAuthSecrets(targetOAuth)
+
+	// Acquire Claude native lock triad inside ToolLock.
+	triad, err := lock.AcquireClaudeTriad(ctx, cp.ConfigHome, cp.GlobalConfig, p.lockTimeout)
+	if err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("acquire claude lock triad: %w", err)
+	}
+	defer func() { _ = triad.Unlock() }()
+
+	if isLockLost(triad) {
+		return provider.SwitchResult{}, lock.ErrLockLost
+	}
+
+	// Re-read authoritative live credentials inside the lock triad.
+	live, err := p.readLiveCredentials(ctx, cp)
+	if err != nil {
+		return provider.SwitchResult{}, redactSecrets(err, secrets...)
+	}
+	secrets = append(secrets, collectOAuthSecrets(live.OAuth)...)
+
+	allClaude := reg.AccountsForProvider(ProviderName)
+
+	// Identify current active / outgoing account.
+	var outgoingRec *store.AccountRecord
+	var outgoingSnap *Snapshot
+	matchedLiveID := ""
+	if live.Found && !live.Corrupt && !live.IsWiped() {
+		matchedLiveID = matchAccountID(live, allClaude)
+	}
+	hintActiveID := reg.Providers[ProviderName].ActiveID
+	switch {
+	case matchedLiveID != "":
+		if rec, found := reg.FindAccount(ProviderName, matchedLiveID); found {
+			r := rec
+			outgoingRec = &r
+		}
+	case hintActiveID != "":
+		if rec, found := reg.FindAccount(ProviderName, hintActiveID); found {
+			r := rec
+			outgoingRec = &r
+		}
+	}
+	if outgoingRec != nil {
+		if s, sErr := p.readSnapshot(outgoingRec.ID); sErr == nil {
+			outgoingSnap = s
+		}
+	}
+
+	res := provider.SwitchResult{
+		Provider: ProviderName,
+		ToID:     targetRec.ID,
+		ToDesc:   accountDesc(targetRec),
+	}
+	if outgoingRec != nil {
+		res.FromID = outgoingRec.ID
+		res.FromDesc = accountDesc(*outgoingRec)
+	}
+
+	// Benign idempotent no-op when target is already live, clean, and without drift.
+	if live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift {
+		if live.Fingerprint == targetFP {
+			if !opts.DryRun && reg.Providers[ProviderName].ActiveID != targetID {
+				reg.SetActive(ProviderName, targetID)
+				_ = p.vault.SaveRegistry(reg)
+			}
+			res.Switched = false
+			return res, nil
+		}
+		// If live holds a proven rotated token for the target itself, capture it
+		// rather than overwriting live with an older vault token.
+		targetClass := ClassifyOutgoing(live, &targetRec, targetSnap, allClaude, preLockProof)
+		if targetClass.SafeToCapture() {
+			if !opts.DryRun {
+				oldFP := targetSnap.Fingerprint()
+				targetSnap.ClaudeAiOAuth = live.RawOAuth
+				if len(bytes.TrimSpace(live.RawAccount)) > 0 {
+					targetSnap.OAuthAccount = live.RawAccount
+				}
+				targetSnap.Generation++
+				targetSnap.RecordSpentAncestor(oldFP)
+				targetSnap.UpdatedAt = p.clock()
+				if err := p.writeSnapshot(targetSnap); err != nil {
+					return provider.SwitchResult{}, redactSecrets(fmt.Errorf("capture rotated target credentials: %w", err), secrets...)
+				}
+				targetRec.Fingerprint = live.Fingerprint
+				targetRec.Generation = targetSnap.Generation
+				reg.UpsertAccount(targetRec)
+				reg.SetActive(ProviderName, targetID)
+				_ = p.vault.SaveRegistry(reg)
+			}
+			res.Switched = false
+			return res, nil
+		}
+	}
+
+	if opts.DryRun {
+		res.Switched = true
+		return res, nil
+	}
+
+	// Classify outgoing live credentials to decide whether to capture rotated tokens
+	// or protect the outgoing slot against wiped / foreign credentials.
+	classification := ClassifyOutgoing(live, outgoingRec, outgoingSnap, allClaude, preLockProof)
+	var outgoingGen int64
+	if outgoingSnap != nil {
+		outgoingGen = outgoingSnap.Generation
+	} else if outgoingRec != nil {
+		outgoingGen = outgoingRec.Generation
+	}
+
+	switch classification.Class {
+	case ClassOwnBytes, ClassOwnFamily, ClassOwnRotated:
+		if outgoingRec != nil && outgoingSnap != nil && live.Fingerprint != "" && live.Fingerprint != outgoingSnap.Fingerprint() {
+			oldFP := outgoingSnap.Fingerprint()
+			outgoingSnap.ClaudeAiOAuth = live.RawOAuth
+			if len(bytes.TrimSpace(live.RawAccount)) > 0 {
+				outgoingSnap.OAuthAccount = live.RawAccount
+			}
+			outgoingSnap.Generation++
+			outgoingSnap.RecordSpentAncestor(oldFP)
+			outgoingSnap.UpdatedAt = p.clock()
+			if err := p.writeSnapshot(outgoingSnap); err != nil {
+				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("capture rotated outgoing credentials: %w", err), secrets...)
+			}
+			outgoingRec.Fingerprint = live.Fingerprint
+			outgoingRec.Generation = outgoingSnap.Generation
+			reg.UpsertAccount(*outgoingRec)
+			outgoingGen = outgoingSnap.Generation
+		}
+	case ClassWiped:
+		res.Warnings = append(res.Warnings, "live credentials appear wiped (empty tokens); preserved outgoing vault snapshot")
+	case ClassCorrupt:
+		if len(live.RawCredBytes) > 0 {
+			if bakPath, bErr := p.vault.SaveBackup("foreign", ProviderName, live.RawCredBytes); bErr == nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("corrupt live credentials quarantined to %s", bakPath))
+			}
+		}
+		if !opts.Force {
+			return provider.SwitchResult{}, errors.New("live credentials file is corrupt; quarantined backup saved, re-run with --force to overwrite")
+		}
+	case ClassStaleAncestor:
+		if len(live.RawCredBytes) > 0 {
+			if bakPath, bErr := p.vault.SaveBackup("foreign", ProviderName, live.RawCredBytes); bErr == nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("live credentials match a known spent ancestor token; quarantined to %s and preserved newer vault successor", bakPath))
+			}
+		} else {
+			res.Warnings = append(res.Warnings, "live credentials match a known spent ancestor token; preserved newer vault successor")
+		}
+	case ClassForeign, ClassUnverified:
+		if len(live.RawCredBytes) > 0 {
+			if bakPath, bErr := p.vault.SaveBackup("foreign", ProviderName, live.RawCredBytes); bErr == nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("unowned/foreign live credentials quarantined to %s; outgoing vault snapshot preserved", bakPath))
+			}
+		}
+	}
+
+	// Prepare pre-write backups and durable rollback journal BEFORE first live write.
+	entry := store.JournalEntry{
+		Provider:   ProviderName,
+		StartedAt:  p.clock(),
+		TargetID:   targetRec.ID,
+		BackupGen:  outgoingGen,
+		JournalGen: outgoingGen,
+		Phase:      "prepared",
+	}
+	if outgoingRec != nil {
+		entry.OutgoingID = outgoingRec.ID
+	}
+
+	writeKeychain := p.keychain != nil && p.keychain.Available()
+	// Always write .credentials.json on non-Keychain platforms, or on macOS if it
+	// already exists so a stale fallback file can never shadow Keychain.
+	writeCredFile := !writeKeychain || live.FileExisted
+
+	if writeCredFile {
+		sj := store.SurfaceJournal{
+			Surface:                  surfaceCreds,
+			Path:                     cp.CredentialsFile,
+			Existed:                  live.FileExisted,
+			BeforeFingerprint:        live.Fingerprint,
+			ExpectedAfterFingerprint: targetFP,
+		}
+		if live.FileExisted && len(live.RawFileBytes) > 0 {
+			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawFileBytes)
+			if bErr != nil {
+				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live credentials file: %w", bErr), secrets...)
+			}
+			sj.BackupPath = bak
+		}
+		entry.Surfaces = append(entry.Surfaces, sj)
+	}
+
+	if writeKeychain {
+		sj := store.SurfaceJournal{
+			Surface:                  surfaceKeychain,
+			Path:                     cp.KeychainService,
+			Existed:                  live.KeychainExisted,
+			BeforeFingerprint:        live.Fingerprint,
+			ExpectedAfterFingerprint: targetFP,
+		}
+		if live.KeychainExisted && len(live.RawKeychainBytes) > 0 {
+			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawKeychainBytes)
+			if bErr != nil {
+				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live keychain credentials: %w", bErr), secrets...)
+			}
+			sj.BackupPath = bak
+		}
+		entry.Surfaces = append(entry.Surfaces, sj)
+	}
+
+	cfgSurface := store.SurfaceJournal{
+		Surface: surfaceConfig,
+		Path:    cp.GlobalConfig,
+		Existed: live.ConfigExisted,
+	}
+	if live.ConfigExisted && len(live.RawConfigBytes) > 0 {
+		bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawConfigBytes)
+		if bErr != nil {
+			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live global config: %w", bErr), secrets...)
+		}
+		cfgSurface.BackupPath = bak
+	}
+	entry.Surfaces = append(entry.Surfaces, cfgSurface)
+
+	if err := p.vault.BeginJournal(entry); err != nil {
+		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("begin switch journal: %w", err), secrets...)
+	}
+
+	// Verify lock heartbeat is still healthy before starting mutations.
+	if isLockLost(triad) {
+		_ = p.commitClaudeJournal()
+		return provider.SwitchResult{}, lock.ErrLockLost
+	}
+
+	entry.Phase = "mutating"
+	if err := p.vault.UpdateJournal(entry); err != nil {
+		_ = p.commitClaudeJournal()
+		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("advance switch journal: %w", err), secrets...)
+	}
+
+	// Perform live surface writes preserving mcpOAuth and non-oauthAccount keys.
+	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, writeCredFile, writeKeychain)
+	if writeErr != nil {
+		rbErr := p.rollbackSurfacesLocked(ctx, entry)
+		if rbErr == nil {
+			_ = p.commitClaudeJournal()
+		}
+		combined := writeErr
+		if rbErr != nil {
+			combined = fmt.Errorf("%w (rollback also failed: %w)", writeErr, rbErr)
+		}
+		return provider.SwitchResult{}, redactSecrets(combined, secrets...)
+	}
+
+	// Update registry active/previous pointers and LastUsedAt, then commit journal.
+	targetRec.LastUsedAt = p.clock()
+	reg.UpsertAccount(targetRec)
+	reg.SetActive(ProviderName, targetRec.ID)
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("save registry after switch: %w", err), secrets...)
+	}
+	if err := p.commitClaudeJournal(); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("switch succeeded but clearing journal failed: %v", err))
+	}
+
+	res.Switched = true
+	return res, nil
+}
+
+func (p *Provider) applyLiveWrites(
+	ctx context.Context,
+	cp ClaudePaths,
+	live *LiveCredentials,
+	targetSnap *Snapshot,
+	writeCredFile, writeKeychain bool,
+) error {
+	if writeCredFile {
+		baseDoc := live.RawFileBytes
+		if live.Corrupt {
+			baseDoc = nil
+		}
+		mergedCred, err := mergeCredentialsPayload(baseDoc, targetSnap.ClaudeAiOAuth)
+		if err != nil {
+			return fmt.Errorf("merge credentials file: %w", err)
+		}
+		if err := p.writeFileAtomic(cp.CredentialsFile, mergedCred, 0o600); err != nil {
+			return fmt.Errorf("write credentials file: %w", err)
+		}
+	}
+
+	if writeKeychain {
+		baseKC := live.RawKeychainBytes
+		if live.Corrupt {
+			baseKC = nil
+		}
+		mergedKC, err := mergeCredentialsPayload(baseKC, targetSnap.ClaudeAiOAuth)
+		if err != nil {
+			return fmt.Errorf("merge keychain credentials: %w", err)
+		}
+		if err := p.keychain.Write(ctx, cp.KeychainService, cp.KeychainAccount, mergedKC); err != nil {
+			return fmt.Errorf("write keychain credentials: %w", err)
+		}
+	}
+
+	baseCfg := live.RawConfigBytes
+	mergedCfg, err := mergeGlobalConfigPayload(baseCfg, targetSnap.OAuthAccount)
+	if err != nil {
+		return fmt.Errorf("merge global config: %w", err)
+	}
+	if err := p.writeFileAtomic(cp.GlobalConfig, mergedCfg, 0o600); err != nil {
+		return fmt.Errorf("write global config: %w", err)
+	}
+	return nil
+}
+
+// RecoverJournal recovers an interrupted Claude switch journal under ToolLock
+// and the Claude proper-lockfile triad, re-reading the pending journal AFTER
+// acquiring ToolLock to prevent TOCTOU races and committing only after restore
+// succeeds. Reconciles against the vault's latest generation so spent refresh
+// tokens are never reinstalled.
+func (p *Provider) RecoverJournal(ctx context.Context, entry store.JournalEntry) error {
+	if entry.Provider != "" && entry.Provider != ProviderName {
+		return fmt.Errorf("journal provider %q does not match %q", entry.Provider, ProviderName)
+	}
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
+	if err != nil {
+		return fmt.Errorf("acquire tool lock for journal recovery: %w", err)
+	}
+	defer func() { _ = toolLock.Unlock() }()
+
+	// Re-read authoritative pending journal inside ToolLock (prevents TOCTOU).
+	pending, _, err := p.pendingClaudeJournal()
+	if err != nil {
+		return fmt.Errorf("re-read pending journal under lock: %w", err)
+	}
+	if pending == nil {
+		// Already recovered and committed by another process.
+		return nil
+	}
+	return p.recoverJournalWithToolLock(ctx, *pending)
+}
+
+func (p *Provider) recoverJournalWithToolLock(ctx context.Context, entry store.JournalEntry) error {
+	if entry.Phase == "prepared" || entry.Phase == "committed" {
+		return p.commitClaudeJournal()
+	}
+
+	cp := p.claudePaths()
+	triad, err := lock.AcquireClaudeTriad(ctx, cp.ConfigHome, cp.GlobalConfig, p.lockTimeout)
+	if err != nil {
+		return fmt.Errorf("acquire claude lock triad for journal recovery: %w", err)
+	}
+	defer func() { _ = triad.Unlock() }()
+
+	if err := p.rollbackSurfacesLocked(ctx, entry); err != nil {
+		return err
+	}
+	return p.commitClaudeJournal()
+}
+
+func (p *Provider) pendingClaudeJournal() (*store.JournalEntry, *store.JournalEntry, error) {
+	type perProviderPending interface {
+		PendingJournalFor(provider string) (*store.JournalEntry, error)
+	}
+	if jp, ok := any(p.vault).(perProviderPending); ok {
+		entry, err := jp.PendingJournalFor(ProviderName)
+		return entry, nil, err
+	}
+	pending, err := p.vault.PendingJournal()
+	if err != nil || pending == nil {
+		return nil, nil, err
+	}
+	if pending.Provider != ProviderName {
+		return nil, pending, nil
+	}
+	return pending, nil, nil
+}
+
+func (p *Provider) commitClaudeJournal() error {
+	type perProviderCommit interface {
+		CommitJournalFor(provider string) error
+	}
+	if jc, ok := any(p.vault).(perProviderCommit); ok {
+		return jc.CommitJournalFor(ProviderName)
+	}
+	return p.vault.CommitJournal()
+}
+
+// rollbackSurfacesLocked restores pre-switch surfaces while reconciling
+// max(vaultGen, journalGen) so a newer refresh generation in the vault is NEVER
+// regressed by an older pre-switch backup.
+func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.JournalEntry) error {
+	cp := p.claudePaths()
+
+	// Check if outgoing account's vault generation advanced past entry.BackupGen.
+	var newerSnap *Snapshot
+	if entry.OutgoingID != "" {
+		if snap, err := p.readSnapshot(entry.OutgoingID); err == nil && snap != nil {
+			reconciledGen := store.ReconcileGeneration(snap.Generation, entry.JournalGen)
+			if snap.Generation > entry.BackupGen && reconciledGen == snap.Generation {
+				newerSnap = snap
+			}
+		}
+	}
+
+	var firstErr error
+	for _, s := range entry.Surfaces {
+		var err error
+		switch s.Surface {
+		case surfaceCreds:
+			err = p.rollbackCredFileSurface(s, newerSnap)
+		case surfaceKeychain:
+			err = p.rollbackKeychainSurface(ctx, cp, s, newerSnap)
+		case surfaceConfig:
+			err = p.rollbackConfigSurface(s, newerSnap)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (p *Provider) rollbackCredFileSurface(s store.SurfaceJournal, newerSnap *Snapshot) error {
+	if !s.Existed {
+		// Only remove if current live file matches the target we tried to write.
+		curBytes, ok, err := readFileIfPresent(s.Path)
+		if err != nil || !ok {
+			return err
+		}
+		oauth, rawOAuth, parseErr := extractClaudeAiOAuth(curBytes)
+		if parseErr == nil && CredentialFingerprint(oauth, rawOAuth) == s.ExpectedAfterFingerprint {
+			if rmErr := os.Remove(s.Path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		return nil
+	}
+
+	var desiredOAuth json.RawMessage
+	if newerSnap != nil {
+		desiredOAuth = newerSnap.ClaudeAiOAuth
+	} else if s.BackupPath != "" {
+		bakBytes, err := p.vault.ReadBackup(s.BackupPath)
+		if err != nil {
+			return fmt.Errorf("read creds backup %s: %w", s.BackupPath, err)
+		}
+		_, rawOAuth, parseErr := extractClaudeAiOAuth(bakBytes)
+		if parseErr != nil {
+			// Backup was raw/corrupt; restore verbatim.
+			return store.WriteFileAtomic(s.Path, bakBytes, 0o600)
+		}
+		desiredOAuth = rawOAuth
+	}
+
+	// Field-level merge into live file to preserve any mcpOAuth modified since backup.
+	liveBytes, _, _ := readFileIfPresent(s.Path)
+	merged, err := mergeCredentialsPayload(liveBytes, desiredOAuth)
+	if err != nil {
+		return err
+	}
+	return store.WriteFileAtomic(s.Path, merged, 0o600)
+}
+
+func (p *Provider) rollbackKeychainSurface(ctx context.Context, cp ClaudePaths, s store.SurfaceJournal, newerSnap *Snapshot) error {
+	if p.keychain == nil || !p.keychain.Available() {
+		return nil
+	}
+	service := s.Path
+	if service == "" {
+		service = cp.KeychainService
+	}
+	if !s.Existed {
+		return p.keychain.Delete(ctx, service, cp.KeychainAccount)
+	}
+
+	var desiredOAuth json.RawMessage
+	if newerSnap != nil {
+		desiredOAuth = newerSnap.ClaudeAiOAuth
+	} else if s.BackupPath != "" {
+		bakBytes, err := p.vault.ReadBackup(s.BackupPath)
+		if err != nil {
+			return fmt.Errorf("read keychain backup %s: %w", s.BackupPath, err)
+		}
+		_, rawOAuth, parseErr := extractClaudeAiOAuth(bakBytes)
+		if parseErr != nil {
+			return p.keychain.Write(ctx, service, cp.KeychainAccount, bakBytes)
+		}
+		desiredOAuth = rawOAuth
+	}
+
+	curKC, _, _ := p.keychain.Read(ctx, service, cp.KeychainAccount)
+	merged, err := mergeCredentialsPayload(curKC, desiredOAuth)
+	if err != nil {
+		return err
+	}
+	return p.keychain.Write(ctx, service, cp.KeychainAccount, merged)
+}
+
+func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snapshot) error {
+	if !s.Existed {
+		if err := os.Remove(s.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+
+	var desiredAcct json.RawMessage
+	if newerSnap != nil && len(bytes.TrimSpace(newerSnap.OAuthAccount)) > 0 {
+		desiredAcct = newerSnap.OAuthAccount
+	} else if s.BackupPath != "" {
+		bakBytes, err := p.vault.ReadBackup(s.BackupPath)
+		if err != nil {
+			return fmt.Errorf("read config backup %s: %w", s.BackupPath, err)
+		}
+		_, rawAcct, parseErr := extractOAuthAccount(bakBytes)
+		if parseErr != nil {
+			return store.WriteFileAtomic(s.Path, bakBytes, 0o600)
+		}
+		desiredAcct = rawAcct
+	}
+
+	// Field-level merge into live global config to preserve unrelated keys.
+	liveBytes, _, _ := readFileIfPresent(s.Path)
+	merged, err := mergeGlobalConfigPayload(liveBytes, desiredAcct)
+	if err != nil {
+		return err
+	}
+	return store.WriteFileAtomic(s.Path, merged, 0o600)
+}
+
+// RebuildAccountFromSnapshot reconstructs an AccountRecord from a decrypted
+// vault snapshot payload.
+func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (store.AccountRecord, error) {
+	var snap Snapshot
+	if err := json.Unmarshal(plaintext, &snap); err != nil {
+		return store.AccountRecord{}, fmt.Errorf("parse claude snapshot: %w", err)
+	}
+	oauth, err := snap.ParseOAuth()
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	acct := snap.ParseAccount()
+	if snap.AccountID == "" {
+		snap.AccountID = id
+	}
+	if err := p.vault.ValidateID(snap.AccountID); err != nil {
+		return store.AccountRecord{}, err
+	}
+	email := snap.Email
+	if email == "" {
+		email = acct.EmailAddress
+	}
+	if email == "" {
+		email = oauth.EmailAddress
+	}
+	subject := snap.Subject
+	if subject == "" {
+		subject = oauth.AccountUUID
+	}
+	if subject == "" {
+		subject = acct.AccountUUID
+	}
+	orgID := snap.OrgID
+	if orgID == "" {
+		orgID = oauth.OrganizationUUID
+	}
+	if orgID == "" {
+		orgID = acct.OrganizationUUID
+	}
+	orgName := snap.OrgName
+	if orgName == "" {
+		orgName = acct.OrganizationName
+	}
+	plan := snap.Plan
+	if plan == "" {
+		plan = EffectivePlan(oauth, acct)
+	}
+	authMethod := snap.AuthMethod
+	if authMethod == "" {
+		authMethod = detectAuthMethod(oauth)
+	}
+	addedAt := snap.CapturedAt
+	if addedAt.IsZero() {
+		addedAt = p.clock()
+	}
+	lastUsed := snap.UpdatedAt
+	if lastUsed.IsZero() {
+		lastUsed = addedAt
+	}
+	return store.AccountRecord{
+		ID:          snap.AccountID,
+		Provider:    ProviderName,
+		Email:       email,
+		Subject:     subject,
+		OrgID:       orgID,
+		OrgName:     orgName,
+		AuthMethod:  authMethod,
+		Plan:        plan,
+		Fingerprint: CredentialFingerprint(oauth, snap.ClaudeAiOAuth),
+		Generation:  snap.Generation,
+		AddedAt:     addedAt,
+		LastUsedAt:  lastUsed,
+	}, nil
+}
+
+// Doctor performs strictly read-only health checks across Claude Code paths,
+// permissions, symlinks, locks, pending journals/refresh intents, keychain drift,
+// and token/refresh-token expiry. Never leaks secret material.
+func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {
+	cp := p.claudePaths()
+	checks := make([]provider.DoctorCheck, 0, 8)
+
+	// 1. Claude binary availability.
+	if _, err := exec.LookPath(p.claudeBin); err != nil {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.binary",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("%q not found in PATH", p.claudeBin),
+			Remediation: "Install Claude Code CLI and ensure `claude` is on PATH",
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "claude.binary",
+			Status: "ok",
+			Detail: "claude CLI found in PATH",
+		})
+	}
+
+	// 2. Symlink and regular-file safety on live credential & config paths.
+	var symFails []string
+	for _, target := range []string{cp.CredentialsFile, cp.GlobalConfig} {
+		if err := store.CheckRegularOrAbsent(target); err != nil {
+			symFails = append(symFails, err.Error())
+		}
+	}
+	if len(symFails) > 0 {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.symlinks",
+			Status:      "fail",
+			Detail:      strings.Join(symFails, "; "),
+			Remediation: "Replace symlinked or non-regular Claude credential/config paths with regular 0600 files",
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "claude.symlinks",
+			Status: "ok",
+			Detail: "live credential and config paths are regular files or absent",
+		})
+	}
+
+	// 3. File permissions check (0600 on Unix).
+	checks = append(checks, checkClaudePermissions(cp))
+
+	// 4. Native lock directory health.
+	checks = append(checks, checkClaudeLocks(cp))
+
+	// 5. Pending switch journal recovery state.
+	if pending, _, err := p.pendingClaudeJournal(); err != nil {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.journal",
+			Status:      "fail",
+			Detail:      fmt.Sprintf("unable to read switch journal: %v", err),
+			Remediation: "Inspect pending switch journal and run `cliswap rebuild --recover-journal`",
+		})
+	} else if pending != nil {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.journal",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("pending switch journal (phase=%s target=%s started=%s)", pending.Phase, pending.TargetID, pending.StartedAt.Format(time.RFC3339)),
+			Remediation: "Run `cliswap use <account>` to automatically recover the interrupted switch journal",
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "claude.journal",
+			Status: "ok",
+			Detail: "no pending switch journal",
+		})
+	}
+
+	// 6. Keychain vs file drift check.
+	live, liveErr := p.readLiveCredentials(ctx, cp)
+	if liveErr != nil {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.live_store",
+			Status:      "fail",
+			Detail:      fmt.Sprintf("cannot inspect live Claude credentials: %v", redactSecrets(liveErr)),
+			Remediation: "Verify permissions and JSON validity of Claude credential files",
+		})
+	} else if live.KeyringFileDrift {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.keychain_drift",
+			Status:      "warn",
+			Detail:      "macOS Keychain and .credentials.json contain different OAuth credentials",
+			Remediation: "Run `cliswap use <account>` to resynchronize Keychain and .credentials.json",
+		})
+	} else if live.IsWiped() {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "claude.live_store",
+			Status:      "warn",
+			Detail:      "live Claude credentials are wiped (empty accessToken and refreshToken)",
+			Remediation: "Switch to a healthy account with `cliswap use <account>` or re-login with `cliswap login --provider claude`",
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "claude.keychain_drift",
+			Status: "ok",
+			Detail: fmt.Sprintf("live credential store consistent (source=%s)", live.Source),
+		})
+	}
+
+	// 7. Refresh intents & quarantine status across registered accounts.
+	var accounts []store.AccountRecord
+	if reg != nil {
+		accounts = reg.AccountsForProvider(ProviderName)
+	}
+	checks = append(checks, p.checkRefreshIntentsAndExpiry(accounts)...)
+
+	return checks
+}
+
+func checkClaudePermissions(cp ClaudePaths) provider.DoctorCheck {
+	if runtime.GOOS == "windows" {
+		return provider.DoctorCheck{
+			Name:   "claude.permissions",
+			Status: "ok",
+			Detail: "POSIX mode bits skipped on Windows",
+		}
+	}
+	var bad []string
+	for _, target := range []string{cp.CredentialsFile, cp.GlobalConfig} {
+		info, err := os.Lstat(target)
+		if err != nil {
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		mode := info.Mode().Perm()
+		if mode&0o077 != 0 {
+			bad = append(bad, fmt.Sprintf("%s has mode %04o (want 0600)", filepath.Base(target), mode))
+		}
+	}
+	if len(bad) > 0 {
+		return provider.DoctorCheck{
+			Name:        "claude.permissions",
+			Status:      "warn",
+			Detail:      strings.Join(bad, "; "),
+			Remediation: fmt.Sprintf("chmod 0600 %s %s", cp.CredentialsFile, cp.GlobalConfig),
+		}
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.permissions",
+		Status: "ok",
+		Detail: "Claude credential and config files have strict 0600 permissions",
+	}
+}
+
+func checkClaudeLocks(cp ClaudePaths) provider.DoctorCheck {
+	type lockSpec struct {
+		path       string
+		staleAfter time.Duration
+	}
+	specs := []lockSpec{
+		{path: lock.ClaudeOAuthRefreshLockDir(cp.ConfigHome), staleAfter: lock.ClaudeCredentialsStaleness},
+		{path: lock.ClaudeLegacyCredLockDir(cp.ConfigHome), staleAfter: lock.ClaudeCredentialsStaleness},
+		{path: lock.ClaudeGlobalConfigLockDir(cp.GlobalConfig), staleAfter: lock.ClaudeConfigStaleness},
+	}
+	var stale []string
+	var active []string
+	for _, sp := range specs {
+		info, err := os.Lstat(sp.path)
+		if err != nil {
+			continue
+		}
+		age := time.Since(info.ModTime()).Round(time.Second)
+		if age > sp.staleAfter {
+			stale = append(stale, fmt.Sprintf("%s (stale %s)", filepath.Base(sp.path), age))
+		} else {
+			active = append(active, fmt.Sprintf("%s (held %s)", filepath.Base(sp.path), age))
+		}
+	}
+	if len(stale) > 0 {
+		return provider.DoctorCheck{
+			Name:        "claude.locks",
+			Status:      "warn",
+			Detail:      "stale Claude lock directories detected: " + strings.Join(stale, ", "),
+			Remediation: "Wait or run `cliswap use` (stale proper-lockfile dirs are reclaimed safely via .takeover)",
+		}
+	}
+	if len(active) > 0 {
+		return provider.DoctorCheck{
+			Name:   "claude.locks",
+			Status: "ok",
+			Detail: "active Claude locks: " + strings.Join(active, ", "),
+		}
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.locks",
+		Status: "ok",
+		Detail: "no stale Claude lock directories",
+	}
+}
+
+func (p *Provider) checkRefreshIntentsAndExpiry(accounts []store.AccountRecord) []provider.DoctorCheck {
+	var intentWarns []string
+	var expiryWarns []string
+	now := p.clock()
+
+	for _, acct := range accounts {
+		label := accountDesc(acct)
+		if intent, err := p.vault.ReadRefreshIntent(ProviderName, acct.ID); err == nil && intent != nil {
+			intentWarns = append(intentWarns, fmt.Sprintf("%s has unresolved refresh intent from %s", label, intent.StartedAt.Format(time.RFC3339)))
+		}
+		if acct.Quarantined {
+			intentWarns = append(intentWarns, fmt.Sprintf("%s is quarantined (%s)", label, acct.QuarantineMsg))
+		}
+		snap, err := p.readSnapshot(acct.ID)
+		if err != nil {
+			expiryWarns = append(expiryWarns, fmt.Sprintf("%s snapshot unreadable", label))
+			continue
+		}
+		oauth, err := snap.ParseOAuth()
+		if err != nil {
+			expiryWarns = append(expiryWarns, fmt.Sprintf("%s snapshot invalid", label))
+			continue
+		}
+		if rExp := oauth.RefreshExpiresAtTime(); rExp != nil {
+			rem := rExp.Sub(now)
+			switch {
+			case rem <= 0:
+				expiryWarns = append(expiryWarns, fmt.Sprintf("%s refresh token expired on %s", label, rExp.Format("2006-01-02")))
+			case rem < RefreshExpiryWarnWindow:
+				days := int(rem.Hours() / 24)
+				expiryWarns = append(expiryWarns, fmt.Sprintf("%s refresh token expires in %dd (%s)", label, days, rExp.Format("2006-01-02")))
+			}
+		}
+		if aExp := oauth.AccessExpiresAtTime(); aExp != nil && !aExp.After(now) && strings.TrimSpace(oauth.RefreshToken) == "" {
+			expiryWarns = append(expiryWarns, fmt.Sprintf("%s access token expired and has no refresh token", label))
+		}
+	}
+
+	out := make([]provider.DoctorCheck, 0, 2)
+	if len(intentWarns) > 0 {
+		out = append(out, provider.DoctorCheck{
+			Name:        "claude.refresh_intents",
+			Status:      "warn",
+			Detail:      strings.Join(intentWarns, "; "),
+			Remediation: "Re-authenticate quarantined accounts via `cliswap login --provider claude`",
+		})
+	} else {
+		out = append(out, provider.DoctorCheck{
+			Name:   "claude.refresh_intents",
+			Status: "ok",
+			Detail: fmt.Sprintf("all %d claude accounts have clean refresh state", len(accounts)),
+		})
+	}
+
+	if len(expiryWarns) > 0 {
+		out = append(out, provider.DoctorCheck{
+			Name:        "claude.token_expiry",
+			Status:      "warn",
+			Detail:      strings.Join(expiryWarns, "; "),
+			Remediation: "Re-login expiring accounts with `cliswap login --provider claude` before refresh tokens lapse",
+		})
+	} else {
+		out = append(out, provider.DoctorCheck{
+			Name:   "claude.token_expiry",
+			Status: "ok",
+			Detail: fmt.Sprintf("all %d claude accounts have healthy token lifetimes", len(accounts)),
+		})
+	}
+	return out
+}
+
+// readLiveCredentials reads Claude Code credentials from Keychain (when available)
+// and .credentials.json, plus oauthAccount from global config.
+func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*LiveCredentials, error) {
+	live := &LiveCredentials{Source: "file"}
+
+	fileBytes, fileExisted, err := readFileIfPresent(cp.CredentialsFile)
+	if err != nil {
+		return nil, fmt.Errorf("read live credentials file: %w", err)
+	}
+	live.FileExisted = fileExisted
+	live.RawFileBytes = fileBytes
+
+	var kcBytes []byte
+	var kcExisted bool
+	if p.keychain != nil && p.keychain.Available() {
+		kcBytes, kcExisted, err = p.keychain.Read(ctx, cp.KeychainService, cp.KeychainAccount)
+		if err != nil {
+			return nil, fmt.Errorf("read live keychain credentials: %w", err)
+		}
+		live.KeychainExisted = kcExisted
+		live.RawKeychainBytes = kcBytes
+	}
+
+	switch {
+	case kcExisted && fileExisted:
+		live.Source = "both"
+		live.Found = true
+		live.RawCredBytes = kcBytes
+	case kcExisted:
+		live.Source = "keychain"
+		live.Found = true
+		live.RawCredBytes = kcBytes
+	case fileExisted:
+		live.Source = "file"
+		live.Found = true
+		live.RawCredBytes = fileBytes
+	default:
+		if p.keychain != nil && p.keychain.Available() {
+			live.Source = "keychain"
+		}
+	}
+
+	if live.Found {
+		live.RawCredHash = store.SHA256Hex(live.RawCredBytes)
+		oauth, rawOAuth, parseErr := extractClaudeAiOAuth(live.RawCredBytes)
+		if parseErr != nil {
+			live.Corrupt = true
+		} else {
+			live.OAuth = oauth
+			live.RawOAuth = rawOAuth
+			live.Fingerprint = CredentialFingerprint(oauth, rawOAuth)
+		}
+
+		// Detect drift when both Keychain and .credentials.json exist.
+		if kcExisted && fileExisted {
+			fOAuth, fRaw, fErr := extractClaudeAiOAuth(fileBytes)
+			if fErr != nil || CredentialFingerprint(fOAuth, fRaw) != live.Fingerprint {
+				live.KeyringFileDrift = true
+			}
+		}
+	}
+
+	// Read global config for oauthAccount metadata (preserving all other keys).
+	cfgBytes, cfgExisted, cfgErr := readFileIfPresent(cp.GlobalConfig)
+	if cfgErr != nil {
+		return nil, fmt.Errorf("read live global config: %w", cfgErr)
+	}
+	live.ConfigExisted = cfgExisted
+	live.RawConfigBytes = cfgBytes
+	if cfgExisted && len(bytes.TrimSpace(cfgBytes)) > 0 {
+		if acct, rawAcct, parseErr := extractOAuthAccount(cfgBytes); parseErr == nil {
+			live.Account = acct
+			live.RawAccount = rawAcct
+		}
+	}
+
+	return live, nil
+}
+
+func (p *Provider) writeLiveCredentials(ctx context.Context, cp ClaudePaths, live *LiveCredentials, newOAuth json.RawMessage) error {
+	writeKC := p.keychain != nil && p.keychain.Available()
+	writeFile := !writeKC || live.FileExisted
+	if writeFile {
+		merged, err := mergeCredentialsPayload(live.RawFileBytes, newOAuth)
+		if err != nil {
+			return err
+		}
+		if err := p.writeFileAtomic(cp.CredentialsFile, merged, 0o600); err != nil {
+			return err
+		}
+	}
+	if writeKC {
+		merged, err := mergeCredentialsPayload(live.RawKeychainBytes, newOAuth)
+		if err != nil {
+			return err
+		}
+		if err := p.keychain.Write(ctx, cp.KeychainService, cp.KeychainAccount, merged); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Provider) readSnapshot(id string) (*Snapshot, error) {
+	raw, err := p.vault.ReadSnapshot(ProviderName, id)
+	if err != nil {
+		return nil, err
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, fmt.Errorf("decode claude snapshot %s: %w", id, err)
+	}
+	if snap.AccountID == "" {
+		snap.AccountID = id
+	}
+	return &snap, nil
+}
+
+func (p *Provider) writeSnapshot(snap *Snapshot) error {
+	if snap == nil {
+		return errors.New("nil snapshot")
+	}
+	if snap.SchemaVersion == 0 {
+		snap.SchemaVersion = currentSnapshotSchema
+	}
+	encoded, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode claude snapshot: %w", err)
+	}
+	return p.vault.WriteSnapshot(ProviderName, snap.AccountID, append(encoded, '\n'))
+}
+
+func detectAuthMethod(oauth OAuthCredential) string {
+	if oauth.IsSetupToken() {
+		return "setup_token"
+	}
+	return "claude.ai"
+}
+
+func matchAccountID(live *LiveCredentials, accounts []store.AccountRecord) string {
+	if live == nil || !live.Found || live.Corrupt || live.IsWiped() {
+		return ""
+	}
+	// 1. Exact token fingerprint match.
+	if live.Fingerprint != "" {
+		for _, a := range accounts {
+			if a.Fingerprint == live.Fingerprint {
+				return a.ID
+			}
+		}
+	}
+	// 2. Embedded claudeAiOauth accountUuid (+ orgId) match.
+	embSub := strings.TrimSpace(live.OAuth.AccountUUID)
+	embOrg := strings.TrimSpace(live.OAuth.OrganizationUUID)
+	if embSub != "" {
+		for _, a := range accounts {
+			if a.Subject == embSub && (a.OrgID == "" || embOrg == "" || a.OrgID == embOrg) {
+				return a.ID
+			}
+		}
+	}
+	// 3. Global config oauthAccount match only when no conflicting embedded subject exists.
+	if embSub == "" {
+		sub := live.EffectiveSubject()
+		org := live.EffectiveOrgID()
+		if sub != "" {
+			for _, a := range accounts {
+				if a.Subject == sub && (a.OrgID == "" || org == "" || a.OrgID == org) {
+					return a.ID
+				}
+			}
+		}
+		email := live.EffectiveEmail()
+		if email != "" {
+			for _, a := range accounts {
+				if strings.EqualFold(a.Email, email) {
+					return a.ID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func findExistingAccount(accounts []store.AccountRecord, subject, orgID, email, fp string) (store.AccountRecord, bool) {
+	if subject != "" {
+		for _, a := range accounts {
+			if a.Subject == subject && (a.OrgID == orgID || a.OrgID == "" || orgID == "") {
+				return a, true
+			}
+		}
+	}
+	if email != "" {
+		for _, a := range accounts {
+			if strings.EqualFold(a.Email, email) {
+				return a, true
+			}
+		}
+	}
+	if fp != "" {
+		for _, a := range accounts {
+			if a.Fingerprint == fp {
+				return a, true
+			}
+		}
+	}
+	return store.AccountRecord{}, false
+}
+
+func accountDesc(rec store.AccountRecord) string {
+	if rec.Alias != "" {
+		return rec.Alias
+	}
+	if rec.Email != "" {
+		return rec.Email
+	}
+	return rec.ID
+}
+
+func isLockLost(h lock.Handle) bool {
+	if h == nil {
+		return false
+	}
+	ch := h.Lost()
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}

@@ -1,0 +1,476 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/atbe/cliswap/internal/config"
+	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/cliswap/internal/store"
+)
+
+const defaultReleaseBaseURL = "https://github.com/atbe/cliswap"
+
+// App bundles all CLI dependencies for production wiring and deterministic unit tests.
+type App struct {
+	Paths          config.Paths
+	Settings       config.Settings
+	Vault          *store.Vault
+	Registry       *provider.Registry
+	Cache          *provider.UsageCache
+	Build          config.BuildInfo
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
+	IsTTY          func() bool
+	Now            func() time.Time
+	Getenv         func(string) string
+	HTTPClient     *http.Client
+	ReleaseBaseURL string
+	ExecutablePath func() (string, error)
+}
+
+// GlobalFlags captures cross-command output and formatting toggles.
+type GlobalFlags struct {
+	JSON    bool
+	NoColor bool
+	Color   bool
+	Quiet   bool
+}
+
+func (a *App) initDefaults() {
+	if a.Stdin == nil {
+		a.Stdin = os.Stdin
+	}
+	if a.Stdout == nil {
+		a.Stdout = os.Stdout
+	}
+	if a.Stderr == nil {
+		a.Stderr = os.Stderr
+	}
+	if a.IsTTY == nil {
+		a.IsTTY = stdoutIsTerminal
+	}
+	if a.Now == nil {
+		a.Now = time.Now
+	}
+	if a.Getenv == nil {
+		a.Getenv = os.Getenv
+	}
+	if a.HTTPClient == nil {
+		a.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if a.ReleaseBaseURL == "" {
+		a.ReleaseBaseURL = defaultReleaseBaseURL
+	}
+	if a.ExecutablePath == nil {
+		a.ExecutablePath = os.Executable
+	}
+	if a.Cache == nil && a.Paths.UsageCache != "" && a.Paths.UsageLock != "" {
+		a.Cache = provider.NewUsageCache(a.Paths.UsageCache, a.Paths.UsageLock)
+	}
+}
+
+func (a *App) now() time.Time {
+	return a.Now().UTC()
+}
+
+func (a *App) useColor(g GlobalFlags) bool {
+	if g.JSON || g.NoColor || a.Settings.NoColor {
+		return false
+	}
+	if a.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	if g.Color {
+		return true
+	}
+	return a.IsTTY()
+}
+
+func (a *App) fail(g GlobalFlags, code int, err error) int {
+	msg := ScrubError(err)
+	if g.JSON {
+		writeJSON(a.Stdout, map[string]any{"ok": false, "error": msg})
+		return code
+	}
+	_, _ = fmt.Fprintf(a.Stderr, "error: %s\n", msg)
+	return code
+}
+
+func stdoutIsTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+// Run executes the cliswap CLI and returns the process exit code.
+func Run(ctx context.Context, app *App, args []string) int {
+	if app == nil {
+		return 1
+	}
+	app.initDefaults()
+
+	g, cmd, rest := extractGlobalFlags(args)
+	if cmd == "" || cmd == "-h" || cmd == "--help" || cmd == "help" {
+		printHelp(app.Stdout, app.Build)
+		return 0
+	}
+	if cmd == "version" || cmd == "--version" || cmd == "-v" {
+		return app.cmdVersion(g, rest)
+	}
+
+	switch cmd {
+	case "status":
+		return app.cmdStatus(ctx, g, rest)
+	case "list", "ls":
+		return app.cmdList(ctx, g, rest)
+	case "use", "switch":
+		return app.cmdUse(ctx, g, rest)
+	case "add":
+		return app.cmdAdd(ctx, g, rest)
+	case "login":
+		return app.cmdLogin(ctx, g, rest)
+	case "remove", "rm":
+		return app.cmdRemove(ctx, g, rest)
+	case "alias":
+		return app.cmdAlias(ctx, g, rest)
+	case "usage":
+		return app.cmdUsage(ctx, g, rest)
+	case "rotate":
+		return app.cmdRotate(ctx, g, rest)
+	case "run":
+		return app.cmdRun(ctx, g, rest)
+	case "export":
+		return app.cmdExport(ctx, g, rest)
+	case "import":
+		return app.cmdImport(ctx, g, rest)
+	case "backup":
+		return app.cmdBackup(ctx, g, rest)
+	case "restore":
+		return app.cmdRestore(ctx, g, rest)
+	case "rebuild":
+		return app.cmdRebuild(ctx, g, rest)
+	case "init":
+		return app.cmdInit(ctx, g, rest)
+	case "doctor":
+		return app.cmdDoctor(ctx, g, rest)
+	case "config":
+		return app.cmdConfig(g, rest)
+	case "completion":
+		return app.cmdCompletion(g, rest)
+	case "__complete", "__complete-accounts":
+		return app.cmdDynamicComplete(rest)
+	case "upgrade", "update":
+		return app.cmdUpgrade(ctx, g, rest)
+	case "verify":
+		return app.cmdVerify(ctx, g, rest)
+	default:
+		_, _ = fmt.Fprintf(app.Stderr, "unknown command: %s\n\n", cmd)
+		printHelp(app.Stderr, app.Build)
+		return 2
+	}
+}
+
+func extractGlobalFlags(args []string) (GlobalFlags, string, []string) {
+	var g GlobalFlags
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		switch arg {
+		case "--json":
+			g.JSON = true
+			i++
+		case "--no-color":
+			g.NoColor = true
+			i++
+		case "--color":
+			g.Color = true
+			i++
+		case "--quiet", "-q":
+			g.Quiet = true
+			i++
+		default:
+			if strings.HasPrefix(arg, "-") && arg != "-h" && arg != "--help" && arg != "-v" && arg != "--version" {
+				// Leave unknown leading flags for the subcommand or error handler.
+				return g, arg, args[i+1:]
+			}
+			return g, arg, args[i+1:]
+		}
+	}
+	return g, "", nil
+}
+
+func printHelp(w io.Writer, build config.BuildInfo) {
+	ver := build.Version
+	if ver == "" {
+		ver = "dev"
+	}
+	_, _ = fmt.Fprintf(w, `cliswap (%s) - unified, crash-safe account switcher for Claude Code and Antigravity CLIs
+
+Usage:
+  cliswap [global-flags] <command> [flags]
+
+Global Flags:
+  --json         Emit structured JSON output
+  --no-color     Disable ANSI colors (also honors NO_COLOR)
+  --color        Force ANSI colors even when stdout is not a TTY
+  -q, --quiet    Suppress non-essential output
+  -v, --version  Print version information
+  -h, --help     Show this help message
+
+Account Commands:
+  status         Show active accounts, normalized quota headroom, and warnings
+  list, ls       List saved accounts across providers with quota and reset timers
+  use, switch    Switch active account ([provider] <alias|email|id|-> or interactive picker)
+  add            Adopt the currently logged-in CLI account into the vault
+  login          Run an isolated login flow for a new account
+  remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
+  alias          Set or update a short alias for a saved account
+  run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR)
+
+Quota & Rotation Commands:
+  usage          Show normalized remaining %% and reset countdowns (--refresh for live fetch)
+  rotate         Switch to the highest-headroom eligible account (--provider, --family, --dry-run)
+
+Vault & System Commands:
+  init           One-step onboarding: initialize config, adopt live accounts, run doctor
+  doctor         Read-only health audit (permissions, locks, journals, keyring/file drift)
+  export         Write an encrypted PBKDF2 + AES-256-GCM account archive (no argv passphrase)
+  import         Restore accounts from an encrypted export archive (--purge to replace)
+  backup         List, create, or restore vault credential backups
+  restore        Restore a vault backup snapshot
+  rebuild        Reconstruct registry.json from authoritative vault snapshots
+  config         Inspect or initialize config.json (--init, --path, --json)
+  completion     Generate dynamic shell completions (bash, zsh, fish)
+  upgrade        Self-update cliswap from GitHub Releases with SHA-256 verification (alias: update)
+  verify         Verify the running binary SHA-256 against official GitHub Release checksums
+  version        Print version, VCS metadata, and binary SHA-256 (--verbose, --json)
+
+Examples:
+  cliswap init
+  cliswap status
+  cliswap list --provider claude
+  cliswap use claude work
+  cliswap use -
+  cliswap rotate --provider agy --family gemini --dry-run
+  cliswap run --provider claude work -- -p "hello"
+  cliswap export -o accounts.cliswap --passphrase-file ~/.secret
+  cliswap doctor --json
+  cliswap completion zsh
+`, ver)
+}
+
+func (a *App) selectedProviders(provFilter string) ([]provider.Provider, error) {
+	if a.Registry == nil {
+		return nil, errors.New("no providers configured")
+	}
+	f := strings.ToLower(strings.TrimSpace(provFilter))
+	if f == "" {
+		return a.Registry.All(), nil
+	}
+	p, ok := a.Registry.Get(f)
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q (available: %s)", f, strings.Join(a.Registry.Names(), ", "))
+	}
+	return []provider.Provider{p}, nil
+}
+
+func (a *App) providerByName(name string) (provider.Provider, error) {
+	ps, err := a.selectedProviders(name)
+	if err != nil {
+		return nil, err
+	}
+	if len(ps) != 1 {
+		return nil, fmt.Errorf("provider required (available: %s)", strings.Join(a.Registry.Names(), ", "))
+	}
+	return ps[0], nil
+}
+
+func (a *App) isProviderName(s string) bool {
+	if a.Registry == nil {
+		return false
+	}
+	_, ok := a.Registry.Get(s)
+	return ok
+}
+
+// resolveAccount resolves a target string (ID, alias, email, 1-based slot number, or "-")
+// within provFilter (or across all providers when provFilter is empty).
+func (a *App) resolveAccount(reg *store.Registry, provFilter, target string) (store.AccountRecord, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return store.AccountRecord{}, errors.New("target account is required")
+	}
+	provFilter = strings.ToLower(strings.TrimSpace(provFilter))
+
+	if target == "-" {
+		if provFilter == "" {
+			provFilter = a.inferSingleProvider(reg)
+			if provFilter == "" {
+				return store.AccountRecord{}, errors.New("specify provider when using '-' with multiple providers (e.g. 'cliswap use claude -')")
+			}
+		}
+		st, ok := reg.Providers[provFilter]
+		if !ok || st.PreviousID == "" {
+			return store.AccountRecord{}, fmt.Errorf("no previous account recorded for %s", provFilter)
+		}
+		rec, found := reg.FindAccount(provFilter, st.PreviousID)
+		if !found {
+			return store.AccountRecord{}, fmt.Errorf("previous account %q for %s no longer exists", st.PreviousID, provFilter)
+		}
+		return rec, nil
+	}
+
+	accts := reg.AccountsForProvider(provFilter)
+	if len(accts) == 0 {
+		if provFilter != "" {
+			return store.AccountRecord{}, fmt.Errorf("no saved accounts for provider %q", provFilter)
+		}
+		return store.AccountRecord{}, errors.New("no saved accounts found (run 'cliswap add' or 'cliswap init')")
+	}
+
+	// 1) Exact ID match.
+	var matches []store.AccountRecord
+	for _, acct := range accts {
+		if acct.ID == target {
+			matches = append(matches, acct)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return store.AccountRecord{}, ambiguousAccountError(target, matches)
+	}
+
+	// 2) Case-insensitive exact alias match.
+	matches = nil
+	for _, acct := range accts {
+		if acct.Alias != "" && strings.EqualFold(acct.Alias, target) {
+			matches = append(matches, acct)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return store.AccountRecord{}, ambiguousAccountError(target, matches)
+	}
+
+	// 3) Case-insensitive exact email match.
+	matches = nil
+	for _, acct := range accts {
+		if acct.Email != "" && strings.EqualFold(acct.Email, target) {
+			matches = append(matches, acct)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return store.AccountRecord{}, ambiguousAccountError(target, matches)
+	}
+
+	// 4) 1-based slot number within filtered list.
+	if n, err := strconv.Atoi(target); err == nil && n >= 1 && n <= len(accts) {
+		return accts[n-1], nil
+	}
+
+	// 5) Unambiguous prefix match on alias, email, or ID.
+	lower := strings.ToLower(target)
+	matches = nil
+	for _, acct := range accts {
+		if (acct.Alias != "" && strings.HasPrefix(strings.ToLower(acct.Alias), lower)) ||
+			(acct.Email != "" && strings.HasPrefix(strings.ToLower(acct.Email), lower)) ||
+			strings.HasPrefix(strings.ToLower(acct.ID), lower) {
+			matches = append(matches, acct)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return store.AccountRecord{}, ambiguousAccountError(target, matches)
+	}
+
+	if provFilter != "" {
+		return store.AccountRecord{}, fmt.Errorf("account %q not found for provider %q", target, provFilter)
+	}
+	return store.AccountRecord{}, fmt.Errorf("account %q not found", target)
+}
+
+func (a *App) inferSingleProvider(reg *store.Registry) string {
+	if a.Settings.DefaultProvider != "" {
+		return a.Settings.DefaultProvider
+	}
+	seen := make(map[string]struct{})
+	for _, acct := range reg.Accounts {
+		seen[acct.Provider] = struct{}{}
+	}
+	if len(seen) == 1 {
+		for k := range seen {
+			return k
+		}
+	}
+	if a.Registry != nil {
+		names := a.Registry.Names()
+		if len(names) == 1 {
+			return names[0]
+		}
+	}
+	return ""
+}
+
+func ambiguousAccountError(target string, matches []store.AccountRecord) error {
+	parts := make([]string, 0, len(matches))
+	for _, m := range matches {
+		parts = append(parts, fmt.Sprintf("%s:%s", m.Provider, accountDisplayName(m.Alias, m.Email, m.ID)))
+	}
+	return fmt.Errorf("ambiguous account %q matches %s (specify provider, e.g. 'cliswap use <provider> %s')", target, strings.Join(parts, ", "), target)
+}
+
+// buildSlots resolves live identity and cached quota for every account under the selected providers.
+func (a *App) buildSlots(ctx context.Context, reg *store.Registry, ps []provider.Provider, includeUsage bool) ([]provider.Slot, map[string]provider.LiveIdentity, []string) {
+	liveByProv := make(map[string]provider.LiveIdentity, len(ps))
+	var warnings []string
+	var slots []provider.Slot
+
+	for _, p := range ps {
+		accts := reg.AccountsForProvider(p.Name())
+		live, err := p.InspectLive(ctx, accts)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: inspect live failed: %s", p.Name(), ScrubError(err)))
+		} else {
+			liveByProv[p.Name()] = live
+		}
+		activeID := live.MatchedID
+		if activeID == "" {
+			activeID = reg.Providers[p.Name()].ActiveID
+		}
+		for idx, acct := range accts {
+			var q *provider.QuotaSnapshot
+			if includeUsage && a.Cache != nil {
+				if snap, ok, err := a.Cache.Get(ctx, provider.CacheKey(acct.Provider, acct.ID)); err == nil && ok {
+					q = snap
+				}
+			}
+			slots = append(slots, provider.Slot{
+				Number: idx + 1,
+				Record: acct,
+				Active: activeID != "" && acct.ID == activeID,
+				Quota:  q,
+			})
+		}
+	}
+	return slots, liveByProv, warnings
+}

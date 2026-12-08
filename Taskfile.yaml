@@ -1,0 +1,158 @@
+version: "3"
+
+vars:
+  BIN_NAME: cliswap
+  INSTALL_DIR: '{{.INSTALL_DIR | default (printf "%s/.local/bin" .HOME)}}'
+  VERSION:
+    sh: git describe --tags --exact-match 2>/dev/null || echo "dev"
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  fmt:
+    desc: Format all Go files with gofmt -s
+    cmds:
+      - gofmt -s -w .
+
+  fmt-check:
+    desc: Verify all Go files are formatted with gofmt -s
+    cmds:
+      - |
+        unformatted=$(gofmt -s -l .)
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files (run 'task fmt'):"
+          echo "$unformatted"
+          exit 1
+        fi
+
+  vet:
+    desc: Run go vet across all packages
+    cmds:
+      - go vet ./...
+
+  lint:
+    desc: Run golangci-lint across the repository
+    cmds:
+      - |
+        if ! command -v golangci-lint >/dev/null 2>&1; then
+          echo "golangci-lint not installed (https://golangci-lint.run/welcome/install/); running go vet + fmt-check"
+          task fmt-check
+          go vet ./...
+          exit 0
+        fi
+        golangci-lint run ./...
+
+  test:
+    desc: Run all tests with the Go race detector
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      - go test -race -count=1 -v ./...
+
+  cover:
+    desc: Run tests with coverage report and check >=70% threshold
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      - go test -race -count=1 -coverprofile=/tmp/cliswap.cover ./internal/...
+      - go tool cover -func=/tmp/cliswap.cover | tail -n 20
+      - |
+        pct=$(go tool cover -func=/tmp/cliswap.cover | awk '/^total:/ {gsub("%","",$3); print $3}')
+        echo "Total coverage: ${pct}%"
+        awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
+
+  model:
+    desc: Run everystate TLA+ verification (red counterexamples on all 4 Buggy configs, exhaustive pass on Fixed)
+    cmds:
+      - |
+        if command -v everystate >/dev/null 2>&1; then
+          EVERYSTATE="everystate"
+        elif command -v bunx >/dev/null 2>&1; then
+          EVERYSTATE="bunx everystate"
+        else
+          echo "everystate not installed (https://github.com/mattzcarey/everystate); skipping TLA+ check"
+          exit 0
+        fi
+        if [ ! -f specs/SwitchProtocol.tla ]; then
+          echo "specs/SwitchProtocol.tla not found"
+          exit 1
+        fi
+        for cfg in \
+          specs/SwitchProtocolBuggy.cfg \
+          specs/SwitchProtocolBuggyRefresh.cfg \
+          specs/SwitchProtocolBuggyJournal.cfg \
+          specs/SwitchProtocolBuggyTakeover.cfg; do
+          set +e
+          $EVERYSTATE -config "$cfg" specs/SwitchProtocol.tla >/dev/null
+          rc=$?
+          set -e
+          if [ "$rc" -ne 12 ]; then
+            echo "expected safety counterexample (exit 12) on ${cfg}, got ${rc}"
+            exit 1
+          fi
+          echo "counterexample verified (exit 12): ${cfg}"
+        done
+        $EVERYSTATE -config specs/SwitchProtocol.cfg specs/SwitchProtocol.tla
+
+  build:
+    desc: Build cliswap for the current platform
+    cmds:
+      - go build -trimpath -ldflags="-s -w -X main.Version={{.VERSION}}" -o "{{.BIN_NAME}}" .
+
+  install:
+    desc: Build and atomically install cliswap into INSTALL_DIR (~/.local/bin)
+    cmds:
+      - mkdir -p "{{.INSTALL_DIR}}"
+      - go build -trimpath -ldflags="-s -w -X main.Version={{.VERSION}}" -o "{{.INSTALL_DIR}}/{{.BIN_NAME}}.new" .
+      - mv -f "{{.INSTALL_DIR}}/{{.BIN_NAME}}.new" "{{.INSTALL_DIR}}/{{.BIN_NAME}}"
+      - '"{{.INSTALL_DIR}}/{{.BIN_NAME}}" version --verbose'
+
+  cross:
+    desc: Cross-compile cliswap for linux/darwin amd64/arm64
+    cmds:
+      - |
+        for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          os="${target%/*}"
+          arch="${target#*/}"
+          echo "Building ${os}/${arch}..."
+          CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/cliswap-${os}-${arch}" .
+        done
+
+  dist:
+    desc: Build release tarballs and SHA-256 checksums into dist/
+    cmds:
+      - |
+        mkdir -p dist
+        for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          os="${target%/*}"
+          arch="${target#*/}"
+          stage="dist/stage_${os}_${arch}"
+          mkdir -p "$stage"
+          CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+            -trimpath \
+            -ldflags="-s -w -X main.Version={{.VERSION}}" \
+            -o "${stage}/cliswap" .
+          cp LICENSE README.md "$stage/"
+          tar -C "$stage" -czf "dist/cliswap_{{.VERSION}}_${os}_${arch}.tar.gz" cliswap LICENSE README.md
+          rm -rf "$stage"
+        done
+        (cd dist && sha256sum cliswap_*.tar.gz > checksums.txt)
+        cat dist/checksums.txt
+
+  clean:
+    desc: Remove local build artifacts
+    cmds:
+      - rm -rf dist "{{.BIN_NAME}}" /tmp/cliswap.cover /tmp/cliswap-linux-amd64 /tmp/cliswap-linux-arm64 /tmp/cliswap-darwin-amd64 /tmp/cliswap-darwin-arm64
+
+  check:
+    desc: Full local verification gate (fmt, lint, vet, race tests, cover, cross-compile, TLA+ model)
+    cmds:
+      - task: fmt-check
+      - task: lint
+      - task: vet
+      - task: cover
+      - task: cross
+      - task: model

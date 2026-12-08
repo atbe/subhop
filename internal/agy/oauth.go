@@ -1,0 +1,353 @@
+package agy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/atbe/cliswap/internal/provider"
+)
+
+const (
+	defaultTokenEndpoint = "https://oauth2.googleapis.com/token"
+	maxWrapperHops       = 3
+	maxWrapperBytes      = 4096
+)
+
+// SHA-256 fingerprints of Antigravity's public OAuth clients embedded in the
+// installed `agy` binary. Real client IDs/secrets are NEVER stored in source;
+// they are discovered at runtime from the local `agy` binary or env overrides.
+var (
+	consumerClientIDHashes = map[string]bool{
+		"bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea": true,
+	}
+	consumerClientSecretHashes = map[string]bool{
+		"1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60": true,
+		"23d89fc5fbce73ed5b9e0cf0ca786bd0eb1bcdff8f65d03dc022d299ad2234b6": true,
+	}
+	gcpClientIDHashes = map[string]bool{
+		"69dee430c4e956f6b672b99a846566d6a86814999fc3b3b050697c0d65ea80c3": true,
+	}
+	gcpClientSecretHashes = map[string]bool{
+		"a2ddedc84850a9c48b7e01d61700848083bf0e10fb8d6c99c496803e8b48ced0": true,
+	}
+
+	reGoogleClientID     = regexp.MustCompile(`[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com`)
+	reGoogleClientSecret = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{16,64}`)
+)
+
+// ErrClientDiscovery indicates OAuth client credentials could not be discovered.
+var ErrClientDiscovery = errors.New("agy OAuth client discovery failed")
+
+// OAuthClient holds runtime-discovered Google OAuth client credentials.
+type OAuthClient struct {
+	ClientID     string
+	ClientSecret string
+}
+
+// DiscoverOAuthClient resolves OAuth client credentials for authMethod via env
+// overrides first, then by scanning the installed `agy` binary against known
+// SHA-256 fingerprints.
+func DiscoverOAuthClient(agyBin, authMethod string) (OAuthClient, error) {
+	isGCP := strings.EqualFold(strings.TrimSpace(authMethod), AuthMethodGCP)
+	if isGCP {
+		id := strings.TrimSpace(os.Getenv("CLISWAP_AGY_GCP_CLIENT_ID"))
+		sec := strings.TrimSpace(os.Getenv("CLISWAP_AGY_GCP_CLIENT_SECRET"))
+		if id != "" && sec != "" {
+			return OAuthClient{ClientID: id, ClientSecret: sec}, nil
+		}
+	} else {
+		id := strings.TrimSpace(os.Getenv("CLISWAP_AGY_CLIENT_ID"))
+		sec := strings.TrimSpace(os.Getenv("CLISWAP_AGY_CLIENT_SECRET"))
+		if id != "" && sec != "" {
+			return OAuthClient{ClientID: id, ClientSecret: sec}, nil
+		}
+	}
+
+	if agyBin == "" {
+		return OAuthClient{}, fmt.Errorf("%w: agy binary not found (set CLISWAP_AGY_CLIENT_ID/SECRET)", ErrClientDiscovery)
+	}
+	resolved, err := unwrapExecutable(agyBin)
+	if err != nil {
+		return OAuthClient{}, fmt.Errorf("%w: %w", ErrClientDiscovery, err)
+	}
+	if isGCP {
+		return scanBinaryForClient(resolved, gcpClientIDHashes, gcpClientSecretHashes)
+	}
+	return scanBinaryForClient(resolved, consumerClientIDHashes, consumerClientSecretHashes)
+}
+
+func unwrapExecutable(path string) (string, error) {
+	cur := path
+	for range maxWrapperHops {
+		realPath, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			cur = realPath
+		}
+		f, err := os.Open(cur)
+		if err != nil {
+			return "", err
+		}
+		buf := make([]byte, maxWrapperBytes)
+		n, _ := f.Read(buf)
+		_ = f.Close()
+		head := buf[:n]
+		if !bytes.HasPrefix(head, []byte("#!")) {
+			return cur, nil
+		}
+		next := extractExecTarget(string(head), filepath.Dir(cur))
+		if next == "" || next == cur {
+			return cur, nil
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func extractExecTarget(script, baseDir string) string {
+	scanner := bufio.NewScanner(strings.NewReader(script))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "exec ") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "exec "))
+		if len(fields) == 0 {
+			continue
+		}
+		target := strings.Trim(fields[0], `"'`)
+		if target == "" || strings.HasPrefix(target, "$") {
+			continue
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(baseDir, target)
+		}
+		if _, err := os.Stat(target); err == nil {
+			return target
+		}
+	}
+	return ""
+}
+
+func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool) (OAuthClient, error) {
+	f, err := os.Open(binPath)
+	if err != nil {
+		return OAuthClient{}, fmt.Errorf("%w: %w", ErrClientDiscovery, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	const chunkSize = 1 << 20
+	const overlap = 128
+	buf := make([]byte, chunkSize+overlap)
+	var carry []byte
+	var foundID, foundSecret string
+
+	for {
+		copy(buf, carry)
+		n, readErr := f.Read(buf[len(carry) : len(carry)+chunkSize])
+		window := buf[:len(carry)+n]
+		if foundID == "" {
+			for _, m := range reGoogleClientID.FindAll(window, -1) {
+				if idHashes[sha256String(m)] {
+					foundID = string(m)
+					break
+				}
+			}
+		}
+		if foundSecret == "" {
+			for _, m := range reGoogleClientSecret.FindAll(window, -1) {
+				if secretHashes[sha256String(m)] {
+					foundSecret = string(m)
+					break
+				}
+			}
+		}
+		if foundID != "" && foundSecret != "" {
+			return OAuthClient{ClientID: foundID, ClientSecret: foundSecret}, nil
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return OAuthClient{}, fmt.Errorf("%w: %w", ErrClientDiscovery, readErr)
+		}
+		if len(window) > overlap {
+			carry = append(carry[:0], window[len(window)-overlap:]...)
+		} else {
+			carry = append(carry[:0], window...)
+		}
+	}
+	return OAuthClient{}, fmt.Errorf("%w: no matching client fingerprint in %s", ErrClientDiscovery, filepath.Base(binPath))
+}
+
+func sha256String(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// RefreshAccessToken exchanges a refresh token for a fresh access token,
+// preserving the existing refresh token when Google omits a replacement.
+func RefreshAccessToken(ctx context.Context, client *http.Client, tokenURL string, tf TokenFile, oc OAuthClient) (TokenFile, error) {
+	if strings.TrimSpace(tf.Token.RefreshToken) == "" {
+		return TokenFile{}, errors.New("missing refresh_token")
+	}
+	if tokenURL == "" {
+		tokenURL = defaultTokenEndpoint
+	}
+	form := url.Values{}
+	form.Set("client_id", oc.ClientID)
+	form.Set("client_secret", oc.ClientSecret)
+	form.Set("refresh_token", tf.Token.RefreshToken)
+	form.Set("grant_type", "refresh_token")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return TokenFile{}, provider.RedactError(err, tf.Secrets()...)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return TokenFile{}, provider.RedactError(fmt.Errorf("oauth refresh request failed: %w", err), append(tf.Secrets(), oc.ClientSecret)...)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return TokenFile{}, fmt.Errorf("read oauth refresh response: %w", err)
+	}
+	var tr struct {
+		AccessToken  string `json:"access_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+		RefreshToken string `json:"refresh_token"`
+		TokenType    string `json:"token_type"`
+		IDToken      string `json:"id_token"`
+		Error        string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &tr)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || tr.AccessToken == "" {
+		if tr.Error != "" {
+			return TokenFile{}, fmt.Errorf("oauth refresh rejected: %s (HTTP %d)", tr.Error, resp.StatusCode)
+		}
+		return TokenFile{}, fmt.Errorf("oauth refresh failed (HTTP %d)", resp.StatusCode)
+	}
+
+	updated := tf
+	updated.Token.AccessToken = tr.AccessToken
+	if tr.TokenType != "" {
+		updated.Token.TokenType = tr.TokenType
+	}
+	if tr.RefreshToken != "" {
+		updated.Token.RefreshToken = tr.RefreshToken
+	}
+	if tr.IDToken != "" {
+		updated.IDToken = tr.IDToken
+	}
+	if tr.ExpiresIn > 0 {
+		updated.Token.ExpiresIn = tr.ExpiresIn
+		updated.Token.Expiry = time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second).Format(time.RFC3339Nano)
+	}
+	if updated.IDTokenEmail == "" {
+		updated.IDTokenEmail = updated.Email()
+	}
+	return updated, nil
+}
+
+// IsolatedNativeLogin runs `agy` inside a temporary HOME with D-Bus variables
+// cleared and keyring bypass markers pre-seeded so the live OS keyring and real
+// credentials remain untouched.
+func IsolatedNativeLogin(ctx context.Context, agyBin string, stdin io.Reader, stdout, stderr io.Writer) (TokenFile, error) {
+	if agyBin == "" {
+		return TokenFile{}, errors.New("agy binary not found on PATH")
+	}
+	if runtime.GOOS == "windows" {
+		return TokenFile{}, errors.New("isolated native agy login is not safe with Windows Credential Manager; login via agy then run `cliswap add --provider agy`")
+	}
+
+	tmpHome, err := os.MkdirTemp("", "cliswap-agy-login-*")
+	if err != nil {
+		return TokenFile{}, fmt.Errorf("create temp login home: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpHome) }()
+
+	// Pre-seed keyring bypass markers inside the isolated HOME so agy writes to
+	// its temp file instead of touching the host OS keyring.
+	tmpPaths := ResolveAgyPaths(tmpHome, tmpHome)
+	future := time.Now().Add(365 * 24 * time.Hour)
+	for _, marker := range tmpPaths.BypassMarkers {
+		if mkErr := os.MkdirAll(filepath.Dir(marker), 0o700); mkErr == nil {
+			_ = os.WriteFile(marker, []byte("isolated-login\n"), 0o600)
+			_ = os.Chtimes(marker, future, future)
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, agyBin)
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.Env = filteredIsolatedEnv(os.Environ(), tmpHome)
+	if err := cmd.Run(); err != nil {
+		// Check whether agy wrote a token before exiting non-zero (e.g., user quit after login).
+		if raw, rerr := os.ReadFile(tmpPaths.CLITokenFile); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
+			if tf, perr := ParseTokenFile(raw); perr == nil && !tf.IsWiped() {
+				return tf, nil
+			}
+		}
+		return TokenFile{}, fmt.Errorf("isolated agy login failed: %w", err)
+	}
+
+	raw, err := os.ReadFile(tmpPaths.CLITokenFile)
+	if err != nil {
+		return TokenFile{}, fmt.Errorf("no agy credential captured during login: %w", err)
+	}
+	tf, err := ParseTokenFile(raw)
+	if err != nil {
+		return TokenFile{}, err
+	}
+	if tf.IsWiped() {
+		return TokenFile{}, errors.New("captured agy credential has empty tokens")
+	}
+	return tf, nil
+}
+
+func filteredIsolatedEnv(base []string, tmpHome string) []string {
+	drop := map[string]bool{
+		"HOME":                     true,
+		"XDG_CONFIG_HOME":          true,
+		"XDG_DATA_HOME":            true,
+		"XDG_CACHE_HOME":           true,
+		"XDG_RUNTIME_DIR":          true,
+		"DBUS_SESSION_BUS_ADDRESS": true,
+		"ANTIGRAVITY_APP_DATA_DIR": true,
+	}
+	out := make([]string, 0, len(base)+4)
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if drop[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"HOME="+tmpHome,
+		"XDG_CONFIG_HOME="+filepath.Join(tmpHome, ".config"),
+		"XDG_DATA_HOME="+filepath.Join(tmpHome, ".local", "share"),
+		"XDG_CACHE_HOME="+filepath.Join(tmpHome, ".cache"),
+	)
+	return out
+}

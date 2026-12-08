@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.checksums.outputs.version }}
+      darwin_arm64_sha: ${{ steps.checksums.outputs.darwin_arm64_sha }}
+      darwin_amd64_sha: ${{ steps.checksums.outputs.darwin_amd64_sha }}
+      linux_arm64_sha: ${{ steps.checksums.outputs.linux_arm64_sha }}
+      linux_amd64_sha: ${{ steps.checksums.outputs.linux_amd64_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+      - name: Verify before release
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Build release tarballs and checksums
+        id: checksums
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            stage="dist/stage_${os}_${arch}"
+            mkdir -p "$stage"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.Version=${VERSION}" \
+              -o "${stage}/cliswap" .
+            cp LICENSE README.md "$stage/"
+            tar -C "$stage" -czf "dist/cliswap_${VERSION}_${os}_${arch}.tar.gz" cliswap LICENSE README.md
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum cliswap_*.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+          {
+            echo "version=${VERSION}"
+            echo "darwin_arm64_sha=$(awk '/darwin_arm64\.tar\.gz$/ {print $1}' dist/checksums.txt)"
+            echo "darwin_amd64_sha=$(awk '/darwin_amd64\.tar\.gz$/ {print $1}' dist/checksums.txt)"
+            echo "linux_arm64_sha=$(awk '/linux_arm64\.tar\.gz$/ {print $1}' dist/checksums.txt)"
+            echo "linux_amd64_sha=$(awk '/linux_amd64\.tar\.gz$/ {print $1}' dist/checksums.txt)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/cliswap_*.tar.gz \
+            dist/checksums.txt \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
+
+  homebrew-tap:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check Homebrew tap auth availability
+        id: check-auth
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$HOMEBREW_TAP_DEPLOY_KEY" ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
+          elif [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is configured; skipping atbe/homebrew-tap update."
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout atbe/homebrew-tap (deploy key)
+        if: steps.check-auth.outputs.mode == 'ssh'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: atbe/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      - name: Checkout atbe/homebrew-tap (token)
+        if: steps.check-auth.outputs.mode == 'token'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: atbe/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      - name: Update Formula/cliswap.rb
+        if: steps.check-auth.outputs.mode != 'none'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          DARWIN_ARM64_SHA: ${{ needs.release.outputs.darwin_arm64_sha }}
+          DARWIN_AMD64_SHA: ${{ needs.release.outputs.darwin_amd64_sha }}
+          LINUX_ARM64_SHA: ${{ needs.release.outputs.linux_arm64_sha }}
+          LINUX_AMD64_SHA: ${{ needs.release.outputs.linux_amd64_sha }}
+        run: |
+          VER_NO_V="${VERSION#v}"
+          mkdir -p Formula
+          cat > Formula/cliswap.rb <<EOF
+          class Cliswap < Formula
+            desc "Unified, crash-safe account switcher for Claude Code and Antigravity CLIs"
+            homepage "https://github.com/atbe/cliswap"
+            version "${VER_NO_V}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/atbe/cliswap/releases/download/${VERSION}/cliswap_${VERSION}_darwin_arm64.tar.gz"
+                sha256 "${DARWIN_ARM64_SHA}"
+              else
+                url "https://github.com/atbe/cliswap/releases/download/${VERSION}/cliswap_${VERSION}_darwin_amd64.tar.gz"
+                sha256 "${DARWIN_AMD64_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/atbe/cliswap/releases/download/${VERSION}/cliswap_${VERSION}_linux_arm64.tar.gz"
+                sha256 "${LINUX_ARM64_SHA}"
+              else
+                url "https://github.com/atbe/cliswap/releases/download/${VERSION}/cliswap_${VERSION}_linux_amd64.tar.gz"
+                sha256 "${LINUX_AMD64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "cliswap"
+            end
+
+            test do
+              assert_match "cliswap", shell_output("#{bin}/cliswap version")
+            end
+          end
+          EOF
+          sed -i 's/^          //' Formula/cliswap.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/cliswap.rb
+          if git diff --cached --quiet; then
+            echo "Formula/cliswap.rb already up to date for ${VERSION}."
+          else
+            git commit -m "cliswap ${VERSION}"
+            git push origin HEAD
+          fi

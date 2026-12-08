@@ -1,0 +1,433 @@
+package claude
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/cliswap/internal/store"
+)
+
+const (
+	currentSnapshotSchema = 1
+	maxCredFileBytes      = 4 << 20
+	maxSpentAncestors     = 8
+)
+
+var secretPatternRe = regexp.MustCompile(`sk-ant-[a-zA-Z0-9_-]{8,}`)
+
+// OAuthCredential models the claudeAiOauth object inside Claude Code credentials.
+type OAuthCredential struct {
+	AccessToken           string   `json:"accessToken,omitempty"`
+	RefreshToken          string   `json:"refreshToken,omitempty"`
+	ExpiresAt             int64    `json:"expiresAt,omitempty"`
+	RefreshTokenExpiresAt int64    `json:"refreshTokenExpiresAt,omitempty"`
+	Scopes                []string `json:"scopes,omitempty"`
+	SubscriptionType      string   `json:"subscriptionType,omitempty"`
+	RateLimitTier         string   `json:"rateLimitTier,omitempty"`
+	AccountUUID           string   `json:"accountUuid,omitempty"`
+	OrganizationUUID      string   `json:"organizationUuid,omitempty"`
+	EmailAddress          string   `json:"emailAddress,omitempty"`
+}
+
+// IsWiped returns true when both accessToken and refreshToken are empty.
+func (c OAuthCredential) IsWiped() bool {
+	return strings.TrimSpace(c.AccessToken) == "" && strings.TrimSpace(c.RefreshToken) == ""
+}
+
+// HasScope returns true if scope is present in Scopes.
+func (c OAuthCredential) HasScope(scope string) bool {
+	for _, s := range c.Scopes {
+		if strings.EqualFold(strings.TrimSpace(s), scope) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSetupToken reports whether the credential is an inference-only setup-token
+// (has user:inference scope without user:profile and without a refresh token).
+func (c OAuthCredential) IsSetupToken() bool {
+	if len(c.Scopes) == 0 {
+		return false
+	}
+	return c.HasScope("user:inference") && !c.HasScope("user:profile")
+}
+
+// AccessExpiresAtTime returns the access token expiration as UTC time, if set.
+func (c OAuthCredential) AccessExpiresAtTime() *time.Time {
+	return epochMillisToTime(c.ExpiresAt)
+}
+
+// RefreshExpiresAtTime returns the refresh token expiration as UTC time, if set.
+func (c OAuthCredential) RefreshExpiresAtTime() *time.Time {
+	return epochMillisToTime(c.RefreshTokenExpiresAt)
+}
+
+func epochMillisToTime(ms int64) *time.Time {
+	if ms <= 0 {
+		return nil
+	}
+	// Handle seconds vs milliseconds defensively.
+	if ms < 1_000_000_000_000 {
+		t := time.Unix(ms, 0).UTC()
+		return &t
+	}
+	t := time.UnixMilli(ms).UTC()
+	return &t
+}
+
+// OAuthAccount models the oauthAccount metadata stored in Claude Code's global config.
+type OAuthAccount struct {
+	AccountUUID      string `json:"accountUuid,omitempty"`
+	EmailAddress     string `json:"emailAddress,omitempty"`
+	OrganizationUUID string `json:"organizationUuid,omitempty"`
+	OrganizationName string `json:"organizationName,omitempty"`
+	OrganizationRole string `json:"organizationRole,omitempty"`
+	WorkspaceRole    string `json:"workspaceRole,omitempty"`
+	BillingType      string `json:"billingType,omitempty"`
+	DisplayName      string `json:"displayName,omitempty"`
+	HasExtraUsage    *bool  `json:"hasExtraUsageEnabled,omitempty"`
+}
+
+// Snapshot is the authoritative per-account payload persisted inside Vault.
+type Snapshot struct {
+	SchemaVersion       int             `json:"schema_version"`
+	AccountID           string          `json:"account_id"`
+	Email               string          `json:"email,omitempty"`
+	Subject             string          `json:"subject,omitempty"`
+	OrgID               string          `json:"org_id,omitempty"`
+	OrgName             string          `json:"org_name,omitempty"`
+	Plan                string          `json:"plan,omitempty"`
+	AuthMethod          string          `json:"auth_method,omitempty"`
+	Generation          int64           `json:"generation,omitempty"`
+	ClaudeAiOAuth       json.RawMessage `json:"claudeAiOauth"`
+	OAuthAccount        json.RawMessage `json:"oauthAccount,omitempty"`
+	LineageHashes       []string        `json:"lineage_hashes,omitempty"`
+	SpentAncestorHashes []string        `json:"spent_ancestor_hashes,omitempty"`
+	CapturedAt          time.Time       `json:"captured_at"`
+	UpdatedAt           time.Time       `json:"updated_at"`
+}
+
+// ParseOAuth decodes the embedded claudeAiOauth JSON object.
+func (s *Snapshot) ParseOAuth() (OAuthCredential, error) {
+	if s == nil || len(bytes.TrimSpace(s.ClaudeAiOAuth)) == 0 {
+		return OAuthCredential{}, errors.New("snapshot missing claudeAiOauth")
+	}
+	var oauth OAuthCredential
+	if err := json.Unmarshal(s.ClaudeAiOAuth, &oauth); err != nil {
+		return OAuthCredential{}, fmt.Errorf("parse snapshot claudeAiOauth: %w", err)
+	}
+	return oauth, nil
+}
+
+// ParseAccount decodes the optional embedded oauthAccount JSON object.
+func (s *Snapshot) ParseAccount() OAuthAccount {
+	if s == nil || len(bytes.TrimSpace(s.OAuthAccount)) == 0 {
+		return OAuthAccount{}
+	}
+	var acct OAuthAccount
+	_ = json.Unmarshal(s.OAuthAccount, &acct)
+	return acct
+}
+
+// Fingerprint computes the canonical mutable token fingerprint for the snapshot.
+func (s *Snapshot) Fingerprint() string {
+	oauth, err := s.ParseOAuth()
+	if err != nil {
+		return ""
+	}
+	return CredentialFingerprint(oauth, s.ClaudeAiOAuth)
+}
+
+// RecordSpentAncestor records a replaced/spent refresh-token SHA-256 hash
+// (never raw token bytes) in a capped ring so outgoing classification refuses
+// to overwrite a newer vault successor with a stale ancestor.
+func (s *Snapshot) RecordSpentAncestor(fp string) {
+	if s == nil || fp == "" {
+		return
+	}
+	if !slices.Contains(s.SpentAncestorHashes, fp) {
+		s.SpentAncestorHashes = append(s.SpentAncestorHashes, fp)
+		if len(s.SpentAncestorHashes) > maxSpentAncestors {
+			s.SpentAncestorHashes = s.SpentAncestorHashes[len(s.SpentAncestorHashes)-maxSpentAncestors:]
+		}
+	}
+	if !slices.Contains(s.LineageHashes, fp) {
+		s.LineageHashes = append(s.LineageHashes, fp)
+		if len(s.LineageHashes) > maxSpentAncestors {
+			s.LineageHashes = s.LineageHashes[len(s.LineageHashes)-maxSpentAncestors:]
+		}
+	}
+}
+
+// IsSpentAncestor reports whether fp is a known replaced/spent ancestor hash
+// distinct from the snapshot's current token fingerprint.
+func (s *Snapshot) IsSpentAncestor(fp string) bool {
+	if s == nil || fp == "" {
+		return false
+	}
+	if cur := s.Fingerprint(); cur != "" && cur == fp {
+		return false
+	}
+	return slices.Contains(s.SpentAncestorHashes, fp) || slices.Contains(s.LineageHashes, fp)
+}
+
+// LiveCredentials holds parsed and raw state read from live Claude Code credential surfaces.
+type LiveCredentials struct {
+	Found            bool
+	Corrupt          bool
+	Source           string // "file" | "keychain" | "both"
+	KeyringFileDrift bool
+	OAuth            OAuthCredential
+	RawOAuth         json.RawMessage
+	RawCredBytes     []byte // authoritative credential document bytes (keychain if present, else file)
+	RawFileBytes     []byte
+	FileExisted      bool
+	RawKeychainBytes []byte
+	KeychainExisted  bool
+	RawCredHash      string // SHA-256 of authoritative RawCredBytes (binds pre-lock proofs)
+	Fingerprint      string // canonical token fingerprint
+	Account          OAuthAccount
+	RawAccount       json.RawMessage
+	RawConfigBytes   []byte
+	ConfigExisted    bool
+}
+
+// IsWiped returns true when credentials exist but both tokens are empty.
+func (l *LiveCredentials) IsWiped() bool {
+	return l != nil && l.Found && !l.Corrupt && l.OAuth.IsWiped()
+}
+
+// EffectiveEmail returns the best non-empty email from oauthAccount or claudeAiOauth.
+func (l *LiveCredentials) EffectiveEmail() string {
+	if l == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(l.Account.EmailAddress); s != "" {
+		return s
+	}
+	return strings.TrimSpace(l.OAuth.EmailAddress)
+}
+
+// EffectiveSubject returns the best non-empty accountUuid from claudeAiOauth or oauthAccount.
+func (l *LiveCredentials) EffectiveSubject() string {
+	if l == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(l.OAuth.AccountUUID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(l.Account.AccountUUID)
+}
+
+// EffectiveOrgID returns the best non-empty organizationUuid.
+func (l *LiveCredentials) EffectiveOrgID() string {
+	if l == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(l.OAuth.OrganizationUUID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(l.Account.OrganizationUUID)
+}
+
+// EffectivePlan returns a human-readable plan label from subscriptionType or rateLimitTier.
+func EffectivePlan(oauth OAuthCredential, acct OAuthAccount) string {
+	if p := strings.TrimSpace(oauth.SubscriptionType); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(oauth.RateLimitTier); p != "" {
+		return p
+	}
+	return strings.TrimSpace(acct.BillingType)
+}
+
+// CredentialFingerprint computes a SHA-256 fingerprint of the active token material.
+// Prefers refreshToken (tracks refresh rotation), then accessToken, then raw bytes.
+func CredentialFingerprint(oauth OAuthCredential, rawOAuth []byte) string {
+	if rt := strings.TrimSpace(oauth.RefreshToken); rt != "" {
+		return store.SHA256Hex([]byte("rt:" + rt))
+	}
+	if at := strings.TrimSpace(oauth.AccessToken); at != "" {
+		return store.SHA256Hex([]byte("at:" + at))
+	}
+	trimmed := bytes.TrimSpace(rawOAuth)
+	if len(trimmed) > 0 {
+		return store.SHA256Hex(trimmed)
+	}
+	return ""
+}
+
+// DeriveAccountID computes a deterministic vault-safe account ID from stable identity fields.
+// Falls back to a random ID when neither subject nor email is available.
+func DeriveAccountID(subject, orgID, email string) string {
+	subject = strings.TrimSpace(subject)
+	orgID = strings.TrimSpace(orgID)
+	email = strings.ToLower(strings.TrimSpace(email))
+
+	switch {
+	case subject != "" && orgID != "":
+		return "acct_" + store.SHA256Hex([]byte(subject + ":" + orgID))[:10]
+	case subject != "":
+		return "acct_" + store.SHA256Hex([]byte(subject))[:10]
+	case email != "":
+		return "acct_" + store.SHA256Hex([]byte(email))[:10]
+	default:
+		var b [6]byte
+		_, _ = rand.Read(b[:])
+		return "acct_" + hex.EncodeToString(b[:])
+	}
+}
+
+// extractClaudeAiOAuth extracts the claudeAiOauth object from a credentials document.
+func extractClaudeAiOAuth(docBytes []byte) (OAuthCredential, json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(docBytes, &top); err != nil {
+		return OAuthCredential{}, nil, err
+	}
+	raw, ok := top["claudeAiOauth"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return OAuthCredential{}, nil, nil
+	}
+	var oauth OAuthCredential
+	if err := json.Unmarshal(raw, &oauth); err != nil {
+		return OAuthCredential{}, nil, err
+	}
+	return oauth, raw, nil
+}
+
+// extractOAuthAccount extracts the oauthAccount object from a global config document.
+func extractOAuthAccount(cfgBytes []byte) (OAuthAccount, json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(cfgBytes, &top); err != nil {
+		return OAuthAccount{}, nil, err
+	}
+	raw, ok := top["oauthAccount"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return OAuthAccount{}, nil, nil
+	}
+	var acct OAuthAccount
+	if err := json.Unmarshal(raw, &acct); err != nil {
+		return OAuthAccount{}, nil, err
+	}
+	return acct, raw, nil
+}
+
+// mergeCredentialsPayload replaces ONLY the "claudeAiOauth" key inside existingDoc,
+// preserving "mcpOAuth" and all other top-level keys unconditionally.
+func mergeCredentialsPayload(existingDoc []byte, newOAuth json.RawMessage) ([]byte, error) {
+	top := make(map[string]json.RawMessage)
+	if len(bytes.TrimSpace(existingDoc)) > 0 {
+		if err := json.Unmarshal(existingDoc, &top); err != nil {
+			return nil, fmt.Errorf("parse existing credentials document: %w", err)
+		}
+	}
+	if len(bytes.TrimSpace(newOAuth)) == 0 || string(bytes.TrimSpace(newOAuth)) == "null" {
+		delete(top, "claudeAiOauth")
+	} else {
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, newOAuth); err != nil {
+			return nil, fmt.Errorf("compact claudeAiOauth: %w", err)
+		}
+		top["claudeAiOauth"] = compacted.Bytes()
+	}
+	encoded, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode credentials document: %w", err)
+	}
+	return append(encoded, '\n'), nil
+}
+
+// mergeGlobalConfigPayload replaces ONLY the "oauthAccount" key inside existingDoc,
+// preserving all other keys (projects, mcpServers, cachedFeatureFlags, tipsHistory,
+// groveConfigCache, etc.) unconditionally.
+func mergeGlobalConfigPayload(existingDoc []byte, newAccount json.RawMessage) ([]byte, error) {
+	top := make(map[string]json.RawMessage)
+	if len(bytes.TrimSpace(existingDoc)) > 0 {
+		if err := json.Unmarshal(existingDoc, &top); err != nil {
+			return nil, fmt.Errorf("parse existing global config: %w", err)
+		}
+	}
+	trimmed := bytes.TrimSpace(newAccount)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		delete(top, "oauthAccount")
+	} else {
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, trimmed); err != nil {
+			return nil, fmt.Errorf("compact oauthAccount: %w", err)
+		}
+		top["oauthAccount"] = compacted.Bytes()
+	}
+	encoded, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode global config: %w", err)
+	}
+	return append(encoded, '\n'), nil
+}
+
+// patchOAuthJSON merges updated token fields into an existing claudeAiOauth JSON
+// object while preserving any unknown fields Claude Code may store there.
+func patchOAuthJSON(existing json.RawMessage, update func(m map[string]any)) (json.RawMessage, error) {
+	m := make(map[string]any)
+	if len(bytes.TrimSpace(existing)) > 0 {
+		if err := json.Unmarshal(existing, &m); err != nil {
+			return nil, fmt.Errorf("decode claudeAiOauth map: %w", err)
+		}
+	}
+	update(m)
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("encode claudeAiOauth map: %w", err)
+	}
+	return raw, nil
+}
+
+func collectOAuthSecrets(creds ...OAuthCredential) []string {
+	secrets := make([]string, 0, len(creds)*2)
+	for _, c := range creds {
+		if s := strings.TrimSpace(c.AccessToken); s != "" {
+			secrets = append(secrets, s)
+		}
+		if s := strings.TrimSpace(c.RefreshToken); s != "" {
+			secrets = append(secrets, s)
+		}
+	}
+	return secrets
+}
+
+func redactSecretString(s string, secrets ...string) string {
+	out := provider.RedactString(s, secrets...)
+	return secretPatternRe.ReplaceAllString(out, "[REDACTED]")
+}
+
+func redactSecrets(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	msg := redactSecretString(err.Error(), secrets...)
+	if msg == err.Error() {
+		return err
+	}
+	return errors.New(msg)
+}
+
+func readFileIfPresent(path string) ([]byte, bool, error) {
+	data, err := store.ReadFileNoFollow(path, maxCredFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return data, true, nil
+}

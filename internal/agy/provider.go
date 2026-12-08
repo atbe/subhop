@@ -1,0 +1,1044 @@
+package agy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/atbe/cliswap/internal/config"
+	"github.com/atbe/cliswap/internal/lock"
+	"github.com/atbe/cliswap/internal/provider"
+	"github.com/atbe/cliswap/internal/store"
+)
+
+var _ provider.Provider = (*Provider)(nil)
+
+// Provider implements provider.Provider for Google Antigravity CLI & Desktop.
+type Provider struct {
+	paths    config.Paths
+	agyPaths AgyPaths
+	vault    *store.Vault
+	settings config.Settings
+	keyring  Keyring
+	desktop  DesktopDetector
+	quota    *quotaHTTPClient
+	cache    *provider.UsageCache
+	agyBin   string
+	now      func() time.Time
+}
+
+// New constructs an Antigravity Provider wired to vault and settings.
+func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Provider {
+	settings = settings.Normalize()
+	bin, _ := exec.LookPath("agy")
+	return &Provider{
+		paths:    paths,
+		agyPaths: ResolveAgyPaths(paths.Home, paths.DataDir),
+		vault:    vault,
+		settings: settings,
+		keyring:  newPlatformKeyring(),
+		desktop:  osDesktopDetector{},
+		quota:    newQuotaHTTPClient(),
+		cache:    provider.NewUsageCache(paths.UsageCache, paths.UsageLock),
+		agyBin:   bin,
+		now:      time.Now,
+	}
+}
+
+func (p *Provider) clock() time.Time {
+	if p.now != nil {
+		return p.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Name returns the canonical provider name "agy".
+func (p *Provider) Name() string { return "agy" }
+
+func (p *Provider) storageMode() string {
+	mode := strings.ToLower(strings.TrimSpace(p.settings.AgyStorageMode))
+	if env := strings.ToLower(strings.TrimSpace(os.Getenv("CLISWAP_AGY_STORAGE"))); env != "" {
+		mode = env
+	}
+	switch mode {
+	case "file", "keyring", "both":
+		return mode
+	default:
+		return "auto"
+	}
+}
+
+func (p *Provider) useKeyring() bool {
+	if p.keyring == nil || !p.keyring.Available() {
+		return false
+	}
+	mode := p.storageMode()
+	if mode == "file" {
+		return false
+	}
+	if mode == "auto" && len(p.agyPaths.ActiveBypassMarkers()) > 0 {
+		return false
+	}
+	return true
+}
+
+func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string, drift bool, found bool, err error) {
+	var krTF, fileTF TokenFile
+	var krOK, fileOK bool
+
+	if p.useKeyring() {
+		if raw, kerr := p.keyring.Get(ctx); kerr == nil {
+			if parsed, perr := ParseTokenFile(raw); perr == nil {
+				krTF = parsed
+				krOK = true
+			}
+		}
+	}
+	if raw, ferr := store.ReadFileNoFollow(p.agyPaths.CLITokenFile, 1<<20); ferr == nil {
+		if parsed, perr := ParseTokenFile(raw); perr == nil {
+			fileTF = parsed
+			fileOK = true
+		} else {
+			return TokenFile{}, "", false, false, perr
+		}
+	} else if !errors.Is(ferr, os.ErrNotExist) {
+		return TokenFile{}, "", false, false, ferr
+	}
+
+	switch {
+	case krOK && fileOK:
+		// Compare compact fields so intentional WinCred id_token omission never triggers false drift.
+		drift = !MatchesCompact(fileTF, krTF)
+		return krTF, "both", drift, true, nil
+	case krOK:
+		return krTF, "keyring", false, true, nil
+	case fileOK:
+		return fileTF, "file", false, true, nil
+	default:
+		return TokenFile{}, "", false, false, nil
+	}
+}
+
+// InspectLive reads the live agy credential stores and returns strictly non-secret metadata.
+func (p *Provider) InspectLive(ctx context.Context, accounts []store.AccountRecord) (provider.LiveIdentity, error) {
+	tf, src, drift, found, err := p.readLiveRaw(ctx)
+	if err != nil {
+		return provider.LiveIdentity{}, err
+	}
+	if !found {
+		return provider.LiveIdentity{Found: false}, nil
+	}
+	id := provider.LiveIdentity{
+		Found:            true,
+		Source:           src,
+		Email:            tf.Email(),
+		Subject:          tf.Subject(),
+		ProjectID:        strings.TrimSpace(tf.ProjectID),
+		AuthMethod:       tf.CanonicalAuthMethod(),
+		Fingerprint:      tf.Fingerprint(),
+		Wiped:            tf.IsWiped(),
+		KeyringFileDrift: drift,
+	}
+	id.MatchedID = matchAccountID(tf, accounts)
+	return id, nil
+}
+
+func matchAccountID(tf TokenFile, accounts []store.AccountRecord) string {
+	sub := tf.Subject()
+	fp := tf.Fingerprint()
+	em := tf.Email()
+	auth := tf.CanonicalAuthMethod()
+	proj := strings.TrimSpace(tf.ProjectID)
+
+	// 1. Match by subject + authMethod + projectID (most authoritative).
+	if sub != "" {
+		for _, a := range accounts {
+			if a.Provider == "agy" && a.Subject == sub && a.AuthMethod == auth && strings.TrimSpace(a.ProjectID) == proj {
+				return a.ID
+			}
+		}
+	}
+	// 2. Match by fingerprint + authMethod + projectID.
+	if fp != "" {
+		for _, a := range accounts {
+			if a.Provider == "agy" && a.Fingerprint == fp && a.AuthMethod == auth && strings.TrimSpace(a.ProjectID) == proj {
+				return a.ID
+			}
+		}
+	}
+	// 3. Match by unique email + authMethod + projectID.
+	if em != "" {
+		var matches []string
+		for _, a := range accounts {
+			if a.Provider == "agy" && strings.EqualFold(a.Email, em) && a.AuthMethod == auth && strings.TrimSpace(a.ProjectID) == proj {
+				matches = append(matches, a.ID)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0]
+		}
+	}
+	return ""
+}
+
+func (p *Provider) acquireLocks(ctx context.Context) (lock.Handle, lock.Handle, error) {
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, lock.DefaultLockTimeout)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire tool lock: %w", err)
+	}
+	sessLock, err := lock.AcquireFile(ctx, p.agyPaths.SessionLockFile, lock.DefaultLockTimeout)
+	if err != nil {
+		_ = toolLock.Unlock()
+		return nil, nil, fmt.Errorf("acquire agy session lock: %w", err)
+	}
+	return toolLock, sessLock, nil
+}
+
+// CaptureLive adopts the currently logged-in agy account into the encrypted vault.
+func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.AccountRecord, error) {
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	defer func() {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+	}()
+
+	tf, _, _, found, err := p.readLiveRaw(ctx)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if !found || tf.IsWiped() {
+		return store.AccountRecord{}, errors.New("no active Antigravity login found to capture")
+	}
+
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	rec, err := p.storeTokenLocked(reg, tf, alias, true)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		return store.AccountRecord{}, err
+	}
+	return rec, nil
+}
+
+func (p *Provider) storeTokenLocked(reg *store.Registry, tf TokenFile, alias string, markActive bool) (store.AccountRecord, error) {
+	now := p.clock()
+	slotID := matchAccountID(tf, reg.Accounts)
+	var gen int64 = 1
+	var existing store.AccountRecord
+	var hadExisting bool
+
+	if slotID != "" {
+		existing, hadExisting = reg.FindAccount("agy", slotID)
+		if hadExisting {
+			gen = existing.Generation + 1
+		}
+	} else {
+		slotID = DeriveSlotID(tf)
+		if ex, ok := reg.FindAccount("agy", slotID); ok {
+			existing = ex
+			hadExisting = true
+			gen = ex.Generation + 1
+		}
+	}
+
+	env := SnapshotEnvelope{
+		SchemaVersion: 1,
+		SlotID:        slotID,
+		Generation:    gen,
+		CapturedAt:    now,
+		Credential:    tf,
+	}
+	rawSnap, err := json.Marshal(env)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if err := p.vault.WriteSnapshot("agy", slotID, rawSnap); err != nil {
+		return store.AccountRecord{}, err
+	}
+
+	claimed := ClaimedInstallIDs(p.vault, reg.Accounts, slotID)
+	if _, err := EnsureAccountInstallID(p.vault, slotID, p.agyPaths.InstallIDFile, claimed); err != nil {
+		return store.AccountRecord{}, err
+	}
+
+	rec := store.AccountRecord{
+		ID:          slotID,
+		Provider:    "agy",
+		Email:       tf.Email(),
+		Alias:       strings.TrimSpace(alias),
+		Subject:     tf.Subject(),
+		AuthMethod:  tf.CanonicalAuthMethod(),
+		ProjectID:   strings.TrimSpace(tf.ProjectID),
+		Region:      strings.TrimSpace(tf.Region),
+		Plan:        normalizeTier(tf.UserTier, tf.TierDisplayName),
+		Fingerprint: tf.Fingerprint(),
+		Generation:  gen,
+		AddedAt:     now,
+		LastUsedAt:  now,
+	}
+	if hadExisting {
+		if rec.Alias == "" {
+			rec.Alias = existing.Alias
+		}
+		if rec.Plan == "" {
+			rec.Plan = existing.Plan
+		}
+		rec.Priority = existing.Priority
+		rec.Disabled = existing.Disabled
+		if !existing.AddedAt.IsZero() {
+			rec.AddedAt = existing.AddedAt
+		}
+	}
+	reg.UpsertAccount(rec)
+	if markActive {
+		reg.SetActive("agy", slotID)
+	}
+	return rec, nil
+}
+
+// Switch atomically switches the active Antigravity account with pre-switch
+// journal, outgoing classification, keyring+file write+readback, installation_id
+// swap, settings.json GCP sync, and automatic rollback on failure.
+func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.SwitchOptions) (provider.SwitchResult, error) {
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return provider.SwitchResult{}, err
+	}
+	defer func() {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+	}()
+
+	// Recover any pending crash journal for agy before mutating state.
+	if pending, jerr := p.vault.PendingJournalFor("agy"); jerr != nil {
+		return provider.SwitchResult{}, jerr
+	} else if pending != nil {
+		if rerr := p.recoverJournalLocked(ctx, *pending); rerr != nil {
+			return provider.SwitchResult{}, fmt.Errorf("recover pending agy journal: %w", rerr)
+		}
+	}
+
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return provider.SwitchResult{}, err
+	}
+	targetRec, ok := reg.FindAccount("agy", targetID)
+	if !ok {
+		return provider.SwitchResult{}, fmt.Errorf("agy account %q not found", targetID)
+	}
+	if targetRec.Quarantined && !opts.Force {
+		return provider.SwitchResult{}, fmt.Errorf("agy account %q is quarantined (%s); re-login first", targetID, targetRec.QuarantineMsg)
+	}
+
+	// Desktop safety guard.
+	var warnings []string
+	ds := p.desktop.Detect(ctx)
+	wantsDesktop := opts.Target == "desktop" || opts.Target == "all" || p.settings.AgyDesktopSync
+	if wantsDesktop && (ds.DesktopRunning || ds.HubRunning) && !opts.CloseDesktop && !opts.Relaunch {
+		return provider.SwitchResult{}, errors.New("desktop/hub process is running; close it first or omit desktop sync")
+	}
+	if ds.DesktopRunning || ds.HubRunning {
+		warnings = append(warnings, "Antigravity Desktop or agy --hub is running; restart it to pick up the new account")
+	}
+
+	// Load target snapshot under lock.
+	rawTarget, err := p.vault.ReadSnapshot("agy", targetID)
+	if err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("read target snapshot: %w", err)
+	}
+	targetEnv, err := ParseSnapshot(rawTarget)
+	if err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("parse target snapshot: %w", err)
+	}
+	targetTF := targetEnv.Credential
+	if targetTF.IsWiped() {
+		return provider.SwitchResult{}, errors.New("target agy snapshot contains empty tokens")
+	}
+	if targetTF.IsExpired(p.clock()) && strings.TrimSpace(targetTF.Token.RefreshToken) == "" {
+		return provider.SwitchResult{}, errors.New("target agy access token is expired and has no refresh_token")
+	}
+
+	// Inspect outgoing live credential.
+	liveTF, _, drift, liveFound, liveErr := p.readLiveRaw(ctx)
+	outgoingID := ""
+	if liveErr == nil && liveFound {
+		outgoingID = matchAccountID(liveTF, reg.Accounts)
+	}
+	if outgoingID == targetID && !drift && !opts.Force && liveFound && !liveTF.IsWiped() {
+		// Benign idempotent no-op.
+		reg.SetActive("agy", targetID)
+		_ = p.vault.SaveRegistry(reg)
+		return provider.SwitchResult{
+			Provider: "agy",
+			Switched: false,
+			FromID:   targetID,
+			FromDesc: describeAccount(targetRec),
+			ToID:     targetID,
+			ToDesc:   describeAccount(targetRec),
+			Warnings: warnings,
+		}, nil
+	}
+
+	// Pre-flight symlink check on every live file surface before touching anything.
+	for _, path := range append([]string{p.agyPaths.CLITokenFile, p.agyPaths.InstallIDFile, p.agyPaths.SettingsFile}, p.agyPaths.ExistingMirrorFiles()...) {
+		if err := store.CheckRegularOrAbsent(path); err != nil {
+			return provider.SwitchResult{}, err
+		}
+	}
+
+	// Serialize live payloads and enforce WinCred 2560B cap BEFORE any mutation.
+	fullBytes, err := MarshalTokenFile(targetTF)
+	if err != nil {
+		return provider.SwitchResult{}, err
+	}
+	keyringBytes := fullBytes
+	writeKeyring := p.useKeyring()
+	if writeKeyring && p.keyring.IsCompact() {
+		compactBytes, cerr := CompactForWinCred(targetTF)
+		if cerr != nil {
+			return provider.SwitchResult{}, cerr
+		}
+		keyringBytes = compactBytes
+	}
+
+	res := provider.SwitchResult{
+		Provider: "agy",
+		Switched: true,
+		FromID:   outgoingID,
+		ToID:     targetID,
+		ToDesc:   describeAccount(targetRec),
+		Warnings: warnings,
+	}
+	if outgoingID != "" {
+		if outRec, ok := reg.FindAccount("agy", outgoingID); ok {
+			res.FromDesc = describeAccount(outRec)
+		}
+	}
+	if opts.DryRun {
+		return res, nil
+	}
+
+	// Outgoing credential classification: capture rotated token ONLY if non-empty & owned.
+	var backupGen, journalGen int64
+	if liveErr == nil && liveFound {
+		switch {
+		case liveTF.IsWiped():
+			res.Warnings = append(res.Warnings, "outgoing live agy token was wiped; preserved existing slot backup")
+		case outgoingID != "":
+			if outRec, ok := reg.FindAccount("agy", outgoingID); ok {
+				backupGen = outRec.Generation
+				journalGen = outRec.Generation
+				if liveTF.Fingerprint() != outRec.Fingerprint {
+					if _, serr := p.storeTokenLocked(reg, liveTF, outRec.Alias, false); serr == nil {
+						if updatedOut, ok := reg.FindAccount("agy", outgoingID); ok {
+							backupGen = updatedOut.Generation
+							journalGen = updatedOut.Generation
+						}
+					}
+				}
+			}
+		default:
+			if liveBytes, merr := MarshalTokenFile(liveTF); merr == nil {
+				_, _ = p.vault.SaveBackup("foreign", "agy", liveBytes)
+			}
+			res.Warnings = append(res.Warnings, "unmanaged live agy login quarantined to backups/foreign-agy-*")
+		}
+	}
+
+	// Prepare pre-switch backups and durable per-surface journal covering ALL
+	// mutated surfaces: primary token file, keyring, mirrors, installation_id, settings.json.
+	mirrors := p.agyPaths.ExistingMirrorFiles()
+	var surfaces []store.SurfaceJournal
+
+	recordFileSurface := func(surfaceName, path string, expectedAfter []byte) error {
+		raw, rerr := store.ReadFileNoFollow(path, 1<<20)
+		if rerr == nil {
+			kind := "journal"
+			if surfaceName == "agy_file" {
+				kind = "active"
+			}
+			bak, berr := p.vault.SaveBackup(kind, "agy", raw)
+			if berr != nil {
+				return fmt.Errorf("backup %s: %w", surfaceName, berr)
+			}
+			sj := store.SurfaceJournal{
+				Surface:           surfaceName,
+				Path:              path,
+				Existed:           true,
+				BackupPath:        bak,
+				BeforeFingerprint: store.SHA256Hex(raw),
+			}
+			if len(expectedAfter) > 0 {
+				sj.ExpectedAfterFingerprint = store.SHA256Hex(expectedAfter)
+			}
+			surfaces = append(surfaces, sj)
+			return nil
+		}
+		if !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("read %s before switch: %w", surfaceName, rerr)
+		}
+		sj := store.SurfaceJournal{
+			Surface: surfaceName,
+			Path:    path,
+			Existed: false,
+		}
+		if len(expectedAfter) > 0 {
+			sj.ExpectedAfterFingerprint = store.SHA256Hex(expectedAfter)
+		}
+		surfaces = append(surfaces, sj)
+		return nil
+	}
+
+	if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, fullBytes); err != nil {
+		return provider.SwitchResult{}, err
+	}
+	if writeKeyring {
+		if kraw, kerr := p.keyring.Get(ctx); kerr == nil {
+			bak, berr := p.vault.SaveBackup("journal", "agy", kraw)
+			if berr != nil {
+				return provider.SwitchResult{}, fmt.Errorf("backup agy_keyring: %w", berr)
+			}
+			surfaces = append(surfaces, store.SurfaceJournal{
+				Surface:                  "agy_keyring",
+				Existed:                  true,
+				BackupPath:               bak,
+				BeforeFingerprint:        store.SHA256Hex(kraw),
+				ExpectedAfterFingerprint: store.SHA256Hex(keyringBytes),
+			})
+		} else {
+			surfaces = append(surfaces, store.SurfaceJournal{
+				Surface:                  "agy_keyring",
+				Existed:                  false,
+				ExpectedAfterFingerprint: store.SHA256Hex(keyringBytes),
+			})
+		}
+	}
+	for _, mirror := range mirrors {
+		if err := recordFileSurface("agy_mirror", mirror, fullBytes); err != nil {
+			return provider.SwitchResult{}, err
+		}
+	}
+	if err := recordFileSurface("agy_install_id", p.agyPaths.InstallIDFile, nil); err != nil {
+		return provider.SwitchResult{}, err
+	}
+	if err := recordFileSurface("agy_settings", p.agyPaths.SettingsFile, nil); err != nil {
+		return provider.SwitchResult{}, err
+	}
+
+	journal := store.JournalEntry{
+		Provider:   "agy",
+		StartedAt:  p.clock(),
+		TargetID:   targetID,
+		OutgoingID: outgoingID,
+		BackupGen:  backupGen,
+		JournalGen: journalGen,
+		Phase:      "mutating",
+		Surfaces:   surfaces,
+	}
+	if err := p.vault.BeginJournal(journal); err != nil {
+		return provider.SwitchResult{}, fmt.Errorf("begin journal: %w", err)
+	}
+
+	// Unified rollback shares the exact same path as crash recovery and clears
+	// the journal ONLY when every surface restores cleanly.
+	rollback := func(cause error) error {
+		if rerr := p.recoverJournalLocked(ctx, journal); rerr != nil {
+			return provider.RedactError(fmt.Errorf("%w (rollback incomplete, journal retained: %w)", cause, rerr), targetTF.Secrets()...)
+		}
+		return provider.RedactError(cause, targetTF.Secrets()...)
+	}
+
+	// 1. Write OS keyring (when active) + readback verification.
+	if writeKeyring {
+		if err := p.keyring.Set(ctx, keyringBytes); err != nil {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy keyring: %w", err))
+		}
+		readback, rerr := p.keyring.Get(ctx)
+		if rerr != nil {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("verify agy keyring readback: %w", rerr))
+		}
+		rbTF, perr := ParseTokenFile(readback)
+		if perr != nil || !MatchesCompact(targetTF, rbTF) {
+			return provider.SwitchResult{}, rollback(errors.New("agy keyring readback did not match target account"))
+		}
+	}
+
+	// 2. Atomically write primary CLI token file + existing mirrors (never generic gemini-cli files).
+	if err := store.WriteFileAtomic(p.agyPaths.CLITokenFile, fullBytes, 0o600); err != nil {
+		return provider.SwitchResult{}, rollback(fmt.Errorf("write agy token file: %w", err))
+	}
+	for _, mirror := range mirrors {
+		if err := store.WriteFileAtomic(mirror, fullBytes, 0o600); err != nil {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy mirror %s: %w", mirror, err))
+		}
+	}
+
+	// 3. Swap per-account installation_id.
+	claimed := ClaimedInstallIDs(p.vault, reg.Accounts, targetID)
+	installID, err := EnsureAccountInstallID(p.vault, targetID, p.agyPaths.InstallIDFile, claimed)
+	if err != nil {
+		return provider.SwitchResult{}, rollback(err)
+	}
+	if err := WriteInstallID(p.agyPaths.InstallIDFile, installID); err != nil {
+		return provider.SwitchResult{}, rollback(fmt.Errorf("write installation_id: %w", err))
+	}
+
+	// 4. Sync settings.json gcp block (preserving unrelated keys).
+	if err := SyncSettingsJSON(p.agyPaths.SettingsFile, targetTF.CanonicalAuthMethod(), targetTF.ProjectID, targetTF.Region); err != nil {
+		return provider.SwitchResult{}, rollback(fmt.Errorf("sync settings.json: %w", err))
+	}
+
+	// 5. Commit registry and clear journal.
+	targetRec.LastUsedAt = p.clock()
+	reg.UpsertAccount(targetRec)
+	reg.SetActive("agy", targetID)
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		return provider.SwitchResult{}, rollback(fmt.Errorf("save registry: %w", err))
+	}
+	if err := p.vault.CommitJournalFor("agy"); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("switch succeeded but clearing journal failed: %v", err))
+	}
+	return res, nil
+}
+
+// RecoverJournal heals an interrupted agy switch by re-reading the pending
+// agy journal under lock (preventing TOCTOU) and reconciling against the
+// vault's latest durably owned generation so a spent refresh token is never restored.
+func (p *Provider) RecoverJournal(ctx context.Context, entry store.JournalEntry) error {
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+	}()
+	livePending, err := p.vault.PendingJournalFor("agy")
+	if err != nil {
+		return err
+	}
+	if livePending == nil {
+		return nil
+	}
+	_ = entry
+	return p.recoverJournalLocked(ctx, *livePending)
+}
+
+func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.JournalEntry) error {
+	if entry.Provider != "agy" {
+		return nil
+	}
+	reg, _ := p.vault.LoadRegistry()
+
+	// Check if outgoing account's vault generation advanced past entry.JournalGen.
+	var reconciledFull, reconciledKR []byte
+	if entry.OutgoingID != "" && reg != nil {
+		if outRec, ok := reg.FindAccount("agy", entry.OutgoingID); ok {
+			bestGen := store.ReconcileGeneration(outRec.Generation, entry.JournalGen)
+			if bestGen > entry.JournalGen {
+				if rawSnap, err := p.vault.ReadSnapshot("agy", entry.OutgoingID); err == nil {
+					if env, err := ParseSnapshot(rawSnap); err == nil {
+						if mb, err := MarshalTokenFile(env.Credential); err == nil {
+							reconciledFull = mb
+							if p.keyring != nil && p.keyring.IsCompact() {
+								if cb, cerr := CompactForWinCred(env.Credential); cerr == nil {
+									reconciledKR = cb
+								}
+							} else {
+								reconciledKR = mb
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var restoreErrs []error
+	restoreFileSurface := func(surf store.SurfaceJournal, reconciled []byte) {
+		if len(reconciled) > 0 {
+			if err := store.WriteFileAtomic(surf.Path, reconciled, 0o600); err != nil {
+				restoreErrs = append(restoreErrs, fmt.Errorf("restore %s (%s): %w", surf.Surface, surf.Path, err))
+			}
+			return
+		}
+		if surf.Existed && surf.BackupPath != "" {
+			raw, err := p.vault.ReadBackup(surf.BackupPath)
+			if err != nil {
+				restoreErrs = append(restoreErrs, fmt.Errorf("read backup for %s: %w", surf.Surface, err))
+				return
+			}
+			if err := store.WriteFileAtomic(surf.Path, raw, 0o600); err != nil {
+				restoreErrs = append(restoreErrs, fmt.Errorf("restore %s (%s): %w", surf.Surface, surf.Path, err))
+			}
+		} else if !surf.Existed && surf.Path != "" {
+			if err := os.Remove(surf.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				restoreErrs = append(restoreErrs, fmt.Errorf("remove %s (%s): %w", surf.Surface, surf.Path, err))
+			}
+		}
+	}
+
+	for _, surf := range entry.Surfaces {
+		switch surf.Surface {
+		case "agy_file", "agy_mirror":
+			restoreFileSurface(surf, reconciledFull)
+		case "agy_install_id", "agy_settings":
+			restoreFileSurface(surf, nil)
+		case "agy_keyring":
+			if !p.useKeyring() {
+				continue
+			}
+			if len(reconciledKR) > 0 {
+				if err := p.keyring.Set(ctx, reconciledKR); err != nil {
+					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
+				}
+			} else if surf.Existed && surf.BackupPath != "" {
+				raw, err := p.vault.ReadBackup(surf.BackupPath)
+				if err != nil {
+					restoreErrs = append(restoreErrs, fmt.Errorf("read backup for agy_keyring: %w", err))
+					continue
+				}
+				if err := p.keyring.Set(ctx, raw); err != nil {
+					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
+				}
+			} else if !surf.Existed {
+				if err := p.keyring.Delete(ctx); err != nil && !errors.Is(err, ErrKeyringNotFound) {
+					restoreErrs = append(restoreErrs, fmt.Errorf("clear agy_keyring: %w", err))
+				}
+			}
+		}
+	}
+	if len(restoreErrs) > 0 {
+		// Retain journal on disk so doctor/rebuild surfaces the incomplete rollback.
+		return errors.Join(restoreErrs...)
+	}
+	return p.vault.CommitJournalFor("agy")
+}
+
+// Login runs isolated agy login in a temporary HOME and imports the captured account.
+func (p *Provider) Login(ctx context.Context, opts provider.LoginOptions) (store.AccountRecord, error) {
+	tf, err := IsolatedNativeLogin(ctx, p.agyBin, os.Stdin, os.Stdout, os.Stderr)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if opts.GCP {
+		tf.AuthMethod = AuthMethodGCP
+		if strings.TrimSpace(opts.ProjectID) != "" {
+			tf.ProjectID = strings.TrimSpace(opts.ProjectID)
+		}
+		if strings.TrimSpace(opts.Region) != "" {
+			tf.Region = strings.TrimSpace(opts.Region)
+		} else if tf.Region == "" {
+			tf.Region = "global"
+		}
+	}
+
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+		return store.AccountRecord{}, err
+	}
+	rec, err := p.storeTokenLocked(reg, tf, opts.Alias, false)
+	if err == nil {
+		err = p.vault.SaveRegistry(reg)
+	}
+	_ = sessLock.Unlock()
+	_ = toolLock.Unlock()
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	if opts.Activate {
+		if _, serr := p.Switch(ctx, rec.ID, provider.SwitchOptions{}); serr != nil {
+			return rec, serr
+		}
+	}
+	return rec, nil
+}
+
+// FetchQuota fetches normalized remaining-percentage quota for acct using the
+// UsageCache lease. Active accounts prefer the zero-API-call local `agy usage --json`
+// fast path; inactive accounts use isolated per-account HTTP transports.
+func (p *Provider) FetchQuota(ctx context.Context, acct store.AccountRecord, isActive bool) (provider.QuotaSnapshot, error) {
+	key := provider.CacheKey("agy", acct.ID)
+	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, provider.DefaultAgyFreshness, false)
+	if err != nil {
+		return provider.QuotaSnapshot{}, err
+	}
+	if len(toFetch) == 0 {
+		if snap, ok := cached[key]; ok {
+			snap.Source = "cache"
+			return snap, nil
+		}
+	}
+
+	now := p.clock()
+	var snap provider.QuotaSnapshot
+	var fetchErr error
+
+	if isActive && p.agyBin != "" {
+		snap, fetchErr = FetchActiveUsageCLI(ctx, p.agyBin, acct.ID, now)
+		if fetchErr == nil && snap.Plan == "" {
+			snap.Plan = acct.Plan
+		}
+	} else {
+		raw, rerr := p.vault.ReadSnapshot("agy", acct.ID)
+		if rerr != nil {
+			fetchErr = rerr
+		} else {
+			env, perr := ParseSnapshot(raw)
+			if perr != nil {
+				fetchErr = perr
+			} else {
+				tf := env.Credential
+				// Refresh expired access token in memory if needed.
+				if tf.IsExpired(now) && strings.TrimSpace(tf.Token.RefreshToken) != "" {
+					if oc, derr := DiscoverOAuthClient(p.agyBin, tf.CanonicalAuthMethod()); derr == nil {
+						client, cleanup := p.quota.newIsolatedClient()
+						refreshed, rfErr := RefreshAccessToken(ctx, client, p.quota.tokenURL, tf, oc)
+						cleanup()
+						if rfErr == nil {
+							tf = refreshed
+						}
+					}
+				}
+				snap, fetchErr = p.quota.FetchRemoteQuota(ctx, acct.ID, tf, now)
+			}
+		}
+	}
+
+	if fetchErr != nil {
+		var httpErr *quotaHTTPError
+		is429 := false
+		var retryAfter time.Duration
+		if errors.As(fetchErr, &httpErr) && httpErr.Status == 429 {
+			is429 = true
+			retryAfter = httpErr.RetryAfter
+		}
+		_ = p.cache.RecordFailure(ctx, key, lease, fetchErr.Error(), is429, retryAfter)
+		if prev, ok := cached[key]; ok {
+			prev.Stale = true
+			prev.Error = fetchErr.Error()
+			return prev, fetchErr
+		}
+		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
+	}
+
+	_ = p.cache.RecordSuccess(ctx, key, lease, snap, provider.DefaultAgyFreshness)
+	return snap, nil
+}
+
+// RebuildAccountFromSnapshot reconstructs an AccountRecord from an authoritative snapshot.
+func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (store.AccountRecord, error) {
+	env, err := ParseSnapshot(plaintext)
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	tf := env.Credential
+	if tf.IsWiped() {
+		return store.AccountRecord{}, errors.New("snapshot contains empty tokens")
+	}
+	slotID := id
+	if slotID == "" {
+		slotID = env.SlotID
+	}
+	if slotID == "" {
+		slotID = DeriveSlotID(tf)
+	}
+	now := p.clock()
+	ts := env.CapturedAt
+	if ts.IsZero() {
+		ts = now
+	}
+	return store.AccountRecord{
+		ID:          slotID,
+		Provider:    "agy",
+		Email:       tf.Email(),
+		Subject:     tf.Subject(),
+		AuthMethod:  tf.CanonicalAuthMethod(),
+		ProjectID:   strings.TrimSpace(tf.ProjectID),
+		Region:      strings.TrimSpace(tf.Region),
+		Plan:        normalizeTier(tf.UserTier, tf.TierDisplayName),
+		Fingerprint: tf.Fingerprint(),
+		Generation:  env.Generation,
+		AddedAt:     ts,
+		LastUsedAt:  ts,
+	}, nil
+}
+
+// Doctor runs read-only health checks for Antigravity state, permissions, drift, and processes.
+func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {
+	var checks []provider.DoctorCheck
+
+	// 1. Token file permissions & symlink safety.
+	if info, err := os.Lstat(p.agyPaths.CLITokenFile); err == nil {
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			checks = append(checks, provider.DoctorCheck{
+				Name:        "agy.token_file",
+				Status:      "fail",
+				Detail:      "antigravity-oauth-token is a symlink",
+				Remediation: "replace symlink with a regular 0600 file",
+			})
+		case runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0:
+			checks = append(checks, provider.DoctorCheck{
+				Name:        "agy.token_file",
+				Status:      "warn",
+				Detail:      fmt.Sprintf("antigravity-oauth-token permissions %04o are too permissive", info.Mode().Perm()),
+				Remediation: fmt.Sprintf("chmod 600 %s", p.agyPaths.CLITokenFile),
+			})
+		default:
+			checks = append(checks, provider.DoctorCheck{
+				Name:   "agy.token_file",
+				Status: "ok",
+				Detail: fmt.Sprintf("regular file (%04o)", info.Mode().Perm()),
+			})
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "agy.token_file",
+			Status:      "warn",
+			Detail:      "antigravity-oauth-token not present",
+			Remediation: "run `agy` to login or `cliswap use --provider agy <account>`",
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "agy.token_file",
+			Status: "fail",
+			Detail: err.Error(),
+		})
+	}
+
+	// 2. Live credential + keyring/file split-brain + expiry + settings.json GCP sync.
+	var accts []store.AccountRecord
+	if reg != nil {
+		accts = reg.Accounts
+	}
+	tf, src, drift, found, lerr := p.readLiveRaw(ctx)
+	switch {
+	case lerr != nil:
+		checks = append(checks, provider.DoctorCheck{Name: "agy.live_auth", Status: "fail", Detail: lerr.Error()})
+	case !found:
+		checks = append(checks, provider.DoctorCheck{Name: "agy.live_auth", Status: "warn", Detail: "no live agy credentials found"})
+	default:
+		if drift {
+			checks = append(checks, provider.DoctorCheck{
+				Name:        "agy.keyring_drift",
+				Status:      "warn",
+				Detail:      "OS keyring and antigravity-oauth-token file disagree",
+				Remediation: "run `cliswap use --provider agy <account> --force` to resync both stores",
+			})
+		} else {
+			checks = append(checks, provider.DoctorCheck{
+				Name:   "agy.keyring_drift",
+				Status: "ok",
+				Detail: fmt.Sprintf("live source=%s (no drift)", src),
+			})
+		}
+		if tf.IsExpired(p.clock()) {
+			status := "warn"
+			msg := "access token expired (refresh_token present)"
+			if strings.TrimSpace(tf.Token.RefreshToken) == "" {
+				status = "fail"
+				msg = "access token expired and refresh_token missing"
+			}
+			checks = append(checks, provider.DoctorCheck{Name: "agy.token_expiry", Status: status, Detail: msg})
+		} else {
+			checks = append(checks, provider.DoctorCheck{Name: "agy.token_expiry", Status: "ok", Detail: "access token valid"})
+		}
+		if ok, detail := CheckSettingsGCPConsistency(p.agyPaths.SettingsFile, tf); ok {
+			checks = append(checks, provider.DoctorCheck{Name: "agy.settings_gcp", Status: "ok", Detail: detail})
+		} else {
+			checks = append(checks, provider.DoctorCheck{
+				Name:        "agy.settings_gcp",
+				Status:      "warn",
+				Detail:      detail,
+				Remediation: "re-run `cliswap use --provider agy <account>` to sync settings.json",
+			})
+		}
+		_ = matchAccountID(tf, accts)
+	}
+
+	// 3. Keyring bypass markers.
+	if markers := p.agyPaths.ActiveBypassMarkers(); len(markers) > 0 {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "agy.bypass_markers",
+			Status: "warn",
+			Detail: fmt.Sprintf("%d antigravity-keyring-unavailable marker(s) active (file fallback forced)", len(markers)),
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.bypass_markers", Status: "ok", Detail: "no keyring bypass markers"})
+	}
+
+	// 4. installation_id presence.
+	if iid, err := ReadInstallID(p.agyPaths.InstallIDFile); err != nil {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.installation_id", Status: "fail", Detail: err.Error()})
+	} else if iid == "" {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.installation_id", Status: "warn", Detail: "installation_id absent"})
+	} else {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.installation_id", Status: "ok", Detail: "present"})
+	}
+
+	// 5. Pending crash journal for agy.
+	if pending, err := p.vault.PendingJournalFor("agy"); err != nil {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.journal", Status: "fail", Detail: err.Error()})
+	} else if pending != nil {
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "agy.journal",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("pending switch journal for target %s", pending.TargetID),
+			Remediation: "run `cliswap use --provider agy <account>` to trigger automatic journal recovery",
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.journal", Status: "ok", Detail: "no pending journal"})
+	}
+
+	// 6. Desktop / Hub status.
+	ds := p.desktop.Detect(ctx)
+	if ds.DesktopRunning || ds.HubRunning {
+		checks = append(checks, provider.DoctorCheck{
+			Name:   "agy.desktop_hub",
+			Status: "warn",
+			Detail: fmt.Sprintf("running processes detected (desktop=%v, hub=%v)", ds.DesktopRunning, ds.HubRunning),
+		})
+	} else {
+		checks = append(checks, provider.DoctorCheck{Name: "agy.desktop_hub", Status: "ok", Detail: "no conflicting Desktop/Hub process running"})
+	}
+
+	return checks
+}
+
+// SupportsRun reports false because agy does not expose a native CLAUDE_CONFIG_DIR-style session switch.
+func (p *Provider) SupportsRun() bool { return false }
+
+// RunIsolated returns an unsupported error for agy.
+func (p *Provider) RunIsolated(_ context.Context, _ store.AccountRecord, _ []string, _ bool) (int, error) {
+	return 1, errors.New("isolated parallel `run` is supported for `claude` only; use `cliswap use --provider agy <account>`")
+}
+
+func describeAccount(rec store.AccountRecord) string {
+	if rec.Alias != "" && rec.Email != "" {
+		return fmt.Sprintf("%s (%s)", rec.Alias, rec.Email)
+	}
+	if rec.Email != "" {
+		return rec.Email
+	}
+	return rec.ID
+}

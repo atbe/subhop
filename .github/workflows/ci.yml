@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -s -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.1.6
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector and coverage
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -cover -v ./...
+      - name: Cross-compile matrix
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building ${os}/${arch}..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/cliswap-${os}-${arch}" .
+          done
+
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Verify TLA+ protocol with everystate
+        run: |
+          for cfg in \
+            specs/SwitchProtocolBuggy.cfg \
+            specs/SwitchProtocolBuggyRefresh.cfg \
+            specs/SwitchProtocolBuggyJournal.cfg \
+            specs/SwitchProtocolBuggyTakeover.cfg; do
+            set +e
+            bunx everystate -config "$cfg" specs/SwitchProtocol.tla >/dev/null
+            rc=$?
+            set -e
+            if [ "$rc" -ne 12 ]; then
+              echo "expected safety counterexample (exit 12) on ${cfg}, got ${rc}"
+              exit 1
+            fi
+            echo "counterexample verified (exit 12): ${cfg}"
+          done
+          bunx everystate -config specs/SwitchProtocol.cfg specs/SwitchProtocol.tla
