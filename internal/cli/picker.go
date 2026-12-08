@@ -61,7 +61,7 @@ func PickAccount(in io.Reader, out io.Writer, title string, slots []provider.Slo
 	}
 	choice := strings.TrimSpace(line)
 	if choice == "" || strings.EqualFold(choice, "q") || strings.EqualFold(choice, "quit") {
-		return provider.Slot{}, errors.New("selection cancelled")
+		return provider.Slot{}, ErrSelectionCancelled
 	}
 	idx, err := strconv.Atoi(choice)
 	if err != nil || idx < 1 || idx > len(slots) {

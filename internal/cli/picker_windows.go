@@ -56,3 +56,7 @@ func enableFileRawMode(fd uintptr) (func(), error) {
 	}
 	return restore, nil
 }
+
+func platformTerminalWidth(_ uintptr) int {
+	return 0
+}

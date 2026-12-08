@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/atbe/subhop/internal/provider"
 )
@@ -192,23 +195,41 @@ func FormatAge(t time.Time, now time.Time) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours())/24)
 }
 
-// FormatQuotaReason turns a missing, stale, or failed QuotaSnapshot into a short actionable reason.
+// FormatQuotaReason turns a missing, loading, stale, or failed QuotaSnapshot into a short actionable reason.
 func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 	if q == nil {
 		return "not fetched yet"
 	}
+	if q.Source == "loading" && len(q.Buckets) == 0 {
+		return "loading live quota..."
+	}
+	errReason := classifyQuotaError(q.Error, q.BackoffUntil, now)
 	if len(q.Buckets) > 0 && q.Stale {
 		base := "cached " + FormatAge(q.FetchedAt, now)
+		if errReason != "" {
+			return fmt.Sprintf("%s · %s", base, errReason)
+		}
 		if q.BackoffUntil != nil && now.Before(*q.BackoffUntil) {
-			return fmt.Sprintf("%s, retry %s", base, FormatCountdown(q.BackoffUntil, now))
+			return fmt.Sprintf("%s · retry %s", base, FormatCountdown(q.BackoffUntil, now))
 		}
 		return base
 	}
-	errLow := strings.ToLower(ScrubSecrets(strings.TrimSpace(q.Error)))
+	if errReason != "" {
+		return errReason
+	}
+	return "no quota data"
+}
+
+func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) string {
+	trimmed := strings.TrimSpace(rawErr)
+	if trimmed == "" {
+		return ""
+	}
+	errLow := strings.ToLower(ScrubSecrets(trimmed))
 	switch {
 	case strings.Contains(errLow, "429") || strings.Contains(errLow, "rate limit"):
-		if q.BackoffUntil != nil && now.Before(*q.BackoffUntil) {
-			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(q.BackoffUntil, now))
+		if backoffUntil != nil && now.Before(*backoffUntil) {
+			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(backoffUntil, now))
 		}
 		return "rate-limited"
 	case strings.Contains(errLow, "setup-token") || strings.Contains(errLow, "user:inference"):
@@ -226,19 +247,71 @@ func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 	case strings.Contains(errLow, "agy binary not found"):
 		return "agy CLI not found"
 	case strings.Contains(errLow, "deferred by cache lease"):
-		if q.BackoffUntil != nil && now.Before(*q.BackoffUntil) {
-			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(q.BackoffUntil, now))
+		if backoffUntil != nil && now.Before(*backoffUntil) {
+			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(backoffUntil, now))
 		}
 		return "fetch in progress"
-	case errLow != "":
-		clean := ScrubSecrets(strings.TrimSpace(q.Error))
+	default:
+		clean := ScrubSecrets(trimmed)
 		if len(clean) > 44 {
 			clean = clean[:41] + "..."
 		}
 		return clean
-	default:
-		return "no quota data"
 	}
+}
+
+func terminalWidth(out io.Writer) int {
+	if f, ok := out.(*os.File); ok {
+		if w := platformTerminalWidth(f.Fd()); w > 0 {
+			return w
+		}
+	}
+	if cols := strings.TrimSpace(os.Getenv("COLUMNS")); cols != "" {
+		if w, err := strconv.Atoi(cols); err == nil && w > 0 {
+			return w
+		}
+	}
+	return 80
+}
+
+// visibleWidth computes the visible terminal columns of s, ignoring ANSI CSI sequences.
+func visibleWidth(s string) int {
+	width := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) {
+				b := s[i]
+				i++
+				if b >= '@' && b <= '~' {
+					break
+				}
+			}
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		width++
+	}
+	return width
+}
+
+// physicalRows returns how many terminal rows lines occupy at termWidth columns,
+// accounting for soft wrapping so ANSI cursor-up redraws never leave ghost lines.
+func physicalRows(lines []string, termWidth int) int {
+	if termWidth < 1 {
+		termWidth = 80
+	}
+	total := 0
+	for _, line := range lines {
+		vw := visibleWidth(line)
+		if vw == 0 {
+			total++
+			continue
+		}
+		total += (vw + termWidth - 1) / termWidth
+	}
+	return total
 }
 
 type quotaGroupRow struct {
@@ -364,7 +437,7 @@ func RenderQuotaLines(prov string, q *provider.QuotaSnapshot, p palette, now tim
 	if q == nil || len(q.Buckets) == 0 {
 		reason := FormatQuotaReason(q, now)
 		col := p.amber
-		if q == nil {
+		if q == nil || q.Source == "loading" {
 			col = p.dim
 		}
 		return []string{fmt.Sprintf("%s%s%s%s", indent, col, reason, p.reset)}

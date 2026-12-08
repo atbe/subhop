@@ -216,20 +216,24 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 
 	pal := makePalette(a.useColor(g))
 	now := a.now()
-	for i, s := range slots {
-		if i > 0 {
-			_, _ = fmt.Fprintln(a.Stdout)
+	globalIdx := 0
+	lastProv := ""
+	for _, s := range slots {
+		globalIdx++
+		if s.Record.Provider != lastProv {
+			if lastProv != "" {
+				_, _ = fmt.Fprintln(a.Stdout)
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "%s%s%s\n", pal.bold, strings.ToUpper(s.Record.Provider), pal.reset)
+			lastProv = s.Record.Provider
 		}
 		mark := " "
+		nameStyle := pal.dim
 		if s.Active {
 			mark = pal.green + "●" + pal.reset
+			nameStyle = pal.bold
 		}
 		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
-		provTag := RenderProviderTag(s.Record.Provider, pal)
-		provPad := ""
-		if len(s.Record.Provider) < 6 {
-			provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
-		}
 		var badges []string
 		if badge := RenderPlanBadge(s.Record.Plan, s.Record.AuthMethod, pal); badge != "" {
 			badges = append(badges, badge)
@@ -243,16 +247,145 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 		if s.Record.Disabled {
 			badges = append(badges, pal.dim+"[disabled]"+pal.reset)
 		}
-		row := fmt.Sprintf("%s %s%d.%s %s%s  %s%s%s", mark, pal.dim, s.Number, pal.reset, provTag, provPad, pal.bold, name, pal.reset)
+		row := fmt.Sprintf("  %s %s%d.%s %s%s%s", mark, pal.dim, globalIdx, pal.reset, nameStyle, name, pal.reset)
 		if len(badges) > 0 {
 			row += " " + strings.Join(badges, " ")
 		}
 		_, _ = fmt.Fprintln(a.Stdout, row)
 		if !*noUsage {
-			for _, ql := range RenderQuotaLines(s.Record.Provider, s.Quota, pal, now, "     ") {
+			for _, ql := range RenderQuotaLines(s.Record.Provider, s.Quota, pal, now, "       ") {
 				_, _ = fmt.Fprintln(a.Stdout, ql)
 			}
 		}
+	}
+	return 0
+}
+
+func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *store.Registry, title, initialFilter string) (provider.Slot, error) {
+	pickerProviders := a.Registry.All()
+	// Instant 0ms first frame from cache; live quotas stream in asynchronously.
+	cachedSlots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
+		AutoFetch:    false,
+		ForceRefresh: false,
+		ShowProgress: false,
+	})
+	var initialFetch func(context.Context) ([]provider.Slot, error)
+	if a.needsAnyQuotaFetch(ctx, pickerProviders, reg) {
+		initialFetch = func(fctx context.Context) ([]provider.Slot, error) {
+			freshSlots, _, _ := a.buildSlotsWithOptions(fctx, reg, pickerProviders, true, quotaFetchOptions{
+				AutoFetch:    true,
+				ForceRefresh: false,
+				ShowProgress: false,
+			})
+			return freshSlots, nil
+		}
+	}
+	return PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
+		Title:         title,
+		InitialFilter: initialFilter,
+		Slots:         cachedSlots,
+		UseColor:      a.useColor(g),
+		Now:           a.Now,
+		InitialFetch:  initialFetch,
+		Refresh: func(rctx context.Context) ([]provider.Slot, error) {
+			latestReg, rerr := a.Vault.LoadRegistry()
+			if rerr != nil {
+				return nil, rerr
+			}
+			refreshed, _, _ := a.buildSlotsWithOptions(rctx, latestReg, pickerProviders, true, quotaFetchOptions{
+				AutoFetch:    true,
+				ForceRefresh: true,
+				ShowProgress: false,
+			})
+			return refreshed, nil
+		},
+	})
+}
+
+func (a *App) needsAnyQuotaFetch(ctx context.Context, ps []provider.Provider, reg *store.Registry) bool {
+	if a.Cache == nil {
+		return len(reg.Accounts) > 0
+	}
+	for _, p := range ps {
+		accts := reg.AccountsForProvider(p.Name())
+		if len(accts) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(accts))
+		for _, acct := range accts {
+			keys = append(keys, provider.CacheKey(acct.Provider, acct.ID))
+		}
+		if nf, err := a.Cache.NeedsFetch(ctx, keys, freshnessForProvider(p.Name()), false); err == nil && nf {
+			return true
+		}
+	}
+	return false
+}
+
+// cmdInteractiveDashboard handles bare `subhop` on a TTY: opens the live-quota
+// interactive switcher directly, exiting 0 cleanly if the user cancels.
+func (a *App) cmdInteractiveDashboard(ctx context.Context, g GlobalFlags) int {
+	reg, err := a.Vault.LoadRegistry()
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	if len(reg.Accounts) == 0 {
+		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts yet. Run 'subhop init' to adopt your live logins, or 'subhop --help' for all commands.")
+		return 0
+	}
+	picked, err := a.runInteractivePicker(ctx, g, reg, "Switch account", a.Settings.DefaultProvider)
+	if err != nil {
+		if errors.Is(err, ErrSelectionCancelled) {
+			return 0
+		}
+		return a.fail(g, 1, err)
+	}
+	return a.executeSwitch(ctx, g, picked.Record, provider.SwitchOptions{
+		Target: a.defaultSwitchTarget(),
+	})
+}
+
+func (a *App) defaultSwitchTarget() string {
+	if a.Settings.AgyDesktopSync {
+		return "all"
+	}
+	return "cli"
+}
+
+func (a *App) executeSwitch(ctx context.Context, g GlobalFlags, rec store.AccountRecord, opts provider.SwitchOptions) int {
+	p, err := a.providerByName(rec.Provider)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	res, err := p.Switch(ctx, rec.ID, opts)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":      true,
+			"dry_run": opts.DryRun,
+			"result":  res,
+		})
+	}
+	if !g.Quiet {
+		toLabel := res.ToDesc
+		if toLabel == "" {
+			toLabel = accountDisplayName(rec.Alias, rec.Email, rec.ID)
+		}
+		switch {
+		case opts.DryRun:
+			_, _ = fmt.Fprintf(a.Stdout, "[dry-run] would switch %s to %s\n", res.Provider, toLabel)
+		case !res.Switched:
+			_, _ = fmt.Fprintf(a.Stdout, "%s already active: %s\n", res.Provider, toLabel)
+		case res.FromDesc != "":
+			_, _ = fmt.Fprintf(a.Stdout, "Switched %s: %s -> %s\n", res.Provider, res.FromDesc, toLabel)
+		default:
+			_, _ = fmt.Fprintf(a.Stdout, "Switched %s -> %s\n", res.Provider, toLabel)
+		}
+	}
+	for _, w := range res.Warnings {
+		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
 	}
 	return 0
 }
@@ -288,36 +421,12 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 		if !a.IsTTY() {
 			return a.fail(g, 2, errors.New("account target required in non-interactive mode (usage: subhop use [provider] <alias|email|id|->)"))
 		}
-		pickerProviders := a.Registry.All()
 		if provFilter != "" {
 			if _, err := a.selectedProviders(provFilter); err != nil {
 				return a.fail(g, 2, err)
 			}
 		}
-		slots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
-			AutoFetch:    true,
-			ForceRefresh: false,
-			ShowProgress: !g.JSON && !g.Quiet,
-		})
-		picked, err := PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
-			Title:         "Switch account",
-			InitialFilter: provFilter,
-			Slots:         slots,
-			UseColor:      a.useColor(g),
-			Now:           a.Now,
-			Refresh: func(rctx context.Context) ([]provider.Slot, error) {
-				latestReg, rerr := a.Vault.LoadRegistry()
-				if rerr != nil {
-					return nil, rerr
-				}
-				refreshed, _, _ := a.buildSlotsWithOptions(rctx, latestReg, pickerProviders, true, quotaFetchOptions{
-					AutoFetch:    true,
-					ForceRefresh: true,
-					ShowProgress: false,
-				})
-				return refreshed, nil
-			},
-		})
+		picked, err := a.runInteractivePicker(ctx, g, reg, "Switch account", provFilter)
 		if err != nil {
 			return a.fail(g, 1, err)
 		}
@@ -329,34 +438,10 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 				return a.fail(g, 2, fmt.Errorf("account target required for provider %q", pos[0]))
 			}
 			provFilter = strings.ToLower(pos[0])
-			pickerProviders := a.Registry.All()
 			if _, err := a.selectedProviders(provFilter); err != nil {
 				return a.fail(g, 2, err)
 			}
-			slots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
-				AutoFetch:    true,
-				ForceRefresh: false,
-				ShowProgress: !g.JSON && !g.Quiet,
-			})
-			picked, err := PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
-				Title:         "Switch " + provFilter + " account",
-				InitialFilter: provFilter,
-				Slots:         slots,
-				UseColor:      a.useColor(g),
-				Now:           a.Now,
-				Refresh: func(rctx context.Context) ([]provider.Slot, error) {
-					latestReg, rerr := a.Vault.LoadRegistry()
-					if rerr != nil {
-						return nil, rerr
-					}
-					refreshed, _, _ := a.buildSlotsWithOptions(rctx, latestReg, pickerProviders, true, quotaFetchOptions{
-						AutoFetch:    true,
-						ForceRefresh: true,
-						ShowProgress: false,
-					})
-					return refreshed, nil
-				},
-			})
+			picked, err := a.runInteractivePicker(ctx, g, reg, "Switch "+provFilter+" account", provFilter)
 			if err != nil {
 				return a.fail(g, 1, err)
 			}
@@ -382,10 +467,6 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
-	p, err := a.providerByName(rec.Provider)
-	if err != nil {
-		return a.fail(g, 1, err)
-	}
 
 	opts := provider.SwitchOptions{
 		Force:        *force,
@@ -398,38 +479,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	} else {
 		opts.Target = "cli"
 	}
-
-	res, err := p.Switch(ctx, rec.ID, opts)
-	if err != nil {
-		return a.fail(g, 1, err)
-	}
-	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{
-			"ok":      true,
-			"dry_run": *dryRun,
-			"result":  res,
-		})
-	}
-	if !g.Quiet {
-		toLabel := res.ToDesc
-		if toLabel == "" {
-			toLabel = accountDisplayName(rec.Alias, rec.Email, rec.ID)
-		}
-		switch {
-		case *dryRun:
-			_, _ = fmt.Fprintf(a.Stdout, "[dry-run] would switch %s to %s\n", res.Provider, toLabel)
-		case !res.Switched:
-			_, _ = fmt.Fprintf(a.Stdout, "%s already active: %s\n", res.Provider, toLabel)
-		case res.FromDesc != "":
-			_, _ = fmt.Fprintf(a.Stdout, "Switched %s: %s -> %s\n", res.Provider, res.FromDesc, toLabel)
-		default:
-			_, _ = fmt.Fprintf(a.Stdout, "Switched %s -> %s\n", res.Provider, toLabel)
-		}
-	}
-	for _, w := range res.Warnings {
-		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
-	}
-	return 0
+	return a.executeSwitch(ctx, g, rec, opts)
 }
 
 func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {

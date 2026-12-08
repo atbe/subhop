@@ -18,6 +18,9 @@ import (
 // ErrRawModeUnsupported is returned when stdin does not support raw terminal mode.
 var ErrRawModeUnsupported = errors.New("terminal raw mode unsupported")
 
+// ErrSelectionCancelled is returned when the user exits the picker without selecting an account.
+var ErrSelectionCancelled = errors.New("selection cancelled")
+
 var enableRawMode = platformEnableRawMode
 
 func platformEnableRawMode(in io.Reader) (func(), error) {
@@ -35,7 +38,10 @@ type PickOptions struct {
 	Slots         []provider.Slot
 	UseColor      bool
 	Now           func() time.Time
-	Refresh       func(ctx context.Context) ([]provider.Slot, error)
+	// InitialFetch runs asynchronously right after the instant cached first frame renders.
+	InitialFetch func(ctx context.Context) ([]provider.Slot, error)
+	// Refresh runs on-demand when the user presses 'r' inside the TUI.
+	Refresh func(ctx context.Context) ([]provider.Slot, error)
 }
 
 type tuiFilter struct {
@@ -92,7 +98,6 @@ func parseKeyEvents(data []byte) []keyEvent {
 					i += 3
 					continue
 				default:
-					// Consume unknown CSI/SS3 escape sequence cleanly.
 					i += 3
 					continue
 				}
@@ -143,8 +148,18 @@ func renderTUIFrame(
 	statusMsg string,
 	p palette,
 	now time.Time,
+	termWidth int,
 ) (string, int) {
 	visible := filterSlotsByProvider(slots, filters[filterIdx].key)
+	ruleWidth := termWidth
+	if ruleWidth > 78 {
+		ruleWidth = 78
+	}
+	if ruleWidth < 40 {
+		ruleWidth = 40
+	}
+	rule := fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", ruleWidth), p.reset)
+
 	var lines []string
 
 	// Header with title, provider filter tabs, and account count.
@@ -169,8 +184,7 @@ func renderTUIFrame(
 		strings.Join(tabParts, " "),
 		p.dim, len(visible), acctWord, p.reset,
 	)
-	lines = append(lines, header)
-	lines = append(lines, fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", 74), p.reset))
+	lines = append(lines, header, rule)
 
 	if len(visible) == 0 {
 		lines = append(lines, fmt.Sprintf("  %sNo accounts for %s (press Tab to switch filter)%s", p.dim, filters[filterIdx].label, p.reset))
@@ -178,13 +192,15 @@ func renderTUIFrame(
 		for i, s := range visible {
 			selected := i == cursor
 			pointer := " "
-			nameStyle := ""
+			nameStyle := p.dim
+			if s.Active {
+				nameStyle = ""
+			}
 			if selected {
 				pointer = p.cyan + p.bold + "▸" + p.reset
 				nameStyle = p.bold
 			}
 			provTag := RenderProviderTag(s.Record.Provider, p)
-			// Pad provider column visually to 6 chars ("claude" = 6, "agy" = 3 + 3 spaces).
 			provPad := ""
 			if len(s.Record.Provider) < 6 {
 				provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
@@ -223,14 +239,29 @@ func renderTUIFrame(
 		}
 	}
 
-	lines = append(lines, fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", 74), p.reset))
+	lines = append(lines, rule)
 	if statusMsg != "" {
 		lines = append(lines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
 	}
 	footer := fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · r refresh · Tab filter · 1-9 jump · q/Esc cancel%s", p.dim, p.reset)
 	lines = append(lines, footer)
 
-	return strings.Join(lines, "\r\n"), len(lines)
+	return strings.Join(lines, "\r\n"), physicalRows(lines, termWidth)
+}
+
+func markMissingSlotsLoading(slots []provider.Slot) []provider.Slot {
+	out := make([]provider.Slot, len(slots))
+	copy(out, slots)
+	for i := range out {
+		if out[i].Quota == nil {
+			out[i].Quota = &provider.QuotaSnapshot{
+				Provider:  out[i].Record.Provider,
+				AccountID: out[i].Record.ID,
+				Source:    "loading",
+			}
+		}
+	}
+	return out
 }
 
 // PickAccountInteractive launches a raw-mode arrow-key TUI on capable terminals,
@@ -247,9 +278,15 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	restoreRaw, err := enableRawMode(in)
 	if err != nil {
-		initial := filterSlotsByProvider(opts.Slots, strings.ToLower(strings.TrimSpace(opts.InitialFilter)))
+		slots := opts.Slots
+		if opts.InitialFetch != nil {
+			if fetched, ferr := opts.InitialFetch(ctx); ferr == nil && len(fetched) > 0 {
+				slots = fetched
+			}
+		}
+		initial := filterSlotsByProvider(slots, strings.ToLower(strings.TrimSpace(opts.InitialFilter)))
 		if len(initial) == 0 {
-			initial = opts.Slots
+			initial = slots
 		}
 		return PickAccount(in, out, opts.Title, initial, opts.UseColor, nowFn().UTC())
 	}
@@ -289,8 +326,13 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	}
 
 	slots := append([]provider.Slot(nil), opts.Slots...)
+	statusMsg := ""
+	if opts.InitialFetch != nil {
+		slots = markMissingSlotsLoading(slots)
+		statusMsg = "Loading live quotas..."
+	}
+
 	cursor := 0
-	// Default cursor to the first active slot in the initial view if present.
 	visible := filterSlotsByProvider(slots, filters[filterIdx].key)
 	for i, s := range visible {
 		if s.Active {
@@ -300,47 +342,95 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	}
 
 	pal := makePalette(opts.UseColor)
-	_, _ = fmt.Fprint(out, "\x1b[?25l")
+	var (
+		drawMu   sync.Mutex
+		closed   bool
+		lastRows int
+	)
 
-	lastLines := 0
-	draw := func(statusMsg string) {
-		if lastLines > 0 {
-			if lastLines > 1 {
-				_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", lastLines-1)
-			} else {
-				_, _ = fmt.Fprint(out, "\r\x1b[J")
-			}
+	drawLocked := func(msg string) {
+		if closed {
+			return
 		}
-		frame, lineCount := renderTUIFrame(slots, filters, filterIdx, cursor, statusMsg, pal, nowFn().UTC())
-		_, _ = fmt.Fprint(out, frame)
-		lastLines = lineCount
+		var sb strings.Builder
+		if lastRows > 1 {
+			fmt.Fprintf(&sb, "\r\x1b[%dA\x1b[J", lastRows-1)
+		} else if lastRows == 1 {
+			sb.WriteString("\r\x1b[J")
+		}
+		tw := terminalWidth(out)
+		frame, rows := renderTUIFrame(slots, filters, filterIdx, cursor, msg, pal, nowFn().UTC(), tw)
+		sb.WriteString(frame)
+		_, _ = io.WriteString(out, sb.String())
+		lastRows = rows
 	}
-	clearFrame := func() {
-		if lastLines > 1 {
-			_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", lastLines-1)
-		} else if lastLines == 1 {
+	clearAndCloseLocked := func() {
+		if closed {
+			return
+		}
+		if lastRows > 1 {
+			_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", lastRows-1)
+		} else if lastRows == 1 {
 			_, _ = fmt.Fprint(out, "\r\x1b[J")
 		}
-		lastLines = 0
+		lastRows = 0
+		closed = true
 	}
 
-	statusMsg := ""
-	draw(statusMsg)
+	_, _ = fmt.Fprint(out, "\x1b[?25l")
+	drawMu.Lock()
+	drawLocked(statusMsg)
+	drawMu.Unlock()
+
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		bgCancel()
+		bgWG.Wait()
+	}()
+
+	if opts.InitialFetch != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			updated, ferr := opts.InitialFetch(bgCtx)
+			drawMu.Lock()
+			defer drawMu.Unlock()
+			if closed {
+				return
+			}
+			if ferr != nil {
+				statusMsg = "Quota fetch failed: " + ScrubError(ferr)
+			} else if len(updated) > 0 {
+				slots = updated
+				vis := filterSlotsByProvider(slots, filters[filterIdx].key)
+				if cursor >= len(vis) {
+					cursor = 0
+				}
+				statusMsg = ""
+			}
+			drawLocked(statusMsg)
+		}()
+	}
 
 	buf := make([]byte, 32)
 	for {
 		select {
 		case <-ctx.Done():
-			clearFrame()
-			return provider.Slot{}, errors.New("selection cancelled")
+			drawMu.Lock()
+			clearAndCloseLocked()
+			drawMu.Unlock()
+			return provider.Slot{}, ErrSelectionCancelled
 		default:
 		}
 
 		n, readErr := in.Read(buf)
 		if readErr != nil {
-			clearFrame()
+			drawMu.Lock()
+			clearAndCloseLocked()
+			drawMu.Unlock()
 			if errors.Is(readErr, io.EOF) {
-				return provider.Slot{}, errors.New("selection cancelled")
+				return provider.Slot{}, ErrSelectionCancelled
 			}
 			return provider.Slot{}, fmt.Errorf("read input: %w", readErr)
 		}
@@ -350,38 +440,52 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 		events := parseKeyEvents(buf[:n])
 		for _, ev := range events {
+			drawMu.Lock()
 			visible = filterSlotsByProvider(slots, filters[filterIdx].key)
 			switch ev.kind {
 			case keyCancel:
-				clearFrame()
-				return provider.Slot{}, errors.New("selection cancelled")
+				clearAndCloseLocked()
+				drawMu.Unlock()
+				return provider.Slot{}, ErrSelectionCancelled
 			case keyUp:
 				if len(visible) > 0 {
 					cursor = (cursor - 1 + len(visible)) % len(visible)
 				}
 				statusMsg = ""
+				drawLocked(statusMsg)
+				drawMu.Unlock()
 			case keyDown:
 				if len(visible) > 0 {
 					cursor = (cursor + 1) % len(visible)
 				}
 				statusMsg = ""
+				drawLocked(statusMsg)
+				drawMu.Unlock()
 			case keyTab:
 				filterIdx = (filterIdx + 1) % len(filters)
 				cursor = 0
 				statusMsg = ""
+				drawLocked(statusMsg)
+				drawMu.Unlock()
 			case keyShiftTab:
 				filterIdx = (filterIdx - 1 + len(filters)) % len(filters)
 				cursor = 0
 				statusMsg = ""
+				drawLocked(statusMsg)
+				drawMu.Unlock()
 			case keyJump:
 				if ev.num >= 1 && ev.num <= len(visible) {
 					cursor = ev.num - 1
 					statusMsg = ""
 				}
+				drawLocked(statusMsg)
+				drawMu.Unlock()
 			case keyRefresh:
 				if opts.Refresh != nil {
-					draw("Refreshing live quotas...")
+					drawLocked("Refreshing live quotas...")
+					drawMu.Unlock()
 					updated, rerr := opts.Refresh(ctx)
+					drawMu.Lock()
 					if rerr != nil {
 						statusMsg = "Refresh failed: " + ScrubError(rerr)
 					} else {
@@ -392,15 +496,22 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 						}
 						statusMsg = "Live quotas refreshed"
 					}
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+				} else {
+					drawMu.Unlock()
 				}
 			case keyEnter:
 				if len(visible) > 0 && cursor >= 0 && cursor < len(visible) {
 					picked := visible[cursor]
-					clearFrame()
+					clearAndCloseLocked()
+					drawMu.Unlock()
 					return picked, nil
 				}
+				drawMu.Unlock()
+			default:
+				drawMu.Unlock()
 			}
-			draw(statusMsg)
 		}
 	}
 }

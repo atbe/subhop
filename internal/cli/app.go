@@ -121,7 +121,14 @@ func Run(ctx context.Context, app *App, args []string) int {
 	app.initDefaults()
 
 	g, cmd, rest := extractGlobalFlags(args)
-	if cmd == "" || cmd == "-h" || cmd == "--help" || cmd == "help" {
+	if cmd == "-h" || cmd == "--help" || cmd == "help" {
+		printHelp(app.Stdout, app.Build)
+		return 0
+	}
+	if cmd == "" {
+		if app.IsTTY() && !g.JSON {
+			return app.cmdInteractiveDashboard(ctx, g)
+		}
 		printHelp(app.Stdout, app.Build)
 		return 0
 	}

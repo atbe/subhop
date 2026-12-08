@@ -1077,4 +1077,27 @@ func TestFormatQuotaReasonRenderQuotaLinesAndAutoFetch(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "Gemini") || !strings.Contains(out, "Claude/GPT") || strings.Contains(out, "[quota unavailable]") {
 		t.Fatalf("list auto-fetch failed: code=%d out=%q err=%q", code, out, errOut)
 	}
+
+	// Bare `subhop` on TTY launches interactive picker; pressing q exits cleanly with 0.
+	h.isTTY = true
+	h.app.Stdin = strings.NewReader("q\n")
+	code, out, errOut = h.run()
+	if code != 0 || !strings.Contains(out, "Switch account") {
+		t.Fatalf("bare subhop TTY cancel failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	// Bare `subhop` on non-TTY prints help cleanly.
+	h.isTTY = false
+	code, out, _ = h.run()
+	if code != 0 || !strings.Contains(out, "Usage:") {
+		t.Fatalf("bare subhop non-TTY help failed: code=%d out=%q", code, out)
+	}
+
+	// ANSI-aware visibleWidth & physicalRows calculation.
+	coloredLine := makePalette(true).green + "hello world" + makePalette(true).reset
+	if got := visibleWidth(coloredLine); got != 11 {
+		t.Fatalf("visibleWidth mismatch: got %d want 11", got)
+	}
+	if rows := physicalRows([]string{strings.Repeat("x", 85), "short"}, 80); rows != 3 {
+		t.Fatalf("physicalRows mismatch: got %d want 3", rows)
+	}
 }

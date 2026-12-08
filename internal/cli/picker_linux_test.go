@@ -343,3 +343,67 @@ func TestPickAccountInteractiveCancelQAndEscRestoresTTYOnLinuxPTY(t *testing.T) 
 		})
 	}
 }
+
+func TestPickAccountInteractiveInstantFirstFrameAndAsyncInitialFetchOnLinuxPTY(t *testing.T) {
+	master, slave := openLinuxPTY(t)
+	before := getTermios(t, slave)
+	before.Lflag |= syscall.ECHO | syscall.ICANON
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
+
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	initial := sampleTUISlots(now)
+	initial[0].Quota = nil // uncached initially
+
+	fetchedCh := make(chan struct{})
+	var out bytes.Buffer
+	type pickRes struct {
+		slot provider.Slot
+		err  error
+	}
+	done := make(chan pickRes, 1)
+	go func() {
+		slot, err := PickAccountInteractive(context.Background(), slave, &out, PickOptions{
+			Title:    "Switch account",
+			Slots:    initial,
+			UseColor: true,
+			Now:      func() time.Time { return now },
+			InitialFetch: func(_ context.Context) ([]provider.Slot, error) {
+				defer close(fetchedCh)
+				time.Sleep(40 * time.Millisecond)
+				return sampleTUISlots(now), nil
+			},
+		})
+		done <- pickRes{slot: slot, err: err}
+	}()
+
+	waitForRawMode(t, slave)
+	select {
+	case <-fetchedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("InitialFetch did not complete")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if _, err := master.Write([]byte("\r")); err != nil {
+		t.Fatalf("write enter: %v", err)
+	}
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("PickAccountInteractive failed: %v", res.err)
+		}
+		if res.slot.Record.ID != "cl_work" {
+			t.Fatalf("expected cl_work, got %q", res.slot.Record.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Enter")
+	}
+
+	assertTTYRestored(t, slave)
+	rendered := out.String()
+	for _, want := range []string{"Loading live quotas...", "loading live quota...", "82%", "resets in 2h 41m"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("expected progressive TUI output to contain %q:\n%s", want, rendered)
+		}
+	}
+}

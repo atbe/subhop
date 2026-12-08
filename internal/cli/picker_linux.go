@@ -75,3 +75,23 @@ func enableFileRawMode(fd uintptr) (func(), error) {
 	}
 	return restore, nil
 }
+
+type linuxWinsize struct {
+	Row    uint16
+	Col    uint16
+	Xpixel uint16
+	Ypixel uint16
+}
+
+func platformTerminalWidth(fd uintptr) int {
+	var ws linuxWinsize
+	if _, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		fd,
+		uintptr(syscall.TIOCGWINSZ),
+		uintptr(unsafe.Pointer(&ws)),
+	); errno == 0 && ws.Col > 0 {
+		return int(ws.Col)
+	}
+	return 0
+}

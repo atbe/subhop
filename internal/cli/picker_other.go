@@ -9,3 +9,7 @@ func disableFileEcho(_ uintptr) (func(), error) {
 func enableFileRawMode(_ uintptr) (func(), error) {
 	return nil, ErrRawModeUnsupported
 }
+
+func platformTerminalWidth(_ uintptr) int {
+	return 0
+}
