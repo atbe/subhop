@@ -24,10 +24,19 @@ type bestCommandOptions struct {
 	ReloadReq  *reloadRequest
 }
 
+func (a *App) defaultRankStrategy() rank.Strategy {
+	if a != nil && strings.TrimSpace(a.Settings.DefaultStrategy) != "" {
+		if st, err := rank.ParseStrategy(a.Settings.DefaultStrategy); err == nil {
+			return st
+		}
+	}
+	return rank.StrategyMostHeadroom
+}
+
 func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("best")
 	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
-	strategyFlag := fs.String("strategy", string(rank.StrategyMostHeadroom), "ranking strategy (most-headroom|weekly-first|5h-first)")
+	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first)")
 	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "skip accounts at or below this remaining %%")
 	dryRun := fs.Bool("dry-run", false, "preview ranked best account without switching")

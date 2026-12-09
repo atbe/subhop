@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/lock"
@@ -147,6 +150,10 @@ func (a *App) cmdInit(ctx context.Context, g GlobalFlags, args []string) int {
 }
 
 func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []provider.DoctorCheck {
+	return a.collectDoctorChecksWithOptions(ctx, provFilter, false)
+}
+
+func (a *App) collectDoctorChecksWithOptions(ctx context.Context, provFilter string, readOnly bool) []provider.DoctorCheck {
 	var checks []provider.DoctorCheck
 
 	// Vault directory permissions.
@@ -304,13 +311,494 @@ func (a *App) collectDoctorChecks(ctx context.Context, provFilter string) []prov
 				}
 			}
 		}
-		for _, c := range p.Doctor(ctx, reg) {
+		var provChecks []provider.DoctorCheck
+		if readOnly {
+			if rop, ok := p.(provider.DoctorReadOnlyProvider); ok {
+				provChecks = rop.DoctorReadOnly(ctx, reg)
+			} else {
+				provChecks = p.Doctor(ctx, reg)
+			}
+		} else {
+			provChecks = p.Doctor(ctx, reg)
+		}
+		for _, c := range provChecks {
 			c.Detail = ScrubSecrets(c.Detail)
 			c.Remediation = ScrubSecrets(c.Remediation)
 			checks = append(checks, c)
 		}
 	}
+	if staleLocks := a.findStaleVaultLocks(); len(staleLocks) > 0 {
+		names := make([]string, 0, len(staleLocks))
+		for _, sl := range staleLocks {
+			names = append(names, filepath.Base(sl.path))
+		}
+		sort.Strings(names)
+		checks = append(checks, provider.DoctorCheck{
+			Name:        "vault.locks",
+			Status:      "warn",
+			Detail:      "stale lock(s) detected: " + strings.Join(names, ", "),
+			Remediation: "subhop doctor --fix",
+		})
+	}
 	return checks
+}
+
+const staleVaultFileLockAge = 5 * time.Minute
+
+type staleLockCandidate struct {
+	path       string
+	staleAfter time.Duration
+	isDir      bool
+}
+
+func (a *App) findStaleVaultLocks() []staleLockCandidate {
+	if a.Paths.DataDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(a.Paths.DataDir)
+	if err != nil {
+		return nil
+	}
+	var out []staleLockCandidate
+	for _, ent := range entries {
+		name := ent.Name()
+		isTakeover := strings.HasSuffix(name, ".lock.takeover")
+		isLock := strings.HasSuffix(name, ".lock")
+		if !isLock && !isTakeover {
+			continue
+		}
+		full := filepath.Join(a.Paths.DataDir, name)
+		info, lerr := os.Lstat(full)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() {
+			staleAfter := lock.ClaudeCredentialsStaleness
+			if isTakeover {
+				staleAfter = lock.TakeoverStaleness
+			}
+			if time.Since(info.ModTime()) > staleAfter {
+				if sub, rerr := os.ReadDir(full); rerr == nil && len(sub) == 0 {
+					out = append(out, staleLockCandidate{path: full, staleAfter: staleAfter, isDir: true})
+				}
+			}
+			continue
+		}
+		if info.Mode().IsRegular() && isLock {
+			if stale, serr := lock.TryRemoveStaleFileLock(full, staleVaultFileLockAge, true); serr == nil && stale {
+				out = append(out, staleLockCandidate{path: full, staleAfter: staleVaultFileLockAge, isDir: false})
+			}
+		}
+	}
+	return out
+}
+
+type doctorSummary struct {
+	OK   int `json:"ok"`
+	Warn int `json:"warn"`
+	Fail int `json:"fail"`
+}
+
+type doctorRepairAction struct {
+	Category string `json:"category"`
+	Target   string `json:"target"`
+	Status   string `json:"status"` // "fixed" | "dry-run" | "failed"
+	Detail   string `json:"detail"`
+}
+
+func summarizeDoctorChecks(checks []provider.DoctorCheck) doctorSummary {
+	var s doctorSummary
+	for _, c := range checks {
+		switch c.Status {
+		case "ok":
+			s.OK++
+		case "warn":
+			s.Warn++
+		case "fail":
+			s.Fail++
+		}
+	}
+	return s
+}
+
+func (a *App) runDoctorRepairs(ctx context.Context, provFilter string, dryRun bool) []doctorRepairAction {
+	var actions []doctorRepairAction
+	ps, err := a.selectedProviders(provFilter)
+	if err != nil {
+		return []doctorRepairAction{{
+			Category: "providers",
+			Target:   provFilter,
+			Status:   "failed",
+			Detail:   ScrubError(err),
+		}}
+	}
+
+	// (a) Tighten loose Unix permissions on vault dirs/files and provider credential files.
+	if runtime.GOOS != "windows" {
+		seen := make(map[string]bool)
+		checkPerm := func(path string, want os.FileMode, isDir bool) {
+			if path == "" || seen[path] {
+				return
+			}
+			seen[path] = true
+			info, lerr := os.Lstat(path)
+			if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+				return
+			}
+			if isDir {
+				if !info.IsDir() {
+					return
+				}
+			} else {
+				if !info.Mode().IsRegular() {
+					return
+				}
+			}
+			cur := info.Mode().Perm()
+			if cur&0o077 == 0 {
+				return
+			}
+			if dryRun {
+				actions = append(actions, doctorRepairAction{
+					Category: "permissions",
+					Target:   path,
+					Status:   "dry-run",
+					Detail:   fmt.Sprintf("would tighten mode %04o -> %04o", cur, want),
+				})
+				return
+			}
+			if cerr := os.Chmod(path, want); cerr != nil {
+				actions = append(actions, doctorRepairAction{
+					Category: "permissions",
+					Target:   path,
+					Status:   "failed",
+					Detail:   fmt.Sprintf("chmod %04o failed: %s", want, ScrubError(cerr)),
+				})
+				return
+			}
+			actions = append(actions, doctorRepairAction{
+				Category: "permissions",
+				Target:   path,
+				Status:   "fixed",
+				Detail:   fmt.Sprintf("tightened mode %04o -> %04o", cur, want),
+			})
+		}
+
+		for _, dir := range []string{a.Paths.DataDir, a.Paths.AccountsDir, a.Paths.BackupsDir, a.Paths.SessionsDir} {
+			checkPerm(dir, config.PrivateDirMode(), true)
+		}
+		for _, f := range []string{a.Paths.EncryptionKey, a.Paths.ConfigFile, a.Paths.RegistryFile, a.Paths.UsageCache} {
+			checkPerm(f, config.PrivateFileMode(), false)
+		}
+		for _, tree := range []string{a.Paths.AccountsDir, a.Paths.BackupsDir} {
+			if _, serr := os.Lstat(tree); serr != nil {
+				continue
+			}
+			_ = filepath.WalkDir(tree, func(p string, d os.DirEntry, werr error) error {
+				if werr != nil {
+					return werr
+				}
+				if p == tree {
+					return nil
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				if d.IsDir() {
+					checkPerm(p, config.PrivateDirMode(), true)
+				} else if d.Type().IsRegular() {
+					checkPerm(p, config.PrivateFileMode(), false)
+				}
+				return nil
+			})
+		}
+		for _, p := range ps {
+			if fp, ok := p.(provider.DoctorFixProvider); ok {
+				for _, t := range fp.DoctorPermissionTargets() {
+					checkPerm(t.Path, t.Mode, t.IsDir)
+				}
+			}
+		}
+	}
+
+	// (b) Clean verified stale lock files and proper-lockfile directories.
+	seenLocks := make(map[string]bool)
+	cleanLock := func(cand staleLockCandidate) {
+		if cand.path == "" || seenLocks[cand.path] {
+			return
+		}
+		seenLocks[cand.path] = true
+		info, lerr := os.Lstat(cand.path)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+			return
+		}
+		if cand.isDir {
+			if !info.IsDir() {
+				return
+			}
+			age := time.Since(info.ModTime()).Round(time.Second)
+			if age <= cand.staleAfter {
+				return
+			}
+			sub, rerr := os.ReadDir(cand.path)
+			if rerr != nil || len(sub) > 0 {
+				return
+			}
+			if dryRun {
+				actions = append(actions, doctorRepairAction{
+					Category: "locks",
+					Target:   cand.path,
+					Status:   "dry-run",
+					Detail:   fmt.Sprintf("would remove stale lock dir (age %s > %s)", age, cand.staleAfter),
+				})
+				return
+			}
+			var removed bool
+			if strings.HasSuffix(cand.path, ".takeover") {
+				removed = os.Remove(cand.path) == nil
+			} else {
+				removed = lock.RemoveStaleProperLock(cand.path, cand.staleAfter)
+			}
+			if removed {
+				actions = append(actions, doctorRepairAction{
+					Category: "locks",
+					Target:   cand.path,
+					Status:   "fixed",
+					Detail:   fmt.Sprintf("removed stale lock dir (age %s > %s)", age, cand.staleAfter),
+				})
+			} else {
+				actions = append(actions, doctorRepairAction{
+					Category: "locks",
+					Target:   cand.path,
+					Status:   "failed",
+					Detail:   "stale lock dir could not be removed cleanly",
+				})
+			}
+			return
+		}
+		if !info.Mode().IsRegular() {
+			return
+		}
+		removed, serr := lock.TryRemoveStaleFileLock(cand.path, cand.staleAfter, dryRun)
+		if serr != nil {
+			actions = append(actions, doctorRepairAction{
+				Category: "locks",
+				Target:   cand.path,
+				Status:   "failed",
+				Detail:   ScrubError(serr),
+			})
+			return
+		}
+		if !removed {
+			return
+		}
+		age := time.Since(info.ModTime()).Round(time.Second)
+		if dryRun {
+			actions = append(actions, doctorRepairAction{
+				Category: "locks",
+				Target:   cand.path,
+				Status:   "dry-run",
+				Detail:   fmt.Sprintf("would remove stale unlocked lock file (age %s > %s)", age, cand.staleAfter),
+			})
+		} else {
+			actions = append(actions, doctorRepairAction{
+				Category: "locks",
+				Target:   cand.path,
+				Status:   "fixed",
+				Detail:   fmt.Sprintf("removed stale unlocked lock file (age %s > %s)", age, cand.staleAfter),
+			})
+		}
+	}
+
+	for _, vl := range a.findStaleVaultLocks() {
+		cleanLock(vl)
+	}
+	for _, p := range ps {
+		if fp, ok := p.(provider.DoctorFixProvider); ok {
+			for _, lt := range fp.DoctorLockTargets() {
+				cleanLock(staleLockCandidate{
+					path:       lt.Path,
+					staleAfter: lt.StaleAfter,
+					isDir:      lt.IsDir,
+				})
+			}
+		}
+	}
+
+	// (c) Recover pending crash journals safely via RecoverJournal.
+	if a.Vault != nil {
+		if journals, jerr := a.Vault.PendingJournals(); jerr == nil {
+			for _, j := range journals {
+				if provFilter != "" && !strings.EqualFold(j.Provider, provFilter) {
+					continue
+				}
+				p, perr := a.providerByName(j.Provider)
+				if perr != nil {
+					actions = append(actions, doctorRepairAction{
+						Category: "journal",
+						Target:   j.Provider,
+						Status:   "failed",
+						Detail:   ScrubError(perr),
+					})
+					continue
+				}
+				if dryRun {
+					actions = append(actions, doctorRepairAction{
+						Category: "journal",
+						Target:   j.Provider,
+						Status:   "dry-run",
+						Detail:   fmt.Sprintf("would recover pending switch journal (phase=%s, target=%s)", j.Phase, j.TargetID),
+					})
+					continue
+				}
+				if rerr := p.RecoverJournal(ctx, j); rerr != nil {
+					actions = append(actions, doctorRepairAction{
+						Category: "journal",
+						Target:   j.Provider,
+						Status:   "failed",
+						Detail:   ScrubError(rerr),
+					})
+					continue
+				}
+				actions = append(actions, doctorRepairAction{
+					Category: "journal",
+					Target:   j.Provider,
+					Status:   "fixed",
+					Detail:   fmt.Sprintf("recovered pending switch journal (target=%s)", j.TargetID),
+				})
+			}
+		}
+	}
+
+	// (d) Adopt unregistered live CLI accounts cleanly.
+	if a.Vault != nil {
+		for _, p := range ps {
+			reg, rerr := a.Vault.LoadRegistry()
+			if rerr != nil {
+				continue
+			}
+			live, lerr := p.InspectLive(ctx, reg.AccountsForProvider(p.Name()))
+			if lerr != nil || !live.Found || live.Wiped || live.KeyringFileDrift || live.MatchedID != "" {
+				continue
+			}
+			desc := live.Email
+			if desc == "" {
+				desc = live.Source
+			}
+			if dryRun {
+				actions = append(actions, doctorRepairAction{
+					Category: "adopt",
+					Target:   p.Name(),
+					Status:   "dry-run",
+					Detail:   fmt.Sprintf("would adopt unregistered live account (%s)", desc),
+				})
+				continue
+			}
+			rec, cerr := p.CaptureLive(ctx, "")
+			if cerr != nil {
+				actions = append(actions, doctorRepairAction{
+					Category: "adopt",
+					Target:   p.Name(),
+					Status:   "failed",
+					Detail:   ScrubError(cerr),
+				})
+				continue
+			}
+			actions = append(actions, doctorRepairAction{
+				Category: "adopt",
+				Target:   p.Name(),
+				Status:   "fixed",
+				Detail:   fmt.Sprintf("adopted live account %s (%s)", accountDisplayName(rec.Alias, rec.Email, rec.ID), rec.ID),
+			})
+		}
+	}
+
+	// (e) Clear provably false quarantine when live credentials are healthy and reconciled.
+	if a.Vault != nil {
+		for _, p := range ps {
+			reg, rerr := a.Vault.LoadRegistry()
+			if rerr != nil {
+				continue
+			}
+			accts := reg.AccountsForProvider(p.Name())
+			live, lerr := p.InspectLive(ctx, accts)
+			if lerr != nil || !live.Found || live.Wiped || live.KeyringFileDrift || live.MatchedID == "" {
+				continue
+			}
+			rec, ok := reg.FindAccount(p.Name(), live.MatchedID)
+			if !ok || !rec.Quarantined {
+				continue
+			}
+			targetDesc := fmt.Sprintf("%s/%s", p.Name(), accountDisplayName(rec.Alias, rec.Email, rec.ID))
+			if dryRun {
+				actions = append(actions, doctorRepairAction{
+					Category: "quarantine",
+					Target:   targetDesc,
+					Status:   "dry-run",
+					Detail:   "would clear false quarantine after verifying healthy live credentials",
+				})
+				continue
+			}
+			if fp, hasFix := p.(provider.DoctorFixProvider); hasFix {
+				healed, herr := fp.ReconcileQuarantinedLive(ctx, rec.ID)
+				if herr != nil {
+					actions = append(actions, doctorRepairAction{
+						Category: "quarantine",
+						Target:   targetDesc,
+						Status:   "failed",
+						Detail:   ScrubError(herr),
+					})
+					continue
+				}
+				if healed {
+					actions = append(actions, doctorRepairAction{
+						Category: "quarantine",
+						Target:   targetDesc,
+						Status:   "fixed",
+						Detail:   "reconciled healthy live credentials and cleared false quarantine",
+					})
+				}
+				continue
+			}
+			h, herr := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+			if herr != nil {
+				actions = append(actions, doctorRepairAction{
+					Category: "quarantine",
+					Target:   targetDesc,
+					Status:   "failed",
+					Detail:   ScrubError(herr),
+				})
+				continue
+			}
+			curReg, lerr2 := a.Vault.LoadRegistry()
+			if lerr2 == nil {
+				if curRec, found := curReg.FindAccount(p.Name(), rec.ID); found && curRec.Quarantined {
+					curRec.Quarantined = false
+					curRec.QuarantineMsg = ""
+					curRec.QuarantineAt = nil
+					curReg.UpsertAccount(curRec)
+					if serr := a.Vault.SaveRegistry(curReg); serr != nil {
+						actions = append(actions, doctorRepairAction{
+							Category: "quarantine",
+							Target:   targetDesc,
+							Status:   "failed",
+							Detail:   ScrubError(serr),
+						})
+					} else {
+						actions = append(actions, doctorRepairAction{
+							Category: "quarantine",
+							Target:   targetDesc,
+							Status:   "fixed",
+							Detail:   "cleared false quarantine for healthy live account",
+						})
+					}
+				}
+			}
+			_ = h.Unlock()
+		}
+	}
+
+	return actions
 }
 
 func (a *App) renderDoctorChecks(checks []provider.DoctorCheck, useColor bool) {
@@ -336,6 +824,8 @@ func (a *App) renderDoctorChecks(checks []provider.DoctorCheck, useColor bool) {
 func (a *App) cmdDoctor(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("doctor")
 	provFlag := fs.String("provider", "", "limit provider checks to claude, agy, or codex")
+	fixFlag := fs.Bool("fix", false, "safely repair deterministic local issues (permissions, stale locks, journals, live adoption, false quarantine)")
+	dryRunFlag := fs.Bool("dry-run", false, "preview --fix repairs without modifying files or state")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
@@ -346,40 +836,323 @@ func (a *App) cmdDoctor(ctx context.Context, g GlobalFlags, args []string) int {
 	g.NoColor = *noColor
 	g.Color = *forceColor
 
-	checks := a.collectDoctorChecks(ctx, *provFlag)
-	okCount, warnCount, failCount := 0, 0, 0
-	for _, c := range checks {
-		switch c.Status {
-		case "ok":
-			okCount++
-		case "warn":
-			warnCount++
-		case "fail":
-			failCount++
+	fixMode := *fixFlag || *dryRunFlag
+	if !fixMode {
+		checks := a.collectDoctorChecks(ctx, *provFlag)
+		summary := summarizeDoctorChecks(checks)
+
+		if g.JSON {
+			rc := writeJSON(a.Stdout, map[string]any{
+				"ok":      summary.Fail == 0,
+				"summary": summary,
+				"checks":  checks,
+			})
+			if summary.Fail > 0 {
+				return 1
+			}
+			return rc
+		}
+
+		a.renderDoctorChecks(checks, a.useColor(g))
+		_, _ = fmt.Fprintf(a.Stdout, "\nSummary: %d ok, %d warn, %d fail\n", summary.OK, summary.Warn, summary.Fail)
+		if summary.Fail > 0 {
+			return 1
+		}
+		return 0
+	}
+
+	beforeChecks := a.collectDoctorChecksWithOptions(ctx, *provFlag, true)
+	beforeSum := summarizeDoctorChecks(beforeChecks)
+	repairs := a.runDoctorRepairs(ctx, *provFlag, *dryRunFlag)
+
+	afterChecks := beforeChecks
+	if !*dryRunFlag {
+		afterChecks = a.collectDoctorChecksWithOptions(ctx, *provFlag, true)
+	}
+	afterSum := summarizeDoctorChecks(afterChecks)
+
+	fixedCount, dryCount, failedRepairs := 0, 0, 0
+	for _, r := range repairs {
+		switch r.Status {
+		case "fixed":
+			fixedCount++
+		case "dry-run":
+			dryCount++
+		case "failed":
+			failedRepairs++
 		}
 	}
+	ok := afterSum.Fail == 0 && failedRepairs == 0
 
 	if g.JSON {
 		rc := writeJSON(a.Stdout, map[string]any{
-			"ok":      failCount == 0,
-			"summary": map[string]int{"ok": okCount, "warn": warnCount, "fail": failCount},
-			"checks":  checks,
+			"ok":      ok,
+			"fix":     true,
+			"dry_run": *dryRunFlag,
+			"before":  beforeSum,
+			"after":   afterSum,
+			"summary": afterSum,
+			"repairs": repairs,
+			"checks":  afterChecks,
 		})
-		if failCount > 0 {
+		if !ok {
 			return 1
 		}
 		return rc
 	}
 
-	a.renderDoctorChecks(checks, a.useColor(g))
-	_, _ = fmt.Fprintf(a.Stdout, "\nSummary: %d ok, %d warn, %d fail\n", okCount, warnCount, failCount)
-	if failCount > 0 {
+	pal := makePalette(a.useColor(g))
+	if *dryRunFlag {
+		_, _ = fmt.Fprintf(a.Stdout, "%sRepairs (dry-run):%s\n", pal.bold, pal.reset)
+	} else {
+		_, _ = fmt.Fprintf(a.Stdout, "%sRepairs:%s\n", pal.bold, pal.reset)
+	}
+	if len(repairs) == 0 {
+		_, _ = fmt.Fprintf(a.Stdout, "  %sNo repairable local issues found.%s\n", pal.dim, pal.reset)
+	} else {
+		for _, r := range repairs {
+			col := pal.green
+			switch r.Status {
+			case "dry-run":
+				col = pal.cyan
+			case "failed":
+				col = pal.red
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "  %s[%-7s]%s %-12s %s: %s\n", col, r.Status, pal.reset, r.Category, r.Target, ScrubSecrets(r.Detail))
+		}
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "\n%sHealth checks:%s\n", pal.bold, pal.reset)
+	a.renderDoctorChecks(afterChecks, a.useColor(g))
+	_, _ = fmt.Fprintf(a.Stdout, "\nBefore: %d ok, %d warn, %d fail\n", beforeSum.OK, beforeSum.Warn, beforeSum.Fail)
+	if *dryRunFlag {
+		_, _ = fmt.Fprintf(a.Stdout, "After:  %d ok, %d warn, %d fail (%d repair(s) planned)\n", afterSum.OK, afterSum.Warn, afterSum.Fail, dryCount)
+	} else {
+		_, _ = fmt.Fprintf(a.Stdout, "After:  %d ok, %d warn, %d fail (%d fixed, %d failed)\n", afterSum.OK, afterSum.Warn, afterSum.Fail, fixedCount, failedRepairs)
+	}
+	if !ok {
 		return 1
 	}
 	return 0
 }
 
-func (a *App) cmdConfig(g GlobalFlags, args []string) int {
+func configKeyList() []string {
+	return []string{
+		"auto_reload",
+		"default_provider",
+		"default_strategy",
+		"storage_mode",
+		"agy_desktop_sync",
+		"warn_pct",
+		"usage_freshness_sec",
+		"encrypt_snapshots",
+		"no_color",
+		"no_update_check",
+		"share_history_on_run",
+		"rotate_threshold_pct",
+		"min_backup_quota_pct",
+		"backup_retention",
+	}
+}
+
+func canonicalConfigKey(raw string) (string, error) {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	k = strings.ReplaceAll(k, "-", "_")
+	switch k {
+	case "auto_reload":
+		return "auto_reload", nil
+	case "default_provider":
+		return "default_provider", nil
+	case "default_strategy":
+		return "default_strategy", nil
+	case "storage_mode", "agy_storage_mode":
+		return "storage_mode", nil
+	case "agy_desktop_sync":
+		return "agy_desktop_sync", nil
+	case "warn_pct":
+		return "warn_pct", nil
+	case "usage_freshness_sec":
+		return "usage_freshness_sec", nil
+	case "encrypt_snapshots":
+		return "encrypt_snapshots", nil
+	case "no_color":
+		return "no_color", nil
+	case "no_update_check":
+		return "no_update_check", nil
+	case "share_history_on_run":
+		return "share_history_on_run", nil
+	case "rotate_threshold_pct", "rotate_threshold":
+		return "rotate_threshold_pct", nil
+	case "min_backup_quota_pct", "min_backup_quota":
+		return "min_backup_quota_pct", nil
+	case "backup_retention":
+		return "backup_retention", nil
+	default:
+		return "", fmt.Errorf("unknown config key %q (valid keys: %s)", raw, strings.Join(configKeyList(), ", "))
+	}
+}
+
+func getConfigValue(s config.Settings, key string) (any, string) {
+	switch key {
+	case "auto_reload":
+		return s.AutoReload, strconv.FormatBool(s.AutoReload)
+	case "default_provider":
+		return s.DefaultProvider, s.DefaultProvider
+	case "default_strategy":
+		return s.DefaultStrategy, s.DefaultStrategy
+	case "storage_mode":
+		return s.AgyStorageMode, s.AgyStorageMode
+	case "agy_desktop_sync":
+		return s.AgyDesktopSync, strconv.FormatBool(s.AgyDesktopSync)
+	case "warn_pct":
+		return s.WarnPct, strconv.Itoa(s.WarnPct)
+	case "usage_freshness_sec":
+		return s.UsageFreshnessSec, strconv.Itoa(s.UsageFreshnessSec)
+	case "encrypt_snapshots":
+		return s.EncryptSnapshots, strconv.FormatBool(s.EncryptSnapshots)
+	case "no_color":
+		return s.NoColor, strconv.FormatBool(s.NoColor)
+	case "no_update_check":
+		return s.NoUpdateCheck, strconv.FormatBool(s.NoUpdateCheck)
+	case "share_history_on_run":
+		return s.ShareHistoryOnRun, strconv.FormatBool(s.ShareHistoryOnRun)
+	case "rotate_threshold_pct":
+		return s.RotateThreshold, strconv.Itoa(s.RotateThreshold)
+	case "min_backup_quota_pct":
+		return s.MinBackupQuota, strconv.Itoa(s.MinBackupQuota)
+	case "backup_retention":
+		return s.BackupRetention, strconv.Itoa(s.BackupRetention)
+	default:
+		return nil, ""
+	}
+}
+
+func parseConfigBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q (expected true or false)", raw)
+	}
+}
+
+func applyConfigValue(s *config.Settings, key, rawVal string) error {
+	val := strings.TrimSpace(rawVal)
+	switch key {
+	case "auto_reload":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.AutoReload = b
+	case "default_provider":
+		v := strings.ToLower(val)
+		switch v {
+		case "", "none", "unset":
+			s.DefaultProvider = ""
+		case "claude", "agy", "codex":
+			s.DefaultProvider = v
+		default:
+			return fmt.Errorf("invalid default_provider %q (expected claude, agy, codex, or none)", rawVal)
+		}
+	case "default_strategy":
+		v := strings.ToLower(val)
+		switch v {
+		case "", "none", "unset":
+			s.DefaultStrategy = ""
+		case "most-headroom", "weekly-first", "5h-first", "priority-weekly-first":
+			s.DefaultStrategy = v
+		default:
+			return fmt.Errorf("invalid default_strategy %q (expected most-headroom, weekly-first, 5h-first, priority-weekly-first, or none)", rawVal)
+		}
+	case "storage_mode":
+		v := strings.ToLower(val)
+		switch v {
+		case "auto", "file", "keyring":
+			s.AgyStorageMode = v
+		default:
+			return fmt.Errorf("invalid storage_mode %q (expected auto, file, or keyring)", rawVal)
+		}
+	case "agy_desktop_sync":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.AgyDesktopSync = b
+	case "warn_pct":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 || n > 100 {
+			return fmt.Errorf("invalid warn_pct %q (expected integer 0..100; 0 uses default 15)", rawVal)
+		}
+		s.WarnPct = n
+	case "usage_freshness_sec":
+		n, err := strconv.Atoi(val)
+		if err != nil || (n != 0 && (n < 60 || n > 86400)) {
+			return fmt.Errorf("invalid usage_freshness_sec %q (expected 0 for provider defaults or 60..86400)", rawVal)
+		}
+		s.UsageFreshnessSec = n
+	case "encrypt_snapshots":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.EncryptSnapshots = b
+	case "no_color":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.NoColor = b
+	case "no_update_check":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.NoUpdateCheck = b
+	case "share_history_on_run":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.ShareHistoryOnRun = b
+	case "rotate_threshold_pct":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 || n > 99 {
+			return fmt.Errorf("invalid rotate_threshold_pct %q (expected integer 1..99)", rawVal)
+		}
+		s.RotateThreshold = n
+	case "min_backup_quota_pct":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 || n > 100 {
+			return fmt.Errorf("invalid min_backup_quota_pct %q (expected integer 1..100)", rawVal)
+		}
+		s.MinBackupQuota = n
+	case "backup_retention":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 1 || n > 100 {
+			return fmt.Errorf("invalid backup_retention %q (expected integer 1..100)", rawVal)
+		}
+		s.BackupRetention = n
+	default:
+		return fmt.Errorf("unknown config key %q", key)
+	}
+	return nil
+}
+
+func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub := strings.ToLower(strings.TrimSpace(args[0]))
+		switch sub {
+		case "get":
+			return a.cmdConfigGet(g, args[1:])
+		case "set":
+			return a.cmdConfigSet(ctx, g, args[1:])
+		default:
+			return a.fail(g, 2, fmt.Errorf("unknown config subcommand %q (expected get or set)", args[0]))
+		}
+	}
+
 	fs := a.newFlagSet("config")
 	initCfg := fs.Bool("init", false, "write starter config.json if missing")
 	force := fs.Bool("force", false, "overwrite existing config.json when used with --init")
@@ -426,13 +1199,113 @@ func (a *App) cmdConfig(g GlobalFlags, args []string) int {
 	} else if exists {
 		status = "present"
 	}
+	strategyLabel := settings.DefaultStrategy
+	if strategyLabel == "" {
+		strategyLabel = "most-headroom (default)"
+	}
+	warnLabel := "15% (default)"
+	if settings.WarnPct > 0 {
+		warnLabel = fmt.Sprintf("%d%%", settings.WarnPct)
+	}
+	freshnessLabel := "provider defaults"
+	if settings.UsageFreshnessSec > 0 {
+		freshnessLabel = fmt.Sprintf("%ds", settings.UsageFreshnessSec)
+	}
 	_, _ = fmt.Fprintf(a.Stdout, "Config file:      %s (%s)\n", a.Paths.ConfigFile, status)
 	_, _ = fmt.Fprintf(a.Stdout, "Data directory:   %s\n", a.Paths.DataDir)
 	_, _ = fmt.Fprintf(a.Stdout, "Encrypt vault:    %v\n", settings.EncryptSnapshots)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy storage mode: %s\n", settings.AgyStorageMode)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy desktop sync: %v\n", settings.AgyDesktopSync)
 	_, _ = fmt.Fprintf(a.Stdout, "Auto reload:      %v\n", settings.AutoReload)
+	_, _ = fmt.Fprintf(a.Stdout, "Default strategy: %s\n", strategyLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "Warn threshold:   %s\n", warnLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "Usage freshness:  %s\n", freshnessLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Rotate threshold: %d%% (min backup: %d%%)\n", settings.RotateThreshold, settings.MinBackupQuota)
+	return 0
+}
+
+func (a *App) cmdConfigGet(g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("config get")
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	if fs.NArg() != 1 {
+		return a.fail(g, 2, errors.New("usage: subhop config get <key> [--json]"))
+	}
+	key, err := canonicalConfigKey(fs.Arg(0))
+	if err != nil {
+		return a.fail(g, 2, err)
+	}
+	settings, err := config.LoadSettings(a.Paths.ConfigFile)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	typedVal, strVal := getConfigValue(settings, key)
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":    true,
+			"key":   key,
+			"value": typedVal,
+			"path":  a.Paths.ConfigFile,
+		})
+	}
+	_, _ = fmt.Fprintln(a.Stdout, strVal)
+	return 0
+}
+
+func (a *App) cmdConfigSet(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("config set")
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	if fs.NArg() != 2 {
+		return a.fail(g, 2, errors.New("usage: subhop config set <key> <value> [--json]"))
+	}
+	key, err := canonicalConfigKey(fs.Arg(0))
+	if err != nil {
+		return a.fail(g, 2, err)
+	}
+	rawVal := fs.Arg(1)
+
+	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	defer func() { _ = h.Unlock() }()
+
+	stored, err := config.LoadSettingsStored(a.Paths.ConfigFile)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	if err := applyConfigValue(&stored, key, rawVal); err != nil {
+		return a.fail(g, 2, err)
+	}
+	if err := config.SaveSettings(a.Paths.ConfigFile, stored); err != nil {
+		return a.fail(g, 1, err)
+	}
+	if reloaded, lerr := config.LoadSettings(a.Paths.ConfigFile); lerr == nil {
+		a.Settings = reloaded
+	} else {
+		a.Settings = stored.Normalize()
+	}
+
+	typedVal, strVal := getConfigValue(stored, key)
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":       true,
+			"key":      key,
+			"value":    typedVal,
+			"path":     a.Paths.ConfigFile,
+			"settings": stored,
+		})
+	}
+	if !g.Quiet {
+		_, _ = fmt.Fprintf(a.Stdout, "Set %s = %s\n", key, strVal)
+	}
 	return 0
 }
 

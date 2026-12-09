@@ -1331,10 +1331,50 @@ func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (stor
 	}, nil
 }
 
-// Doctor performs strictly read-only health checks across Claude Code paths,
-// permissions, symlinks, locks, pending journals/refresh intents, keychain drift,
-// and token/refresh-token expiry. Never leaks secret material.
+// Doctor runs diagnostics for Claude Code state, permissions, symlinks, locks,
+// pending journals/refresh intents, keychain drift, and token/refresh-token expiry.
+// Never leaks secret material.
 func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {
+	return p.doctor(ctx, reg, true)
+}
+
+// DoctorReadOnly runs the same diagnostics as Doctor without mutating vault state.
+func (p *Provider) DoctorReadOnly(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {
+	return p.doctor(ctx, reg, false)
+}
+
+// DoctorPermissionTargets exposes Claude local credential/config files for `doctor --fix`.
+func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
+	cp := p.claudePaths()
+	return []provider.DoctorPermissionTarget{
+		{Path: cp.CredentialsFile, Mode: 0o600},
+		{Path: cp.GlobalConfig, Mode: 0o600},
+	}
+}
+
+// DoctorLockTargets exposes Claude proper-lockfile dirs and .takeover dirs for `doctor --fix`.
+func (p *Provider) DoctorLockTargets() []provider.DoctorLockTarget {
+	cp := p.claudePaths()
+	oauthLock := lock.ClaudeOAuthRefreshLockDir(cp.ConfigHome)
+	legacyLock := lock.ClaudeLegacyCredLockDir(cp.ConfigHome)
+	cfgLock := lock.ClaudeGlobalConfigLockDir(cp.GlobalConfig)
+	return []provider.DoctorLockTarget{
+		{Path: oauthLock, StaleAfter: lock.ClaudeCredentialsStaleness, IsDir: true},
+		{Path: oauthLock + ".takeover", StaleAfter: lock.TakeoverStaleness, IsDir: true},
+		{Path: legacyLock, StaleAfter: lock.ClaudeCredentialsStaleness, IsDir: true},
+		{Path: legacyLock + ".takeover", StaleAfter: lock.TakeoverStaleness, IsDir: true},
+		{Path: cfgLock, StaleAfter: lock.ClaudeConfigStaleness, IsDir: true},
+		{Path: cfgLock + ".takeover", StaleAfter: lock.TakeoverStaleness, IsDir: true},
+	}
+}
+
+// ReconcileQuarantinedLive reconciles a healthy live credential for a falsely quarantined account.
+func (p *Provider) ReconcileQuarantinedLive(ctx context.Context, accountID string) (bool, error) {
+	_, healed := p.reconcileLiveForAccount(ctx, accountID)
+	return healed, nil
+}
+
+func (p *Provider) doctor(ctx context.Context, reg *store.Registry, autoHeal bool) []provider.DoctorCheck {
 	cp := p.claudePaths()
 	checks := make([]provider.DoctorCheck, 0, 8)
 
@@ -1450,7 +1490,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 	var accounts []store.AccountRecord
 	if reg != nil {
 		accounts = reg.AccountsForProvider(ProviderName)
-		if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() {
+		if autoHeal && liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() {
 			matchedID := matchAccountID(live, accounts)
 			if matchedID != "" {
 				if rec, ok := reg.FindAccount(ProviderName, matchedID); ok && rec.Quarantined {

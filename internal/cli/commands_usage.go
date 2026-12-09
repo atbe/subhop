@@ -21,6 +21,17 @@ const (
 // IP to avoid burst-triggered HTTP 429s when multiple Claude accounts are saved.
 var claudeFetchStagger = 300 * time.Millisecond
 
+func (a *App) freshnessForProvider(provName string) time.Duration {
+	base := freshnessForProvider(provName)
+	if a != nil && a.Settings.UsageFreshnessSec > 0 {
+		custom := time.Duration(a.Settings.UsageFreshnessSec) * time.Second
+		if custom > base {
+			return custom
+		}
+	}
+	return base
+}
+
 func freshnessForProvider(provName string) time.Duration {
 	switch provName {
 	case "claude":
@@ -70,7 +81,7 @@ func (a *App) loadQuotas(
 		if activeID == "" {
 			activeID = reg.Providers[p.Name()].ActiveID
 		}
-		floor := freshnessForProvider(p.Name())
+		floor := a.freshnessForProvider(p.Name())
 		keys := make([]string, 0, len(accts))
 		for _, acct := range accts {
 			k := provider.CacheKey(acct.Provider, acct.ID)
@@ -83,12 +94,10 @@ func (a *App) loadQuotas(
 				floor:    floor,
 			})
 		}
-		if opts.ForceRefresh {
-			needsProgress = true
-		} else if opts.AutoFetch {
+		if opts.AutoFetch || opts.ForceRefresh {
 			if a.Cache == nil {
 				needsProgress = true
-			} else if nf, err := a.Cache.NeedsFetch(ctx, keys, floor, false); err == nil && nf {
+			} else if nf, err := a.Cache.NeedsFetch(ctx, keys, floor, opts.ForceRefresh); err == nil && nf {
 				needsProgress = true
 			}
 		}
@@ -120,7 +129,7 @@ func (a *App) loadQuotas(
 		return quotas, warnings
 	}
 
-	showIndicator := opts.ShowProgress && needsProgress && a.IsTTY()
+	showIndicator := opts.ShowProgress && needsProgress && a.stderrIsTTY()
 	if showIndicator {
 		_, _ = fmt.Fprint(a.Stderr, "Fetching live quotas...")
 		defer func() {

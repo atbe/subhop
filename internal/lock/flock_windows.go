@@ -4,6 +4,7 @@ package lock
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -89,4 +90,48 @@ func AcquireFile(ctx context.Context, path string, timeout time.Duration) (Handl
 			return nil, err
 		}
 	}
+}
+
+// TryRemoveStaleFileLock verifies that path is a regular, unlocked lock file older
+// than staleAfter. When dryRun is true it only reports eligibility without deleting.
+func TryRemoveStaleFileLock(path string, staleAfter time.Duration, dryRun bool) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() || time.Since(info.ModTime()) <= staleAfter {
+		return false, nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var ol syscall.Overlapped
+	r1, _, _ := procLockFileEx.Call(
+		f.Fd(),
+		uintptr(lockfileExclusiveLock|lockfileFailImmediately),
+		0,
+		1,
+		0,
+		uintptr(unsafe.Pointer(&ol)),
+	)
+	if r1 == 0 {
+		_ = f.Close()
+		return false, nil
+	}
+	_, _, _ = procUnlockFileEx.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+	_ = f.Close()
+	if dryRun {
+		return true, nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
 }

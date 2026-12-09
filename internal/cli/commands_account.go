@@ -292,6 +292,15 @@ func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *stor
 		InitialFetch:  initialFetch,
 		ProbePanes:    a.probePaneSummary,
 		ReloadPanes:   a.reloadIdleAgyPanesInline,
+		ResolveBest: func(bctx context.Context, provName string, curSlots []provider.Slot) (provider.Slot, string, error) {
+			return a.tuiResolveBestSlot(bctx, provName, curSlots)
+		},
+		OnAlias: func(actx context.Context, slot provider.Slot, newAlias string) (string, []provider.Slot, error) {
+			return a.tuiUpdateAlias(actx, pickerProviders, slot, newAlias)
+		},
+		OnToggleDisabled: func(dctx context.Context, slot provider.Slot) (string, []provider.Slot, error) {
+			return a.tuiToggleDisabled(dctx, pickerProviders, slot)
+		},
 		Refresh: func(rctx context.Context) ([]provider.Slot, error) {
 			latestReg, rerr := a.Vault.LoadRegistry()
 			if rerr != nil {
@@ -307,6 +316,130 @@ func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *stor
 	})
 }
 
+func (a *App) tuiResolveBestSlot(ctx context.Context, provName string, curSlots []provider.Slot) (provider.Slot, string, error) {
+	p, err := a.providerByName(provName)
+	if err != nil {
+		return provider.Slot{}, "", err
+	}
+	latestReg, err := a.Vault.LoadRegistry()
+	if err != nil {
+		return provider.Slot{}, "", err
+	}
+	needFetch := false
+	for _, s := range curSlots {
+		if strings.EqualFold(s.Record.Provider, p.Name()) && (s.Quota == nil || s.Quota.Source == "loading") {
+			needFetch = true
+			break
+		}
+	}
+	slots := curSlots
+	liveByProv := make(map[string]provider.LiveIdentity, 1)
+	if needFetch || len(slots) == 0 {
+		slots, liveByProv, _ = a.buildSlotsWithOptions(ctx, latestReg, []provider.Provider{p}, true, quotaFetchOptions{
+			AutoFetch:    true,
+			ForceRefresh: false,
+			ShowProgress: false,
+		})
+	} else {
+		if live, lerr := p.InspectLive(ctx, latestReg.AccountsForProvider(p.Name())); lerr == nil {
+			liveByProv[p.Name()] = live
+		}
+	}
+	bestRes := a.rankProviderSlots(p.Name(), latestReg, slots, liveByProv, rank.Options{
+		Strategy: a.defaultRankStrategy(),
+		MinPct:   rank.DefaultMinPct,
+	})
+	if !bestRes.Found || bestRes.Best == nil {
+		return provider.Slot{}, fmt.Sprintf("%s: %s", p.Name(), bestRes.Reason), nil
+	}
+	for _, s := range slots {
+		if s.Record.Provider == p.Name() && s.Record.ID == bestRes.Best.Record.ID {
+			return s, "", nil
+		}
+	}
+	return provider.Slot{Record: bestRes.Best.Record, Active: bestRes.Best.Active}, "", nil
+}
+
+func (a *App) tuiUpdateAlias(ctx context.Context, ps []provider.Provider, slot provider.Slot, newAlias string) (string, []provider.Slot, error) {
+	newAlias = strings.TrimSpace(newAlias)
+	if newAlias == "-" {
+		return "", nil, errors.New("alias '-' is reserved for switching to previous account")
+	}
+	if newAlias != "" {
+		if err := a.Vault.ValidateID(newAlias); err != nil {
+			return "", nil, fmt.Errorf("invalid alias %q (use letters, digits, '-' or '_')", newAlias)
+		}
+	}
+
+	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = h.Unlock() }()
+
+	reg, err := a.Vault.LoadRegistry()
+	if err != nil {
+		return "", nil, err
+	}
+	rec, ok := reg.FindAccount(slot.Record.Provider, slot.Record.ID)
+	if !ok {
+		return "", nil, fmt.Errorf("account %s/%s not found", slot.Record.Provider, slot.Record.ID)
+	}
+	if newAlias != "" {
+		for _, other := range reg.AccountsForProvider(rec.Provider) {
+			if other.ID != rec.ID && strings.EqualFold(other.Alias, newAlias) {
+				return "", nil, fmt.Errorf("alias %q is already assigned to %s/%s", newAlias, other.Provider, other.ID)
+			}
+		}
+	}
+	rec.Alias = newAlias
+	reg.UpsertAccount(rec)
+	if err := a.Vault.SaveRegistry(reg); err != nil {
+		return "", nil, err
+	}
+	updated, _, _ := a.buildSlotsWithOptions(ctx, reg, ps, true, quotaFetchOptions{
+		AutoFetch:    false,
+		ForceRefresh: false,
+		ShowProgress: false,
+	})
+	if newAlias == "" {
+		return fmt.Sprintf("Cleared alias for %s/%s", rec.Provider, accountDisplayName("", rec.Email, rec.ID)), updated, nil
+	}
+	return fmt.Sprintf("Alias updated: %s/%s -> %s", rec.Provider, rec.ID, newAlias), updated, nil
+}
+
+func (a *App) tuiToggleDisabled(ctx context.Context, ps []provider.Provider, slot provider.Slot) (string, []provider.Slot, error) {
+	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = h.Unlock() }()
+
+	reg, err := a.Vault.LoadRegistry()
+	if err != nil {
+		return "", nil, err
+	}
+	rec, ok := reg.FindAccount(slot.Record.Provider, slot.Record.ID)
+	if !ok {
+		return "", nil, fmt.Errorf("account %s/%s not found", slot.Record.Provider, slot.Record.ID)
+	}
+	rec.Disabled = !rec.Disabled
+	reg.UpsertAccount(rec)
+	if err := a.Vault.SaveRegistry(reg); err != nil {
+		return "", nil, err
+	}
+	updated, _, _ := a.buildSlotsWithOptions(ctx, reg, ps, true, quotaFetchOptions{
+		AutoFetch:    false,
+		ForceRefresh: false,
+		ShowProgress: false,
+	})
+	label := accountDisplayName(rec.Alias, rec.Email, rec.ID)
+	if rec.Disabled {
+		return fmt.Sprintf("Disabled %s/%s", rec.Provider, label), updated, nil
+	}
+	return fmt.Sprintf("Enabled %s/%s", rec.Provider, label), updated, nil
+}
+
 func (a *App) needsAnyQuotaFetch(ctx context.Context, ps []provider.Provider, reg *store.Registry) bool {
 	if a.Cache == nil {
 		return len(reg.Accounts) > 0
@@ -320,7 +453,7 @@ func (a *App) needsAnyQuotaFetch(ctx context.Context, ps []provider.Provider, re
 		for _, acct := range accts {
 			keys = append(keys, provider.CacheKey(acct.Provider, acct.ID))
 		}
-		if nf, err := a.Cache.NeedsFetch(ctx, keys, freshnessForProvider(p.Name()), false); err == nil && nf {
+		if nf, err := a.Cache.NeedsFetch(ctx, keys, a.freshnessForProvider(p.Name()), false); err == nil && nf {
 			return true
 		}
 	}
@@ -514,7 +647,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("use")
 	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
 	bestFlag := fs.Bool("best", false, "select and switch to the best healthy account")
-	strategyFlag := fs.String("strategy", string(rank.StrategyMostHeadroom), "with --best, ranking strategy (most-headroom|weekly-first|5h-first)")
+	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first)")
 	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
 	dryRun := fs.Bool("dry-run", false, "preview switch without mutating live credentials")
@@ -728,7 +861,7 @@ func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 		acct:     rec,
 		key:      provider.CacheKey(rec.Provider, rec.ID),
 		isActive: true,
-		floor:    freshnessForProvider(rec.Provider),
+		floor:    a.freshnessForProvider(rec.Provider),
 	}, false); snap != nil {
 		quotaSnap = snap
 	}

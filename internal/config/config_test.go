@@ -131,9 +131,26 @@ func TestExpandTildeAndDefaultDataDir(t *testing.T) {
 		t.Fatal("defaultDataDir without XDG returned empty")
 	}
 	// Invalid values normalize to defaults.
-	bad := Settings{DefaultProvider: "invalid", AgyStorageMode: "bogus", RotateThreshold: 200, MinBackupQuota: -5, BackupRetention: 0}.Normalize()
-	if bad.DefaultProvider != "" || bad.AgyStorageMode != "auto" || bad.RotateThreshold != 10 || bad.MinBackupQuota != 25 || bad.BackupRetention != 5 {
+	bad := Settings{
+		DefaultProvider:   "invalid",
+		DefaultStrategy:   "bogus",
+		WarnPct:           150,
+		UsageFreshnessSec: -10,
+		AgyStorageMode:    "bogus",
+		RotateThreshold:   200,
+		MinBackupQuota:    -5,
+		BackupRetention:   0,
+	}.Normalize()
+	if bad.DefaultProvider != "" || bad.DefaultStrategy != "" || bad.WarnPct != 0 || bad.UsageFreshnessSec != 0 || bad.AgyStorageMode != "auto" || bad.RotateThreshold != 10 || bad.MinBackupQuota != 25 || bad.BackupRetention != 5 {
 		t.Fatalf("Normalize did not fix invalid fields: %+v", bad)
+	}
+	good := Settings{
+		DefaultStrategy:   "weekly-first",
+		WarnPct:           20,
+		UsageFreshnessSec: 300,
+	}.NormalizeStored()
+	if good.DefaultStrategy != "weekly-first" || good.WarnPct != 20 || good.UsageFreshnessSec != 300 {
+		t.Fatalf("NormalizeStored dropped valid fields: %+v", good)
 	}
 	// Corrupted settings JSON returns error.
 	badFile := filepath.Join(t.TempDir(), "bad.json")

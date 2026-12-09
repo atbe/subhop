@@ -1183,6 +1183,73 @@ func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (stor
 	}, nil
 }
 
+// DoctorPermissionTargets exposes Antigravity local token file for `doctor --fix`.
+func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
+	return []provider.DoctorPermissionTarget{
+		{Path: p.agyPaths.CLITokenFile, Mode: 0o600},
+	}
+}
+
+// DoctorLockTargets exposes Antigravity local locks for `doctor --fix`.
+func (p *Provider) DoctorLockTargets() []provider.DoctorLockTarget {
+	return nil
+}
+
+// ReconcileQuarantinedLive reconciles healthy live agy credentials and clears false quarantine.
+func (p *Provider) ReconcileQuarantinedLive(ctx context.Context, accountID string) (bool, error) {
+	liveTF, _, drift, found, err := p.readLiveRaw(ctx)
+	if err != nil || !found || drift || liveTF.IsWiped() {
+		return false, nil
+	}
+	if liveTF.IsExpired(p.clock()) && strings.TrimSpace(liveTF.Token.RefreshToken) == "" {
+		return false, nil
+	}
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return false, err
+	}
+	if matchAccountID(liveTF, reg.Accounts) != accountID {
+		return false, nil
+	}
+	rec, ok := reg.FindAccount("agy", accountID)
+	if !ok || !rec.Quarantined {
+		return false, nil
+	}
+	p.reconcileLiveForActive(ctx, accountID)
+	after, err := p.vault.LoadRegistry()
+	if err != nil {
+		return false, err
+	}
+	if updated, ok := after.FindAccount("agy", accountID); ok && !updated.Quarantined {
+		return true, nil
+	}
+
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+	}()
+	curReg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return false, err
+	}
+	curRec, ok := curReg.FindAccount("agy", accountID)
+	if !ok || !curRec.Quarantined {
+		return false, nil
+	}
+	curRec.Quarantined = false
+	curRec.QuarantineMsg = ""
+	curRec.QuarantineAt = nil
+	curReg.UpsertAccount(curRec)
+	if err := p.vault.SaveRegistry(curReg); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Doctor runs read-only health checks for Antigravity state, permissions, drift, and processes.
 func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {
 	var checks []provider.DoctorCheck

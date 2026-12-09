@@ -157,7 +157,7 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 				ShowProgress: false,
 			})
 			bestRes := a.rankProviderSlots(p.Name(), latestReg, slots, liveByProv, rank.Options{
-				Strategy: rank.StrategyMostHeadroom,
+				Strategy: a.defaultRankStrategy(),
 				MinPct:   rank.DefaultMinPct,
 			})
 			if !bestRes.Found || bestRes.Best == nil {
@@ -186,6 +186,12 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 				toLabel = name
 			}
 			return fmt.Sprintf("Switched %s to best: %s (%.0f%%)", p.Name(), toLabel, *bestRes.Best.RemainingPct), slots, nil
+		},
+		OnAlias: func(actx context.Context, slot provider.Slot, newAlias string) (string, []provider.Slot, error) {
+			return a.tuiUpdateAlias(actx, watchProviders, slot, newAlias)
+		},
+		OnToggleDisabled: func(dctx context.Context, slot provider.Slot) (string, []provider.Slot, error) {
+			return a.tuiToggleDisabled(dctx, watchProviders, slot)
 		},
 		ProbePanes:  a.probePaneSummary,
 		ReloadPanes: a.reloadIdleAgyPanesInline,
