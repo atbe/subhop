@@ -243,7 +243,7 @@ Account Commands:
   login          Run an isolated login flow for a new account
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
   alias          Set or update a short alias for a saved account
-  run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR)
+  run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR or Agy anti-clobber profile)
 
 Quota & Rotation Commands:
   usage          Show normalized remaining %% and reset countdowns (--refresh for live fetch)

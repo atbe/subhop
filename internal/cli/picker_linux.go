@@ -83,7 +83,7 @@ type linuxWinsize struct {
 	Ypixel uint16
 }
 
-func platformTerminalWidth(fd uintptr) int {
+func platformTerminalSize(fd uintptr) (int, int) {
 	var ws linuxWinsize
 	if _, _, errno := syscall.Syscall(
 		syscall.SYS_IOCTL,
@@ -91,7 +91,7 @@ func platformTerminalWidth(fd uintptr) int {
 		uintptr(syscall.TIOCGWINSZ),
 		uintptr(unsafe.Pointer(&ws)),
 	); errno == 0 && ws.Col > 0 {
-		return int(ws.Col)
+		return int(ws.Col), int(ws.Row)
 	}
-	return 0
+	return 0, 0
 }

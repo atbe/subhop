@@ -450,12 +450,14 @@ func TestDoctorAndDesktopGuardAndJournalRecoveryReconcile(t *testing.T) {
 		t.Fatalf("RebuildAccountFromSnapshot = %+v err=%v", rebuilt, err)
 	}
 
-	// SupportsRun returns false cleanly.
-	if p.SupportsRun() {
-		t.Fatal("agy should report SupportsRun() == false")
+	// SupportsRun returns true now that agy supports isolated anti-clobber sessions.
+	if !p.SupportsRun() {
+		t.Fatal("agy should report SupportsRun() == true")
 	}
+	// Missing agy binary fails cleanly with actionable error.
+	p.agyBin = filepath.Join(t.TempDir(), "nonexistent-agy-bin")
 	if _, err := p.RunIsolated(ctx, recA, nil, false); err == nil {
-		t.Fatal("expected unsupported error from agy RunIsolated")
+		t.Fatal("expected error from agy RunIsolated when agy binary is absent")
 	}
 }
 
@@ -846,5 +848,39 @@ func TestSwitchRollbackRestoresMirrorsSettingsInstallIDAndRetainsJournalOnRestor
 	}
 	if pending, err := p.vault.PendingJournalFor("agy"); err != nil || pending != nil {
 		t.Fatalf("expected journal cleared after successful retry, got %+v err=%v", pending, err)
+	}
+}
+
+func TestParseQuotaSummaryGroupsDisplayNameAndBucketID(t *testing.T) {
+	raw := []byte(`{
+		"groups": [
+			{
+				"displayName": "Gemini Models",
+				"buckets": [
+					{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.45, "resetTime": "2026-12-15T23:48:23Z"},
+					{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.88, "resetTime": "2026-12-09T04:48:23Z"}
+				]
+			},
+			{
+				"displayName": "Claude and GPT models",
+				"buckets": [
+					{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.62},
+					{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.10}
+				]
+			}
+		]
+	}`)
+	buckets, err := parseQuotaSummaryGroups(raw)
+	if err != nil {
+		t.Fatalf("parseQuotaSummaryGroups: %v", err)
+	}
+	if len(buckets) != 4 {
+		t.Fatalf("expected 4 buckets, got %d", len(buckets))
+	}
+	if buckets[0].ID != "gemini-weekly" || buckets[0].Group != "Gemini Models" || buckets[0].RemainingPct != 45.0 {
+		t.Fatalf("unexpected bucket[0]: %+v", buckets[0])
+	}
+	if buckets[2].ID != "3p-weekly" || buckets[2].Group != "Claude and GPT models" || buckets[2].RemainingPct != 62.0 {
+		t.Fatalf("unexpected bucket[2]: %+v", buckets[2])
 	}
 }

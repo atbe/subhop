@@ -57,8 +57,12 @@ subhop use claude -
 # 4. Auto-rotate to the highest-headroom account when a bucket runs low
 subhop rotate --provider agy --family gemini --dry-run
 
-# 5. Run a second Claude Code session in parallel without touching your global login
-subhop run --provider claude work -- -p "Review this diff"
+# 5. Run isolated sessions in parallel (Claude CLAUDE_CONFIG_DIR or Agy anti-clobber profile + handoff)
+subhop run claude work -- -p "Review this diff"
+subhop run agy -- --help
+
+# 6. Log in to a new account and activate it immediately via commit-barrier switch
+subhop login --provider claude --alias personal --activate
 ```
 
 Inside the interactive TUI (`subhop` or `subhop use`):
@@ -78,7 +82,7 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 - **Lock-ordered atomic swaps**: Cooperates with Claude Code's native `proper-lockfile` lock triad, classifies outgoing credentials before saving (never overwriting a healthy backup with a wiped or foreign session), writes via `temp + fsync + rename`, and journals every live surface for automatic rollback.
 - **Live quota across both providers**: Reports **% remaining** uniformly (inverting Claude's `% used` at the boundary), shows both **Gemini** and **Claude/GPT (3p)** `5h` + `7d` buckets for Antigravity and `5h` + `7d` + model-scoped buckets for Claude, and prints both relative countdowns and exact local reset timestamps (`resets in 2h 41m (Dec 8 18:10 PST)`).
 - **Single-use refresh protection**: Records a durable refresh intent before consuming a single-use grant and reconciles rollback generations (`max(backupGen, journalGen)`) so recovery never reinstalls a spent token.
-- **Preserves non-auth state**: Keeps `mcpOAuth`, `.claude.json` projects and MCP servers, and non-GCP `agy` settings untouched on every switch.
+- **Zero-restart Claude hot-swap & anti-clobber Agy sessions**: Commits `.credentials.json` first and `~/.claude.json` second with strictly advancing mtime + `profileFetchedAt` so running `claude` sessions adopt the new account automatically on their next check. For `agy`, `subhop run agy` isolates each account in `<DataDir>/sessions/agy-profiles/<id>/` (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), preventing background token refreshes from clobbering another active account and supporting generation-aware `--follow-active` / `--resume` handoff.
 - **Encrypted vault, zero hardcoded secrets**: Encrypts snapshots at rest with `AES-256-GCM` (`subhop-enc:v1:`, `0700`/`0600`), anchors reads with Go 1.24 `os.Root` (`O_NOFOLLOW`), discovers Antigravity OAuth client metadata from your local `agy` binary at runtime, and isolates per-account HTTP/TLS transports.
 
 ---
@@ -92,10 +96,10 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `list` (`ls`) | Grouped account view across providers with live quota headroom (`--provider`, `--no-usage`, `--json`) |
 | `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--dry-run`, `--sync-desktop`) |
 | `add` | Adopt the currently logged-in `claude` or `agy` account into the vault (`--provider`, `--alias`) |
-| `login` | Run isolated login for a new account (`claude auth login` or `agy` consumer / `--gcp` PayGo) |
+| `login` | Run isolated login for a new account (`--activate` commits & switches immediately) |
 | `usage` | Show normalized remaining % and local reset times (`--refresh` to bypass cache floor) |
 | `rotate` | Switch to the highest-headroom eligible account (`--provider`, `--family gemini\|3p`, `--dry-run`) |
-| `run` | Launch an isolated parallel Claude session via `CLAUDE_CONFIG_DIR` (`subhop run claude <target> -- [args...]`) |
+| `run` | Launch an isolated parallel `claude` or `agy` session (`--follow-active`, `--cross-account-resume`, `--resume <id>`) |
 | `alias` / `remove` (`rm`) | Manage aliases or remove saved vault slots (`--yes` required in non-TTY) |
 | `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--passphrase-file` / `--passphrase-stdin` / env) |
 | `backup` / `restore` / `rebuild` | Manage vault backups, reconstruct `registry.json`, or recover crash journals |

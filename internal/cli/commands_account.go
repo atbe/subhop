@@ -380,14 +380,25 @@ func (a *App) executeSwitch(ctx context.Context, g GlobalFlags, rec store.Accoun
 			_, _ = fmt.Fprintf(a.Stdout, "%s already active: %s\n", res.Provider, toLabel)
 		case res.FromDesc != "":
 			_, _ = fmt.Fprintf(a.Stdout, "Switched %s: %s -> %s\n", res.Provider, res.FromDesc, toLabel)
+			a.printSwitchAdoptionNote(res.Provider)
 		default:
 			_, _ = fmt.Fprintf(a.Stdout, "Switched %s -> %s\n", res.Provider, toLabel)
+			a.printSwitchAdoptionNote(res.Provider)
 		}
 	}
 	for _, w := range res.Warnings {
 		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
 	}
 	return 0
+}
+
+func (a *App) printSwitchAdoptionNote(prov string) {
+	switch strings.ToLower(strings.TrimSpace(prov)) {
+	case "claude":
+		_, _ = fmt.Fprintln(a.Stdout, "credentials committed (running claude sessions adopt automatically on next check)")
+	case "agy":
+		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; use 'subhop run agy' for managed handoff)")
+	}
 }
 
 func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
@@ -570,17 +581,42 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) int {
 		ProjectID: strings.TrimSpace(*projectFlag),
 		Region:    strings.TrimSpace(*regionFlag),
 		NoBrowser: *noBrowser,
-		Activate:  *activate,
+		Activate:  false,
 		Alias:     strings.TrimSpace(*aliasFlag),
 	})
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+
+	var swRes *provider.SwitchResult
+	if *activate {
+		res, swErr := p.Switch(ctx, rec.ID, provider.SwitchOptions{
+			Target: a.defaultSwitchTarget(),
+		})
+		if swErr != nil {
+			return a.fail(g, 1, fmt.Errorf("logged in %s (%s) but activation failed: %w", rec.Provider, rec.ID, swErr))
+		}
+		swRes = &res
+	}
+
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{"ok": true, "account": rec})
+		out := map[string]any{"ok": true, "account": rec}
+		if swRes != nil {
+			out["activated"] = true
+			out["result"] = swRes
+		}
+		return writeJSON(a.Stdout, out)
 	}
 	if !g.Quiet {
 		_, _ = fmt.Fprintf(a.Stdout, "Logged in %s account: %s (id: %s)\n", rec.Provider, accountDisplayName(rec.Alias, rec.Email, rec.ID), rec.ID)
+		if swRes != nil {
+			a.printSwitchAdoptionNote(rec.Provider)
+		}
+	}
+	if swRes != nil {
+		for _, w := range swRes.Warnings {
+			_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
+		}
 	}
 	return 0
 }
@@ -755,27 +791,55 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	fs := a.newFlagSet("run")
-	provFlag := fs.String("provider", "claude", "provider supporting isolated sessions (claude)")
+	provFlag := fs.String("provider", "", "provider supporting isolated sessions (claude|agy)")
 	shareHist := fs.Bool("share-history", a.Settings.ShareHistoryOnRun, "share Claude history and project dirs")
-	if err := fs.Parse(reorderFlags(cliPart, map[string]bool{"provider": true})); err != nil {
+	followActive := fs.Bool("follow-active", false, "follow active account switches on clean exit (default when account omitted on agy)")
+	crossAccountResume := fs.Bool("cross-account-resume", false, "explicit opt-in to pass --resume <id> across distinct accounts on handoff")
+	resumeID := fs.String("resume", "", "explicit conversation ID to resume and track across managed handoffs")
+	if err := fs.Parse(reorderFlags(cliPart, map[string]bool{"provider": true, "resume": true})); err != nil {
 		return 2
 	}
 
 	provName := strings.ToLower(strings.TrimSpace(*provFlag))
 	pos := fs.Args()
 	var target string
+	follow := *followActive
 	switch len(pos) {
+	case 0:
+		if provName == "" {
+			return a.fail(g, 2, errors.New("usage: subhop run [provider] [target] [--follow-active] [--cross-account-resume] [--resume <id>] -- [args...]"))
+		}
+		if provName == "agy" {
+			follow = true
+		} else {
+			return a.fail(g, 2, errors.New("usage: subhop run [provider] <target> -- [args...]"))
+		}
 	case 1:
-		target = pos[0]
+		if provName == "" && a.isProviderName(pos[0]) {
+			provName = strings.ToLower(pos[0])
+			if provName == "agy" {
+				follow = true
+			} else {
+				return a.fail(g, 2, fmt.Errorf("account target required for provider %q", provName))
+			}
+		} else {
+			if provName == "" {
+				provName = "claude"
+			}
+			target = pos[0]
+		}
 	case 2:
+		if provName != "" {
+			return a.fail(g, 2, errors.New("unexpected extra positional argument when --provider is already set"))
+		}
 		if a.isProviderName(pos[0]) {
 			provName = strings.ToLower(pos[0])
 			target = pos[1]
 		} else {
-			return a.fail(g, 2, errors.New("usage: subhop run [--provider claude] <target> -- [args...]"))
+			return a.fail(g, 2, errors.New("usage: subhop run [provider] [target] -- [args...]"))
 		}
 	default:
-		return a.fail(g, 2, errors.New("usage: subhop run [--provider claude] <target> -- [args...]"))
+		return a.fail(g, 2, errors.New("usage: subhop run [provider] [target] -- [args...]"))
 	}
 
 	p, err := a.providerByName(provName)
@@ -789,12 +853,46 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
-	rec, err := a.resolveAccount(reg, p.Name(), target)
-	if err != nil {
-		return a.fail(g, 1, err)
+
+	var rec store.AccountRecord
+	if target == "" {
+		activeID := reg.Providers[p.Name()].ActiveID
+		if activeID == "" {
+			if live, lerr := p.InspectLive(ctx, reg.AccountsForProvider(p.Name())); lerr == nil && live.MatchedID != "" {
+				activeID = live.MatchedID
+			}
+		}
+		if activeID == "" {
+			accts := reg.AccountsForProvider(p.Name())
+			if len(accts) == 0 {
+				return a.fail(g, 1, fmt.Errorf("no saved accounts for %s (run 'subhop init' or 'subhop add --provider %s')", p.Name(), p.Name()))
+			}
+			activeID = accts[0].ID
+		}
+		foundRec, ok := reg.FindAccount(p.Name(), activeID)
+		if !ok {
+			return a.fail(g, 1, fmt.Errorf("active %s account %q not found in registry", p.Name(), activeID))
+		}
+		rec = foundRec
+	} else {
+		rec, err = a.resolveAccount(reg, p.Name(), target)
+		if err != nil {
+			return a.fail(g, 1, err)
+		}
 	}
 
-	exitCode, err := p.RunIsolated(ctx, rec, childArgs, *shareHist)
+	var exitCode int
+	if mr, ok := p.(provider.ManagedRunner); ok {
+		exitCode, err = mr.Run(ctx, rec, provider.RunOptions{
+			Args:               childArgs,
+			ShareHistory:       *shareHist,
+			FollowActive:       follow,
+			CrossAccountResume: *crossAccountResume,
+			ResumeID:           strings.TrimSpace(*resumeID),
+		})
+	} else {
+		exitCode, err = p.RunIsolated(ctx, rec, childArgs, *shareHist)
+	}
 	if err != nil {
 		if exitCode == 0 {
 			exitCode = 1

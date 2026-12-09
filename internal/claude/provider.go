@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
@@ -470,9 +472,11 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		res.FromDesc = accountDesc(*outgoingRec)
 	}
 
-	// Benign idempotent no-op when target is already live, clean, and without drift.
-	if live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift {
-		if live.Fingerprint == targetFP {
+	// Benign idempotent no-op when target is already live, clean, without drift,
+	// and both credentials and oauthAccount metadata match (unless --force).
+	if !opts.Force && live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift {
+		metadataMatches := oauthAccountsMatch(live.Account, live.RawAccount, targetSnap)
+		if live.Fingerprint == targetFP && metadataMatches {
 			if !opts.DryRun && reg.Providers[ProviderName].ActiveID != targetID {
 				reg.SetActive(ProviderName, targetID)
 				_ = p.vault.SaveRegistry(reg)
@@ -487,7 +491,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			if !opts.DryRun {
 				oldFP := targetSnap.Fingerprint()
 				targetSnap.ClaudeAiOAuth = live.RawOAuth
-				if len(bytes.TrimSpace(live.RawAccount)) > 0 {
+				if len(bytes.TrimSpace(live.RawAccount)) > 0 && metadataMatches {
 					targetSnap.OAuthAccount = live.RawAccount
 				}
 				targetSnap.Generation++
@@ -499,11 +503,15 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 				targetRec.Fingerprint = live.Fingerprint
 				targetRec.Generation = targetSnap.Generation
 				reg.UpsertAccount(targetRec)
-				reg.SetActive(ProviderName, targetID)
-				_ = p.vault.SaveRegistry(reg)
+				if metadataMatches {
+					reg.SetActive(ProviderName, targetID)
+					_ = p.vault.SaveRegistry(reg)
+				}
 			}
-			res.Switched = false
-			return res, nil
+			if metadataMatches {
+				res.Switched = false
+				return res, nil
+			}
 		}
 	}
 
@@ -666,10 +674,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, redactSecrets(combined, secrets...)
 	}
 
-	// Update registry active/previous pointers and LastUsedAt, then commit journal.
+	// Update registry active/previous pointers, ActivationGen, and LastUsedAt, then commit journal.
 	targetRec.LastUsedAt = p.clock()
 	reg.UpsertAccount(targetRec)
-	reg.SetActive(ProviderName, targetRec.ID)
+	reg.Activate(ProviderName, targetRec.ID)
 	if err := p.vault.SaveRegistry(reg); err != nil {
 		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("save registry after switch: %w", err), secrets...)
 	}
@@ -681,6 +689,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	return res, nil
 }
 
+func (p *Provider) writeFileAtomicAdvance(path string, data []byte, perm os.FileMode, prevMtimeMs int64) error {
+	if p.writeFileAtomic != nil && reflect.ValueOf(p.writeFileAtomic).Pointer() != reflect.ValueOf(store.WriteFileAtomic).Pointer() {
+		return p.writeFileAtomic(path, data, perm)
+	}
+	_, err := store.WriteFileAtomicAdvanceMtime(path, data, perm, prevMtimeMs)
+	return err
+}
+
 func (p *Provider) applyLiveWrites(
 	ctx context.Context,
 	cp ClaudePaths,
@@ -688,7 +704,12 @@ func (p *Provider) applyLiveWrites(
 	targetSnap *Snapshot,
 	writeCredFile, writeKeychain bool,
 ) error {
+	// Commit-barrier write order for Claude Code native hot-swap:
+	// 1. Write credentials (.credentials.json and/or Keychain) FIRST with strictly advancing mtime.
+	// 2. Write ~/.claude.json LAST with bumped oauthAccount.profileFetchedAt and strictly advancing mtime
+	//    so running `claude` sibling-login watchers see fresh credentials immediately on wakeup.
 	if writeCredFile {
+		prevCredMtimeMs := store.FileMtimeMilli(cp.CredentialsFile)
 		baseDoc := live.RawFileBytes
 		if live.Corrupt {
 			baseDoc = nil
@@ -697,7 +718,7 @@ func (p *Provider) applyLiveWrites(
 		if err != nil {
 			return fmt.Errorf("merge credentials file: %w", err)
 		}
-		if err := p.writeFileAtomic(cp.CredentialsFile, mergedCred, 0o600); err != nil {
+		if err := p.writeFileAtomicAdvance(cp.CredentialsFile, mergedCred, 0o600, prevCredMtimeMs); err != nil {
 			return fmt.Errorf("write credentials file: %w", err)
 		}
 	}
@@ -716,12 +737,23 @@ func (p *Provider) applyLiveWrites(
 		}
 	}
 
+	prevCfgMtimeMs := store.FileMtimeMilli(cp.GlobalConfig)
+	prevLiveFetchedAt := extractProfileFetchedAt(live.RawAccount)
+	bumpedAccount, err := bumpOAuthAccountProfileFetchedAt(
+		targetSnap.OAuthAccount,
+		targetSnap,
+		p.clock().UnixMilli(),
+		prevLiveFetchedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("bump oauthAccount profileFetchedAt: %w", err)
+	}
 	baseCfg := live.RawConfigBytes
-	mergedCfg, err := mergeGlobalConfigPayload(baseCfg, targetSnap.OAuthAccount)
+	mergedCfg, err := mergeGlobalConfigPayload(baseCfg, bumpedAccount)
 	if err != nil {
 		return fmt.Errorf("merge global config: %w", err)
 	}
-	if err := p.writeFileAtomic(cp.GlobalConfig, mergedCfg, 0o600); err != nil {
+	if err := p.writeFileAtomicAdvance(cp.GlobalConfig, mergedCfg, 0o600, prevCfgMtimeMs); err != nil {
 		return fmt.Errorf("write global config: %w", err)
 	}
 	return nil
@@ -817,7 +849,9 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.Journ
 		}
 	}
 
+	// Restore credentials FIRST, then global config LAST to preserve the commit-barrier order.
 	var firstErr error
+	var cfgSurfaces []store.SurfaceJournal
 	for _, s := range entry.Surfaces {
 		var err error
 		switch s.Surface {
@@ -826,9 +860,14 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.Journ
 		case surfaceKeychain:
 			err = p.rollbackKeychainSurface(ctx, cp, s, newerSnap)
 		case surfaceConfig:
-			err = p.rollbackConfigSurface(s, newerSnap)
+			cfgSurfaces = append(cfgSurfaces, s)
 		}
 		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, s := range cfgSurfaces {
+		if err := p.rollbackConfigSurface(s, newerSnap); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -868,12 +907,14 @@ func (p *Provider) rollbackCredFileSurface(s store.SurfaceJournal, newerSnap *Sn
 	}
 
 	// Field-level merge into live file to preserve any mcpOAuth modified since backup.
+	prevMtimeMs := store.FileMtimeMilli(s.Path)
 	liveBytes, _, _ := readFileIfPresent(s.Path)
 	merged, err := mergeCredentialsPayload(liveBytes, desiredOAuth)
 	if err != nil {
 		return err
 	}
-	return store.WriteFileAtomic(s.Path, merged, 0o600)
+	_, err = store.WriteFileAtomicAdvanceMtime(s.Path, merged, 0o600, prevMtimeMs)
+	return err
 }
 
 func (p *Provider) rollbackKeychainSurface(ctx context.Context, cp ClaudePaths, s store.SurfaceJournal, newerSnap *Snapshot) error {
@@ -934,13 +975,25 @@ func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snap
 		desiredAcct = rawAcct
 	}
 
-	// Field-level merge into live global config to preserve unrelated keys.
+	// Field-level merge into live global config to preserve unrelated keys,
+	// bumping profileFetchedAt and advancing mtime so live Claude sessions re-adopt.
+	prevMtimeMs := store.FileMtimeMilli(s.Path)
 	liveBytes, _, _ := readFileIfPresent(s.Path)
+	var prevLiveFetchedAt int64
+	if _, liveRawAcct, parseErr := extractOAuthAccount(liveBytes); parseErr == nil {
+		prevLiveFetchedAt = extractProfileFetchedAt(liveRawAcct)
+	}
+	if len(bytes.TrimSpace(desiredAcct)) > 0 {
+		if bumped, bErr := bumpOAuthAccountProfileFetchedAt(desiredAcct, newerSnap, p.clock().UnixMilli(), prevLiveFetchedAt); bErr == nil {
+			desiredAcct = bumped
+		}
+	}
 	merged, err := mergeGlobalConfigPayload(liveBytes, desiredAcct)
 	if err != nil {
 		return err
 	}
-	return store.WriteFileAtomic(s.Path, merged, 0o600)
+	_, err = store.WriteFileAtomicAdvanceMtime(s.Path, merged, 0o600, prevMtimeMs)
+	return err
 }
 
 // RebuildAccountFromSnapshot reconstructs an AccountRecord from a decrypted
@@ -1123,7 +1176,15 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 		})
 	}
 
-	// 7. Refresh intents & quarantine status across registered accounts.
+	// 7. Invoking-shell env var conflicts that block Claude native live hot-swap.
+	checks = append(checks, p.checkHotSwapEnv())
+
+	// 8. Credential vs global-config oauthAccount parity.
+	if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() {
+		checks = append(checks, checkClaudeMetadataParity(live))
+	}
+
+	// 9. Refresh intents & quarantine status across registered accounts.
 	var accounts []store.AccountRecord
 	if reg != nil {
 		accounts = reg.AccountsForProvider(ProviderName)
@@ -1131,6 +1192,78 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 	checks = append(checks, p.checkRefreshIntentsAndExpiry(accounts)...)
 
 	return checks
+}
+
+func (p *Provider) checkHotSwapEnv() provider.DoctorCheck {
+	lookup := p.envLookup
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	var conflicts []string
+	for _, name := range []string{
+		"CLAUDE_CODE_OAUTH_TOKEN",
+		"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+		"ANTHROPIC_API_KEY",
+	} {
+		if v, ok := lookup(name); ok && strings.TrimSpace(v) != "" {
+			conflicts = append(conflicts, name)
+		}
+	}
+	if baseURL, ok := lookup("ANTHROPIC_BASE_URL"); ok && strings.TrimSpace(baseURL) != "" {
+		if !isFirstPartyAnthropicBaseURL(baseURL) {
+			conflicts = append(conflicts, "ANTHROPIC_BASE_URL")
+		}
+	}
+	if len(conflicts) > 0 {
+		return provider.DoctorCheck{
+			Name:        "claude.hotswap_env",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("invoking shell sets env var(s) that block or degrade native Claude live hot-swap: %s", strings.Join(conflicts, ", ")),
+			Remediation: "Unset those variables in your shell/profile so running Claude sessions adopt disk/Keychain switches automatically",
+		}
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.hotswap_env",
+		Status: "ok",
+		Detail: "no invoking-shell env vars blocking native Claude live hot-swap",
+	}
+}
+
+func isFirstPartyAnthropicBaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Host), ".")
+	return strings.EqualFold(u.Scheme, "https") && host == "api.anthropic.com"
+}
+
+func checkClaudeMetadataParity(live *LiveCredentials) provider.DoctorCheck {
+	oauthSub := strings.TrimSpace(live.OAuth.AccountUUID)
+	acctSub := strings.TrimSpace(live.Account.AccountUUID)
+	oauthOrg := strings.TrimSpace(live.OAuth.OrganizationUUID)
+	acctOrg := strings.TrimSpace(live.Account.OrganizationUUID)
+	if oauthSub != "" && acctSub != "" && oauthSub != acctSub {
+		return provider.DoctorCheck{
+			Name:        "claude.metadata_parity",
+			Status:      "warn",
+			Detail:      "claudeAiOauth accountUuid disagrees with ~/.claude.json oauthAccount.accountUuid",
+			Remediation: "Run `subhop use --provider claude <account> --force` to resynchronize credentials and global config",
+		}
+	}
+	if oauthOrg != "" && acctOrg != "" && oauthOrg != acctOrg {
+		return provider.DoctorCheck{
+			Name:        "claude.metadata_parity",
+			Status:      "warn",
+			Detail:      "claudeAiOauth organizationUuid disagrees with ~/.claude.json oauthAccount.organizationUuid",
+			Remediation: "Run `subhop use --provider claude <account> --force` to resynchronize credentials and global config",
+		}
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.metadata_parity",
+		Status: "ok",
+		Detail: "live claudeAiOauth and ~/.claude.json oauthAccount metadata agree",
+	}
 }
 
 func checkClaudePermissions(cp ClaudePaths) provider.DoctorCheck {

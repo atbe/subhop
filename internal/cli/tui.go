@@ -149,6 +149,7 @@ func renderTUIFrame(
 	p palette,
 	now time.Time,
 	termWidth int,
+	termHeight int,
 ) (string, int) {
 	visible := filterSlotsByProvider(slots, filters[filterIdx].key)
 	ruleWidth := termWidth
@@ -160,9 +161,7 @@ func renderTUIFrame(
 	}
 	rule := fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", ruleWidth), p.reset)
 
-	var lines []string
-
-	// Header with title, provider filter tabs, and account count.
+	var headerLines []string
 	var tabParts []string
 	for i, f := range filters {
 		if i == filterIdx {
@@ -184,68 +183,136 @@ func renderTUIFrame(
 		strings.Join(tabParts, " "),
 		p.dim, len(visible), acctWord, p.reset,
 	)
-	lines = append(lines, header, rule)
+	headerLines = append(headerLines, header, rule)
 
-	if len(visible) == 0 {
-		lines = append(lines, fmt.Sprintf("  %sNo accounts for %s (press Tab to switch filter)%s", p.dim, filters[filterIdx].label, p.reset))
+	var footerLines []string
+	footerLines = append(footerLines, rule)
+	if statusMsg != "" {
+		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
+	}
+	footerLines = append(footerLines, fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · r refresh · Tab filter · 1-9 jump · q/Esc cancel%s", p.dim, p.reset))
+
+	// Build each account block so we can window cleanly around cursor when terminal height is tight.
+	blocks := make([][]string, len(visible))
+	for i, s := range visible {
+		selected := i == cursor
+		pointer := " "
+		nameStyle := p.dim
+		if s.Active {
+			nameStyle = ""
+		}
+		if selected {
+			pointer = p.cyan + p.bold + "▸" + p.reset
+			nameStyle = p.bold
+		}
+		provTag := RenderProviderTag(s.Record.Provider, p)
+		provPad := ""
+		if len(s.Record.Provider) < 6 {
+			provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
+		}
+		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
+		planBadge := RenderPlanBadge(s.Record.Plan, s.Record.AuthMethod, p)
+
+		var badges []string
+		if planBadge != "" {
+			badges = append(badges, planBadge)
+		}
+		if s.Active {
+			badges = append(badges, p.green+"● active"+p.reset)
+		}
+		if s.Record.Quarantined {
+			badges = append(badges, p.red+"[quarantined]"+p.reset)
+		}
+		if s.Record.Disabled {
+			badges = append(badges, p.dim+"[disabled]"+p.reset)
+		}
+		row := fmt.Sprintf("%s %s%d.%s %s%s  %s%s%s",
+			pointer,
+			p.dim, i+1, p.reset,
+			provTag, provPad,
+			nameStyle, name, p.reset,
+		)
+		if len(badges) > 0 {
+			row += " " + strings.Join(badges, " ")
+		}
+		blk := make([]string, 0, 5)
+		blk = append(blk, row)
+		blk = append(blk, RenderQuotaLines(s.Record.Provider, s.Quota, p, now, "     ")...)
+		blocks[i] = blk
+	}
+
+	var bodyLines []string
+	if len(blocks) == 0 {
+		bodyLines = append(bodyLines, fmt.Sprintf("  %sNo accounts for %s (press Tab to switch filter)%s", p.dim, filters[filterIdx].label, p.reset))
 	} else {
-		for i, s := range visible {
-			selected := i == cursor
-			pointer := " "
-			nameStyle := p.dim
-			if s.Active {
-				nameStyle = ""
+		startIdx, endIdx := 0, len(blocks)
+		if termHeight > 0 {
+			chromeRows := physicalRows(headerLines, termWidth) + physicalRows(footerLines, termWidth)
+			budget := termHeight - chromeRows
+			if budget < 4 {
+				budget = 4
 			}
-			if selected {
-				pointer = p.cyan + p.bold + "▸" + p.reset
-				nameStyle = p.bold
+			totalBodyRows := 0
+			for i, b := range blocks {
+				totalBodyRows += physicalRows(b, termWidth)
+				if i < len(blocks)-1 {
+					totalBodyRows++
+				}
 			}
-			provTag := RenderProviderTag(s.Record.Provider, p)
-			provPad := ""
-			if len(s.Record.Provider) < 6 {
-				provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
+			if totalBodyRows > budget {
+				// Window around cursor, reserving up to 2 rows for top/bottom scroll hints.
+				winBudget := budget - 2
+				if winBudget < 2 {
+					winBudget = budget
+				}
+				cur := cursor
+				if cur < 0 || cur >= len(blocks) {
+					cur = 0
+				}
+				startIdx, endIdx = cur, cur+1
+				used := physicalRows(blocks[cur], termWidth)
+				for {
+					expanded := false
+					if endIdx < len(blocks) {
+						cost := physicalRows(blocks[endIdx], termWidth) + 1
+						if used+cost <= winBudget {
+							used += cost
+							endIdx++
+							expanded = true
+						}
+					}
+					if startIdx > 0 {
+						cost := physicalRows(blocks[startIdx-1], termWidth) + 1
+						if used+cost <= winBudget {
+							used += cost
+							startIdx--
+							expanded = true
+						}
+					}
+					if !expanded {
+						break
+					}
+				}
 			}
-			name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
-			planBadge := RenderPlanBadge(s.Record.Plan, s.Record.AuthMethod, p)
-
-			var badges []string
-			if planBadge != "" {
-				badges = append(badges, planBadge)
+		}
+		if startIdx > 0 {
+			bodyLines = append(bodyLines, fmt.Sprintf("  %s↑ %d more above%s", p.dim, startIdx, p.reset))
+		}
+		for i := startIdx; i < endIdx; i++ {
+			bodyLines = append(bodyLines, blocks[i]...)
+			if i < endIdx-1 {
+				bodyLines = append(bodyLines, "")
 			}
-			if s.Active {
-				badges = append(badges, p.green+"● active"+p.reset)
-			}
-			if s.Record.Quarantined {
-				badges = append(badges, p.red+"[quarantined]"+p.reset)
-			}
-			if s.Record.Disabled {
-				badges = append(badges, p.dim+"[disabled]"+p.reset)
-			}
-			row := fmt.Sprintf("%s %s%d.%s %s%s  %s%s%s",
-				pointer,
-				p.dim, i+1, p.reset,
-				provTag, provPad,
-				nameStyle, name, p.reset,
-			)
-			if len(badges) > 0 {
-				row += " " + strings.Join(badges, " ")
-			}
-			lines = append(lines, row)
-			qLines := RenderQuotaLines(s.Record.Provider, s.Quota, p, now, "     ")
-			lines = append(lines, qLines...)
-			if i < len(visible)-1 {
-				lines = append(lines, "")
-			}
+		}
+		if endIdx < len(blocks) {
+			bodyLines = append(bodyLines, fmt.Sprintf("  %s↓ %d more below%s", p.dim, len(blocks)-endIdx, p.reset))
 		}
 	}
 
-	lines = append(lines, rule)
-	if statusMsg != "" {
-		lines = append(lines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
-	}
-	footer := fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · r refresh · Tab filter · 1-9 jump · q/Esc cancel%s", p.dim, p.reset)
-	lines = append(lines, footer)
-
+	lines := make([]string, 0, len(headerLines)+len(bodyLines)+len(footerLines))
+	lines = append(lines, headerLines...)
+	lines = append(lines, bodyLines...)
+	lines = append(lines, footerLines...)
 	return strings.Join(lines, "\r\n"), physicalRows(lines, termWidth)
 }
 
@@ -294,7 +361,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	var restoreOnce sync.Once
 	restoreTerm := func() {
 		restoreOnce.Do(func() {
-			_, _ = fmt.Fprint(out, "\x1b[?25h")
+			_, _ = fmt.Fprint(out, "\x1b[?25h\x1b[?1049l")
 			restoreRaw()
 		})
 	}
@@ -343,9 +410,8 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	pal := makePalette(opts.UseColor)
 	var (
-		drawMu   sync.Mutex
-		closed   bool
-		lastRows int
+		drawMu sync.Mutex
+		closed bool
 	)
 
 	drawLocked := func(msg string) {
@@ -353,31 +419,20 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			return
 		}
 		var sb strings.Builder
-		if lastRows > 1 {
-			fmt.Fprintf(&sb, "\r\x1b[%dA\x1b[J", lastRows-1)
-		} else if lastRows == 1 {
-			sb.WriteString("\r\x1b[J")
-		}
-		tw := terminalWidth(out)
-		frame, rows := renderTUIFrame(slots, filters, filterIdx, cursor, msg, pal, nowFn().UTC(), tw)
+		sb.WriteString("\x1b[H\x1b[J")
+		tw, th := terminalSize(out, in)
+		frame, _ := renderTUIFrame(slots, filters, filterIdx, cursor, msg, pal, nowFn().UTC(), tw, th)
 		sb.WriteString(frame)
 		_, _ = io.WriteString(out, sb.String())
-		lastRows = rows
 	}
 	clearAndCloseLocked := func() {
 		if closed {
 			return
 		}
-		if lastRows > 1 {
-			_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", lastRows-1)
-		} else if lastRows == 1 {
-			_, _ = fmt.Fprint(out, "\r\x1b[J")
-		}
-		lastRows = 0
 		closed = true
 	}
 
-	_, _ = fmt.Fprint(out, "\x1b[?25l")
+	_, _ = fmt.Fprint(out, "\x1b[?1049h\x1b[?25l")
 	drawMu.Lock()
 	drawLocked(statusMsg)
 	drawMu.Unlock()

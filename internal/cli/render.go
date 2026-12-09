@@ -260,18 +260,29 @@ func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) s
 	}
 }
 
-func terminalWidth(out io.Writer) int {
+func terminalSize(out io.Writer, in io.Reader) (int, int) {
 	if f, ok := out.(*os.File); ok {
-		if w := platformTerminalWidth(f.Fd()); w > 0 {
-			return w
+		if w, h := platformTerminalSize(f.Fd()); w > 0 {
+			return w, h
 		}
 	}
+	if f, ok := in.(*os.File); ok {
+		if w, h := platformTerminalSize(f.Fd()); w > 0 {
+			return w, h
+		}
+	}
+	w, h := 80, 0
 	if cols := strings.TrimSpace(os.Getenv("COLUMNS")); cols != "" {
-		if w, err := strconv.Atoi(cols); err == nil && w > 0 {
-			return w
+		if parsed, err := strconv.Atoi(cols); err == nil && parsed > 0 {
+			w = parsed
 		}
 	}
-	return 80
+	if rows := strings.TrimSpace(os.Getenv("LINES")); rows != "" {
+		if parsed, err := strconv.Atoi(rows); err == nil && parsed > 0 {
+			h = parsed
+		}
+	}
+	return w, h
 }
 
 // visibleWidth computes the visible terminal columns of s, ignoring ANSI CSI sequences.

@@ -97,6 +97,7 @@ type OAuthAccount struct {
 	BillingType      string `json:"billingType,omitempty"`
 	DisplayName      string `json:"displayName,omitempty"`
 	HasExtraUsage    *bool  `json:"hasExtraUsageEnabled,omitempty"`
+	ProfileFetchedAt int64  `json:"profileFetchedAt,omitempty"`
 }
 
 // Snapshot is the authoritative per-account payload persisted inside Vault.
@@ -375,7 +376,129 @@ func mergeGlobalConfigPayload(existingDoc []byte, newAccount json.RawMessage) ([
 	return append(encoded, '\n'), nil
 }
 
-// patchOAuthJSON merges updated token fields into an existing claudeAiOauth JSON
+// extractProfileFetchedAt reads the numeric profileFetchedAt field from raw
+// oauthAccount JSON, returning 0 if missing or non-numeric.
+func extractProfileFetchedAt(raw json.RawMessage) int64 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return 0
+	}
+	var m map[string]any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil {
+		return 0
+	}
+	v, ok := m["profileFetchedAt"]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i
+		}
+		if f, err := n.Float64(); err == nil {
+			return int64(f)
+		}
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	}
+	return 0
+}
+
+// bumpOAuthAccountProfileFetchedAt sets numeric profileFetchedAt to
+// max(nowMs, prevLiveFetchedAt+1, targetFetchedAt+1) while preserving all other
+// fields in targetRaw so Claude Code's sibling-login watcher always observes a
+// fresh watch key (accountUuid|profileFetchedAt) on every real activation.
+func bumpOAuthAccountProfileFetchedAt(targetRaw json.RawMessage, fallbackSnap *Snapshot, nowMs, prevLiveFetchedAt int64) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(targetRaw)
+	targetFetchedAt := extractProfileFetchedAt(trimmed)
+	nextTS := nowMs
+	if prevLiveFetchedAt+1 > nextTS {
+		nextTS = prevLiveFetchedAt + 1
+	}
+	if targetFetchedAt+1 > nextTS {
+		nextTS = targetFetchedAt + 1
+	}
+	if nextTS <= 0 {
+		nextTS = 1
+	}
+
+	m := make(map[string]any)
+	if len(trimmed) > 0 && string(trimmed) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&m); err != nil {
+			return nil, fmt.Errorf("decode oauthAccount: %w", err)
+		}
+	} else if fallbackSnap == nil || (strings.TrimSpace(fallbackSnap.Subject) == "" && strings.TrimSpace(fallbackSnap.Email) == "" && strings.TrimSpace(fallbackSnap.OrgID) == "") {
+		return targetRaw, nil
+	}
+
+	if fallbackSnap != nil {
+		if _, ok := m["accountUuid"]; !ok && strings.TrimSpace(fallbackSnap.Subject) != "" {
+			m["accountUuid"] = strings.TrimSpace(fallbackSnap.Subject)
+		}
+		if _, ok := m["emailAddress"]; !ok && strings.TrimSpace(fallbackSnap.Email) != "" {
+			m["emailAddress"] = strings.TrimSpace(fallbackSnap.Email)
+		}
+		if _, ok := m["organizationUuid"]; !ok && strings.TrimSpace(fallbackSnap.OrgID) != "" {
+			m["organizationUuid"] = strings.TrimSpace(fallbackSnap.OrgID)
+		}
+	}
+	m["profileFetchedAt"] = nextTS
+
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("encode oauthAccount: %w", err)
+	}
+	return encoded, nil
+}
+
+// oauthAccountsMatch reports whether live ~/.claude.json oauthAccount metadata
+// agrees with targetSnap's identity fields (accountUuid, organizationUuid,
+// emailAddress). Used to prevent the no-op fast path from skipping metadata
+// repair when credentials match but ~/.claude.json drifted.
+func oauthAccountsMatch(liveAcct OAuthAccount, liveRaw json.RawMessage, targetSnap *Snapshot) bool {
+	if targetSnap == nil {
+		return true
+	}
+	targetEmpty := len(bytes.TrimSpace(targetSnap.OAuthAccount)) == 0 || string(bytes.TrimSpace(targetSnap.OAuthAccount)) == "null"
+	liveEmpty := len(bytes.TrimSpace(liveRaw)) == 0 || string(bytes.TrimSpace(liveRaw)) == "null"
+
+	var wantSub, wantOrg, wantEmail string
+	if !targetEmpty {
+		targetAcct := targetSnap.ParseAccount()
+		wantSub = strings.TrimSpace(targetAcct.AccountUUID)
+		wantOrg = strings.TrimSpace(targetAcct.OrganizationUUID)
+		wantEmail = strings.TrimSpace(targetAcct.EmailAddress)
+	} else {
+		wantSub = strings.TrimSpace(targetSnap.Subject)
+		wantOrg = strings.TrimSpace(targetSnap.OrgID)
+		wantEmail = strings.TrimSpace(targetSnap.Email)
+	}
+
+	if wantSub == "" && wantOrg == "" && wantEmail == "" {
+		return true
+	}
+	if liveEmpty {
+		return false
+	}
+	if wantSub != "" && strings.TrimSpace(liveAcct.AccountUUID) != wantSub {
+		return false
+	}
+	if wantOrg != "" && strings.TrimSpace(liveAcct.OrganizationUUID) != wantOrg {
+		return false
+	}
+	if wantEmail != "" && !strings.EqualFold(strings.TrimSpace(liveAcct.EmailAddress), wantEmail) {
+		return false
+	}
+	return true
+}
+
 // object while preserving any unknown fields Claude Code may store there.
 func patchOAuthJSON(existing json.RawMessage, update func(m map[string]any)) (json.RawMessage, error) {
 	m := make(map[string]any)

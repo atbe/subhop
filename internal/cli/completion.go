@@ -148,7 +148,7 @@ _subhop_completions() {
   case "${cmd}" in
     use|switch|remove|rm|alias|run)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --dry-run --force --yes --sync-desktop --close-desktop --relaunch --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --dry-run --force --yes --sync-desktop --close-desktop --relaunch --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
         local prov=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then

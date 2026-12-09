@@ -51,10 +51,12 @@ type AccountRecord struct {
 	LastUsedAt    time.Time  `json:"last_used_at"`
 }
 
-// ProviderState tracks active (hint-only) and previous account IDs per provider.
+// ProviderState tracks active (hint-only), previous account IDs, and monotonic
+// activation generation per provider.
 type ProviderState struct {
-	ActiveID   string `json:"active_id,omitempty"`
-	PreviousID string `json:"previous_id,omitempty"`
+	ActiveID      string `json:"active_id,omitempty"`
+	PreviousID    string `json:"previous_id,omitempty"`
+	ActivationGen uint64 `json:"activation_gen,omitempty"`
 }
 
 // Registry is the non-authoritative account index stored in registry.json.
@@ -132,7 +134,7 @@ func (r *Registry) RemoveAccount(provider, id string) bool {
 	return removed
 }
 
-// SetActive updates active/previous hints for a provider.
+// SetActive updates active/previous hints for a provider without bumping ActivationGen.
 func (r *Registry) SetActive(provider, newActiveID string) {
 	if r.Providers == nil {
 		r.Providers = make(map[string]ProviderState)
@@ -146,6 +148,32 @@ func (r *Registry) SetActive(provider, newActiveID string) {
 		state.PreviousID = ""
 	}
 	r.Providers[provider] = state
+}
+
+// ActiveGen returns the monotonic activation generation for provider.
+func (r *Registry) ActiveGen(provider string) uint64 {
+	if r == nil || r.Providers == nil {
+		return 0
+	}
+	return r.Providers[provider].ActivationGen
+}
+
+// BumpActivationGen increments and returns provider's monotonic activation generation.
+func (r *Registry) BumpActivationGen(provider string) uint64 {
+	if r.Providers == nil {
+		r.Providers = make(map[string]ProviderState)
+	}
+	state := r.Providers[provider]
+	state.ActivationGen++
+	r.Providers[provider] = state
+	return state.ActivationGen
+}
+
+// Activate updates active/previous hints and atomically increments ActivationGen
+// for a real activation or same-account credential replacement.
+func (r *Registry) Activate(provider, newActiveID string) uint64 {
+	r.SetActive(provider, newActiveID)
+	return r.BumpActivationGen(provider)
 }
 
 // Vault provides directory-anchored, encrypted, atomic storage for snapshots,
@@ -557,6 +585,7 @@ func (v *Vault) RebuildRegistry(providers []string, rebuilder func(provider, id 
 				if _, ok := rebuilt.FindAccount(prov, st.PreviousID); ok && st.PreviousID != clean.ActiveID {
 					clean.PreviousID = st.PreviousID
 				}
+				clean.ActivationGen = st.ActivationGen
 				rebuilt.Providers[prov] = clean
 			}
 		}

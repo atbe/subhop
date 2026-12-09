@@ -48,7 +48,11 @@ Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color
 
 Switch the active account for a provider. Targets resolve by exact ID, alias, email, 1-based slot number, unambiguous prefix, or `-` (toggle to the previous account). Switching to the already-active account is an idempotent no-op returning exit `0`.
 
-When run on an interactive terminal without a target, `subhop use` opens a numbered picker showing normalized quota headroom for every saved account.
+When run on an interactive terminal without a target, `subhop use` (or bare `subhop`) opens an instant raw-mode arrow-key TUI showing live color-coded quota bars, relative countdowns, and exact local reset timestamps.
+
+For `claude`, `subhop use` writes `.credentials.json` first and `~/.claude.json` second with strictly advancing mtime and bumped `profileFetchedAt` so already-running `claude` sessions adopt the new account automatically without restart (unless `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or a non-first-party `ANTHROPIC_BASE_URL` overrides disk credentials, which `subhop doctor` flags).
+
+For `agy`, `subhop use` updates the active account for all new `agy` launches; use `subhop run agy` for isolated anti-clobber sessions and generation-aware handoff.
 
 ```sh
 subhop use                                # interactive TTY picker
@@ -95,7 +99,7 @@ Flags:
 - `--method <native|oauth>`: `native` (default) or PKCE `oauth`
 - `--gcp`, `--project <id>`, `--region <global|us|eu>`: (`agy`) GCP PayGo profile options
 - `--no-browser`: print auth URL instead of opening browser
-- `--activate`: immediately activate the newly logged-in account
+- `--activate`: immediately activate the newly logged-in account through `Switch` (running commit-barrier hot-swap and incrementing `ActivationGen`)
 - `--json`
 
 ### `subhop remove` (`rm`)
@@ -122,14 +126,24 @@ Flags: `--provider <claude|agy>`, `--json`.
 
 ### `subhop run`
 
-Launch an isolated parallel Claude Code session using a dedicated `CLAUDE_CONFIG_DIR` under `<DataDir>/sessions/claude/<id>/` while preserving your default active session untouched. Forwards all arguments after `--` and returns the child exit code.
+Launch an isolated session for `claude` or `agy`, forwarding all arguments after `--` and returning the child exit code:
+
+- **Claude Code (`claude`)**: uses a dedicated `CLAUDE_CONFIG_DIR` under `<DataDir>/sessions/claude/<id>/` while preserving your global active login.
+- **Antigravity (`agy`)**: uses an isolated per-account profile home under `<DataDir>/sessions/agy-profiles/<id>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, syncing refreshed tokens back strictly to the owning account's vault slot so background refreshes never clobber another active account. Omitting `<target>` on `agy` follows the active account (`--follow-active` default) and supports generation-aware handoff on clean exit.
 
 ```sh
-subhop run --provider claude personal -- -p "Summarize this module"
+subhop run claude personal -- -p "Summarize this module"
 subhop run claude work --share-history=false -- --version
+subhop run agy -- --help
+subhop run agy main --follow-active --cross-account-resume --resume conv-123 -- --help
 ```
 
-Flags: `--provider claude`, `--share-history` (default from `config.json`, `true`).
+Flags:
+- `--provider <claude|agy>`
+- `--share-history`: share history/project dirs (default from `config.json`, `true`)
+- `--follow-active`: observe registry `ActivationGen` on clean exit and hand off to the newly active account (default when `<target>` is omitted on `agy`)
+- `--cross-account-resume`: explicit opt-in to pass `--resume <id>` across distinct accounts on handoff
+- `--resume <id>`: explicit conversation ID to resume and track across managed handoffs
 
 ---
 

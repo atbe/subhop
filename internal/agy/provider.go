@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 var (
 	_ provider.Provider          = (*Provider)(nil)
 	_ provider.ForceQuotaFetcher = (*Provider)(nil)
+	_ provider.ManagedRunner     = (*Provider)(nil)
 )
 
 // Provider implements provider.Provider for Google Antigravity CLI & Desktop.
@@ -33,6 +35,10 @@ type Provider struct {
 	quota    *quotaHTTPClient
 	cache    *provider.UsageCache
 	agyBin   string
+	envList  func() []string
+	stdin    io.Reader
+	stdout   io.Writer
+	stderr   io.Writer
 	now      func() time.Time
 }
 
@@ -50,6 +56,10 @@ func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Prov
 		quota:    newQuotaHTTPClient(),
 		cache:    provider.NewUsageCache(paths.UsageCache, paths.UsageLock),
 		agyBin:   bin,
+		envList:  os.Environ,
+		stdin:    os.Stdin,
+		stdout:   os.Stdout,
+		stderr:   os.Stderr,
 		now:      time.Now,
 	}
 }
@@ -604,10 +614,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, rollback(fmt.Errorf("sync settings.json: %w", err))
 	}
 
-	// 5. Commit registry and clear journal.
+	// 5. Commit registry (atomically bumping ActivationGen) and clear journal.
 	targetRec.LastUsedAt = p.clock()
 	reg.UpsertAccount(targetRec)
-	reg.SetActive("agy", targetID)
+	reg.Activate("agy", targetID)
 	if err := p.vault.SaveRegistry(reg); err != nil {
 		return provider.SwitchResult{}, rollback(fmt.Errorf("save registry: %w", err))
 	}
@@ -1000,7 +1010,29 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Remediation: "re-run `subhop use --provider agy <account>` to sync settings.json",
 			})
 		}
-		_ = matchAccountID(tf, accts)
+		matchedID := matchAccountID(tf, accts)
+		if reg != nil {
+			if activeID := reg.Providers["agy"].ActiveID; activeID != "" {
+				if matchedID != activeID {
+					detail := fmt.Sprintf("native antigravity-oauth-token does not match active slot %s (possible clobber by unmanaged running agy process or external login)", activeID)
+					if matchedID != "" {
+						detail = fmt.Sprintf("native antigravity-oauth-token holds slot %s instead of active slot %s (possible clobber by unmanaged running agy refresh)", matchedID, activeID)
+					}
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.active_drift",
+						Status:      "warn",
+						Detail:      detail,
+						Remediation: "run `subhop use --provider agy <account> --force` to restore native token, and launch sessions with `subhop run agy` to prevent clobbering",
+					})
+				} else {
+					checks = append(checks, provider.DoctorCheck{
+						Name:   "agy.active_drift",
+						Status: "ok",
+						Detail: fmt.Sprintf("native antigravity-oauth-token matches active slot %s", activeID),
+					})
+				}
+			}
+		}
 	}
 
 	// 3. Keyring bypass markers.
@@ -1052,13 +1084,8 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 	return checks
 }
 
-// SupportsRun reports false because agy does not expose a native CLAUDE_CONFIG_DIR-style session switch.
-func (p *Provider) SupportsRun() bool { return false }
-
-// RunIsolated returns an unsupported error for agy.
-func (p *Provider) RunIsolated(_ context.Context, _ store.AccountRecord, _ []string, _ bool) (int, error) {
-	return 1, errors.New("isolated parallel `run` is supported for `claude` only; use `subhop use --provider agy <account>`")
-}
+// SupportsRun reports that agy supports isolated anti-clobber `subhop run` sessions.
+func (p *Provider) SupportsRun() bool { return true }
 
 func describeAccount(rec store.AccountRecord) string {
 	if rec.Alias != "" && rec.Email != "" {

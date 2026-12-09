@@ -357,71 +357,64 @@ func (q *quotaHTTPClient) postCloud(ctx context.Context, client *http.Client, au
 }
 
 func parseQuotaSummaryGroups(raw []byte) ([]provider.Bucket, error) {
+	type apiBucket struct {
+		ID                string  `json:"id"`
+		BucketID          string  `json:"bucketId"`
+		Window            string  `json:"window"`
+		RemainingFraction float64 `json:"remainingFraction"`
+		RemainingSnake    float64 `json:"remaining_fraction"`
+		ResetTime         string  `json:"resetTime"`
+		ResetSnake        string  `json:"reset_time"`
+	}
+	type apiGroup struct {
+		Name        string      `json:"name"`
+		DisplayName string      `json:"displayName"`
+		Buckets     []apiBucket `json:"buckets"`
+	}
 	var doc struct {
-		Groups []struct {
-			Name    string `json:"name"`
-			Buckets []struct {
-				ID                string  `json:"id"`
-				Window            string  `json:"window"`
-				RemainingFraction float64 `json:"remainingFraction"`
-				RemainingSnake    float64 `json:"remaining_fraction"`
-				HasSnake          bool
-				ResetTime         string `json:"resetTime"`
-				ResetSnake        string `json:"reset_time"`
-			} `json:"buckets"`
-		} `json:"groups"`
-		QuotaGroups []struct {
-			Name    string `json:"name"`
-			Buckets []struct {
-				ID                string  `json:"id"`
-				Window            string  `json:"window"`
-				RemainingFraction float64 `json:"remainingFraction"`
-				ResetTime         string  `json:"resetTime"`
-			} `json:"buckets"`
-		} `json:"quotaGroups"`
+		Groups      []apiGroup `json:"groups"`
+		QuotaGroups []apiGroup `json:"quotaGroups"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse retrieveUserQuotaSummary: %w", err)
 	}
+	appendGroups := func(groups []apiGroup, dst []provider.Bucket) []provider.Bucket {
+		for _, g := range groups {
+			grpName := strings.TrimSpace(g.Name)
+			if grpName == "" {
+				grpName = strings.TrimSpace(g.DisplayName)
+			}
+			for _, b := range g.Buckets {
+				bid := strings.TrimSpace(b.ID)
+				if bid == "" {
+					bid = strings.TrimSpace(b.BucketID)
+				}
+				frac := b.RemainingFraction
+				if frac == 0 && b.RemainingSnake > 0 {
+					frac = b.RemainingSnake
+				}
+				rt := b.ResetTime
+				if rt == "" {
+					rt = b.ResetSnake
+				}
+				var resets *time.Time
+				if ts, ok := parseValidResetTime(rt); ok {
+					resets = &ts
+				}
+				dst = append(dst, provider.Bucket{
+					ID:           bid,
+					Group:        grpName,
+					Window:       normalizeWindowKind(b.Window, bid),
+					RemainingPct: provider.NormalizeFractionToRemaining(frac),
+					ResetsAt:     resets,
+				})
+			}
+		}
+		return dst
+	}
 	var buckets []provider.Bucket
-	for _, g := range doc.Groups {
-		for _, b := range g.Buckets {
-			frac := b.RemainingFraction
-			if frac == 0 && b.RemainingSnake > 0 {
-				frac = b.RemainingSnake
-			}
-			rt := b.ResetTime
-			if rt == "" {
-				rt = b.ResetSnake
-			}
-			var resets *time.Time
-			if ts, ok := parseValidResetTime(rt); ok {
-				resets = &ts
-			}
-			buckets = append(buckets, provider.Bucket{
-				ID:           b.ID,
-				Group:        g.Name,
-				Window:       normalizeWindowKind(b.Window, b.ID),
-				RemainingPct: provider.NormalizeFractionToRemaining(frac),
-				ResetsAt:     resets,
-			})
-		}
-	}
-	for _, g := range doc.QuotaGroups {
-		for _, b := range g.Buckets {
-			var resets *time.Time
-			if ts, ok := parseValidResetTime(b.ResetTime); ok {
-				resets = &ts
-			}
-			buckets = append(buckets, provider.Bucket{
-				ID:           b.ID,
-				Group:        g.Name,
-				Window:       normalizeWindowKind(b.Window, b.ID),
-				RemainingPct: provider.NormalizeFractionToRemaining(b.RemainingFraction),
-				ResetsAt:     resets,
-			})
-		}
-	}
+	buckets = appendGroups(doc.Groups, buckets)
+	buckets = appendGroups(doc.QuotaGroups, buckets)
 	if len(buckets) == 0 {
 		return nil, errors.New("retrieveUserQuotaSummary returned no buckets")
 	}

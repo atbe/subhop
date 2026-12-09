@@ -116,6 +116,21 @@ type Provider interface {
 	RunIsolated(ctx context.Context, acct store.AccountRecord, args []string, shareHistory bool) (int, error)
 }
 
+// RunOptions configures managed isolated session execution and handoff behavior.
+type RunOptions struct {
+	Args               []string
+	ShareHistory       bool
+	FollowActive       bool   // Observe registry ActivationGen on clean exit and hand off to new active account.
+	CrossAccountResume bool   // Explicit opt-in to pass --resume <id> across distinct accounts.
+	ResumeID           string // Optional explicit conversation ID to resume and track across handoffs.
+}
+
+// ManagedRunner is optionally implemented by providers that support isolated
+// session execution with generation-aware handoff.
+type ManagedRunner interface {
+	Run(ctx context.Context, acct store.AccountRecord, opts RunOptions) (int, error)
+}
+
 // ForceQuotaFetcher is optionally implemented by providers that manage their own
 // UsageCache leases and support bypassing freshness/backoff floors on explicit refresh.
 type ForceQuotaFetcher interface {

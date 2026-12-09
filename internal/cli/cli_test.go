@@ -1101,3 +1101,67 @@ func TestFormatQuotaReasonRenderQuotaLinesAndAutoFetch(t *testing.T) {
 		t.Fatalf("physicalRows mismatch: got %d want 3", rows)
 	}
 }
+
+type managedFakeProvider struct {
+	*fakeProvider
+	runOpts provider.RunOptions
+	runAcct store.AccountRecord
+}
+
+var _ provider.ManagedRunner = (*managedFakeProvider)(nil)
+
+func (m *managedFakeProvider) Run(_ context.Context, acct store.AccountRecord, opts provider.RunOptions) (int, error) {
+	m.runAcct = acct
+	m.runOpts = opts
+	return m.runExitCode, nil
+}
+
+func TestRunAgyManagedRunnerLoginActivateAndHonestSwitchMessages(t *testing.T) {
+	h := newHarness(t)
+	h.agy.supportsRun = true
+	managedAgy := &managedFakeProvider{fakeProvider: h.agy}
+	h.app.Registry = provider.NewRegistry(h.claude, managedAgy)
+
+	// 1. Omitting account on `subhop run agy -- ...` resolves active account and enables FollowActive.
+	managedAgy.runExitCode = 0
+	code, _, errOut := h.run("run", "agy", "--", "usage", "--json")
+	if code != 0 {
+		t.Fatalf("run agy omitted account failed: code=%d err=%q", code, errOut)
+	}
+	if managedAgy.runAcct.ID != "ag_main" || !managedAgy.runOpts.FollowActive || managedAgy.runOpts.CrossAccountResume {
+		t.Fatalf("unexpected managed agy run state: acct=%s opts=%+v", managedAgy.runAcct.ID, managedAgy.runOpts)
+	}
+	if len(managedAgy.runOpts.Args) != 2 || managedAgy.runOpts.Args[0] != "usage" {
+		t.Fatalf("unexpected forwarded args: %v", managedAgy.runOpts.Args)
+	}
+
+	// 2. Explicit account + --follow-active + --cross-account-resume + --resume.
+	managedAgy.runExitCode = 3
+	code, _, errOut = h.run("run", "agy", "alt", "--follow-active", "--cross-account-resume", "--resume", "conv-42", "--", "--flag")
+	if code != 3 {
+		t.Fatalf("expected child exit 3, got %d err=%q", code, errOut)
+	}
+	if managedAgy.runAcct.ID != "ag_alt" || !managedAgy.runOpts.FollowActive || !managedAgy.runOpts.CrossAccountResume || managedAgy.runOpts.ResumeID != "conv-42" {
+		t.Fatalf("unexpected explicit managed agy opts: acct=%s opts=%+v", managedAgy.runAcct.ID, managedAgy.runOpts)
+	}
+
+	// 3. Honest switch adoption messages on claude and agy.
+	code, out, errOut := h.run("use", "claude", "personal")
+	if code != 0 || !strings.Contains(out, "credentials committed (running claude sessions adopt automatically on next check)") {
+		t.Fatalf("missing honest claude switch note: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = h.run("use", "agy", "alt")
+	if code != 0 || !strings.Contains(out, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; use 'subhop run agy' for managed handoff)") {
+		t.Fatalf("missing honest agy switch note: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 4. `subhop login --activate` routes through Switch and emits honest switch note + JSON result.
+	code, out, errOut = h.run("login", "--provider", "claude", "--alias", "fresh", "--activate")
+	if code != 0 || h.claude.live.MatchedID != "cl_new" || !strings.Contains(out, "credentials committed (running claude sessions adopt automatically on next check)") {
+		t.Fatalf("login --activate failed: code=%d active=%s out=%q err=%q", code, h.claude.live.MatchedID, out, errOut)
+	}
+	code, out, errOut = h.run("login", "--provider", "agy", "--alias", "fresh-agy", "--activate", "--json")
+	if code != 0 || managedAgy.live.MatchedID != "ag_gcp" || !strings.Contains(out, `"activated": true`) {
+		t.Fatalf("login --activate --json failed: code=%d active=%s out=%q err=%q", code, managedAgy.live.MatchedID, out, errOut)
+	}
+}

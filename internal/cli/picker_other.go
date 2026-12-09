@@ -10,6 +10,6 @@ func enableFileRawMode(_ uintptr) (func(), error) {
 	return nil, ErrRawModeUnsupported
 }
 
-func platformTerminalWidth(_ uintptr) int {
-	return 0
+func platformTerminalSize(_ uintptr) (int, int) {
+	return 0, 0
 }
