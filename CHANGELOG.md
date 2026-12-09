@@ -4,6 +4,11 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.5.1
+
+- Fixed `hasPendingShellCommand` to strip right-aligned shell prompts (zsh `RPROMPT` / Starship / Powerlevel10k separated by 4+ spaces) before checking for typed user input so `--resume-exited` and `subhop auto` late-exit recovery work on shells with right-aligned status segments without false positives.
+- Broadened exited-banner recognition in `isExitedAgentCapture` to match both `Resume with -c or:` and `Resume with -c (or command below):`.
+
 ## v0.5.0
 
 - Added automatic limit-detection failover mode (`subhop auto on|off|status|tick|run|logs`, `internal/autofailover`, `specs/AutoFailover.tla` + 4 buggy counterexamples) with configurable cooldown, rolling 1h switch cap, hysteresis gain threshold, default `1%` trigger threshold, fail-closed quota error handling, systemd/launchd user service management with hardened PATH, and deferred catch-up reloads for busy/draft-holding panes.
