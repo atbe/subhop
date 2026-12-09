@@ -393,3 +393,67 @@ func TestRenderUnitsAndServiceLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingReloadQueueAndPruning(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	st := NewState()
+	QueuePendingReloads(&st, now, "agy", "acct-2", []string{"block:busy-1", "block:busy-1", "block:busy-2", " "})
+	got := st.Providers["agy"].PendingReloads
+	if len(got) != 2 || got[0].PaneID != "block:busy-1" || got[1].PaneID != "block:busy-2" {
+		t.Fatalf("unexpected queued pending reloads: %+v", got)
+	}
+
+	// Active mismatch prunes all entries for old target.
+	if pruned := PrunePendingReloads(got, now.Add(time.Minute), "acct-3"); len(pruned) != 0 {
+		t.Fatalf("expected mismatch prune, got %+v", pruned)
+	}
+	// TTL expiry prunes old entries.
+	if pruned := PrunePendingReloads(got, now.Add(PendingReloadTTL+time.Second), "acct-2"); len(pruned) != 0 {
+		t.Fatalf("expected TTL prune, got %+v", pruned)
+	}
+	// Attempt cap prunes exhausted entries while keeping retryable ones.
+	got[0].Attempts = MaxPendingReloadAttempts
+	pruned := PrunePendingReloads(got, now.Add(time.Minute), "acct-2")
+	if len(pruned) != 1 || pruned[0].PaneID != "block:busy-2" {
+		t.Fatalf("expected only block:busy-2 to remain, got %+v", pruned)
+	}
+
+	// State persistence preserves PendingReloads.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auto-state.json")
+	SetPendingReloads(&st, "agy", pruned)
+	if err := SaveState(path, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if len(loaded.Providers["agy"].PendingReloads) != 1 || loaded.Providers["agy"].PendingReloads[0].PaneID != "block:busy-2" {
+		t.Fatalf("round-trip pending reloads mismatch: %+v", loaded.Providers["agy"].PendingReloads)
+	}
+}
+
+func TestMergeServicePathIncludesStandardToolDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX PATH merging test")
+	}
+	home := "/home/tester"
+	merged := mergeServicePath("/usr/bin:/bin", home, "/custom/bin/subhop")
+	for _, want := range []string{
+		"/usr/bin",
+		"/bin",
+		"/custom/bin",
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".gemini", "antigravity-cli", "bin"),
+		"/usr/local/bin",
+	} {
+		if !strings.Contains(":"+merged+":", ":"+want+":") {
+			t.Fatalf("merged PATH %q missing %q", merged, want)
+		}
+	}
+	// Caller order is preserved first without duplicates.
+	if !strings.HasPrefix(merged, "/usr/bin:/bin:") {
+		t.Fatalf("expected caller PATH prefix preserved, got %q", merged)
+	}
+}

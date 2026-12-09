@@ -65,10 +65,53 @@ func (c ServiceConfig) normalized() (ServiceConfig, error) {
 	if out.PathEnv == "" {
 		out.PathEnv = os.Getenv("PATH")
 	}
+	out.PathEnv = mergeServicePath(out.PathEnv, out.HomeDir, out.BinaryPath)
 	if out.UID <= 0 && runtime.GOOS != "windows" {
 		out.UID = os.Getuid()
 	}
 	return out, nil
+}
+
+// mergeServicePath ensures background timers installed from minimal SSH or cron shells
+// still find subhop, agy, rex, and tmux alongside the caller's existing PATH.
+func mergeServicePath(current, homeDir, binaryPath string) string {
+	if runtime.GOOS == "windows" {
+		return current
+	}
+	var extras []string
+	if dir := strings.TrimSpace(filepath.Dir(binaryPath)); dir != "" && dir != "." {
+		extras = append(extras, dir)
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		extras = append(extras,
+			filepath.Join(homeDir, ".local", "bin"),
+			filepath.Join(homeDir, ".gemini", "antigravity-cli", "bin"),
+		)
+	}
+	if runtime.GOOS == "darwin" {
+		extras = append(extras, "/opt/homebrew/bin")
+	} else {
+		extras = append(extras, "/home/linuxbrew/.linuxbrew/bin")
+	}
+	extras = append(extras, "/usr/local/bin", "/usr/bin", "/bin")
+
+	seen := make(map[string]bool)
+	var merged []string
+	add := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		merged = append(merged, d)
+	}
+	for _, part := range filepath.SplitList(current) {
+		add(part)
+	}
+	for _, part := range extras {
+		add(part)
+	}
+	return strings.Join(merged, string(os.PathListSeparator))
 }
 
 func defaultRunCmd(ctx context.Context, name string, args ...string) ([]byte, error) {

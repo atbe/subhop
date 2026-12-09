@@ -43,28 +43,31 @@ type autoTickOptions struct {
 }
 
 type autoProviderTickResult struct {
-	Provider    string                 `json:"provider"`
-	Decision    autofailover.Decision  `json:"decision"`
-	Switched    bool                   `json:"switched"`
-	Result      *provider.SwitchResult `json:"result,omitempty"`
-	Reload      *reloadOutcome         `json:"reload,omitempty"`
-	ReloadNote  string                 `json:"reload_note,omitempty"`
-	ReloadError string                 `json:"reload_error,omitempty"`
-	Error       string                 `json:"error,omitempty"`
+	Provider        string                 `json:"provider"`
+	Decision        autofailover.Decision  `json:"decision"`
+	Switched        bool                   `json:"switched"`
+	CatchUpReloaded int                    `json:"catch_up_reloaded,omitempty"`
+	PendingReloads  int                    `json:"pending_reloads,omitempty"`
+	Result          *provider.SwitchResult `json:"result,omitempty"`
+	Reload          *reloadOutcome         `json:"reload,omitempty"`
+	ReloadNote      string                 `json:"reload_note,omitempty"`
+	ReloadError     string                 `json:"reload_error,omitempty"`
+	Error           string                 `json:"error,omitempty"`
 }
 
 type autoTickReport struct {
-	OK            bool                     `json:"ok"`
-	At            time.Time                `json:"at"`
-	DryRun        bool                     `json:"dry_run"`
-	Daemon        bool                     `json:"daemon,omitempty"`
-	KillSwitched  bool                     `json:"kill_switched,omitempty"`
-	LockedSkipped bool                     `json:"locked_skipped,omitempty"`
-	ConfigEnabled bool                     `json:"config_enabled"`
-	SwitchedCount int                      `json:"switched_count"`
-	Providers     []autoProviderTickResult `json:"providers"`
-	Warnings      []string                 `json:"warnings,omitempty"`
-	Note          string                   `json:"note,omitempty"`
+	OK              bool                     `json:"ok"`
+	At              time.Time                `json:"at"`
+	DryRun          bool                     `json:"dry_run"`
+	Daemon          bool                     `json:"daemon,omitempty"`
+	KillSwitched    bool                     `json:"kill_switched,omitempty"`
+	LockedSkipped   bool                     `json:"locked_skipped,omitempty"`
+	ConfigEnabled   bool                     `json:"config_enabled"`
+	SwitchedCount   int                      `json:"switched_count"`
+	CatchUpReloaded int                      `json:"catch_up_reloaded,omitempty"`
+	Providers       []autoProviderTickResult `json:"providers"`
+	Warnings        []string                 `json:"warnings,omitempty"`
+	Note            string                   `json:"note,omitempty"`
 }
 
 func (a *App) autoKillSwitched() bool {
@@ -468,6 +471,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			out.Switched = swRes.Switched
 
 			reloadedCount := 0
+			var deferredPanes []string
 			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
 				rOut, rerr := a.executeReload(ctx, reloadRequest{
 					Provider:    p.Name(),
@@ -489,13 +493,47 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 					out.Reload = &rOut
 					if rOut.Report != nil {
 						reloadedCount = rOut.Report.Summary.Reloaded
+						deferredPanes = collectDeferredReloadPanes(rOut.Report)
 					}
 				}
 			}
 			if swRes.Switched {
 				rep.SwitchedCount++
 				autofailover.RecordSwitch(&st, now, dec, reloadedCount)
+				autofailover.QueuePendingReloads(&st, now, p.Name(), dec.TargetID, deferredPanes)
+				out.PendingReloads = len(st.Providers[p.Name()].PendingReloads)
 				stateDirty = true
+			}
+		} else if !opts.DryRun && (p.Name() == "agy" || p.Name() == "codex") {
+			prevPending := st.Providers[p.Name()].PendingReloads
+			if len(prevPending) > 0 {
+				pruned := autofailover.PrunePendingReloads(prevPending, now, activeID)
+				if len(pruned) != len(prevPending) {
+					autofailover.SetPendingReloads(&st, p.Name(), pruned)
+					stateDirty = true
+				}
+				if len(pruned) > 0 && opts.Reload && activeID != "" && dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct {
+					rOut, remaining, catchUpErr := a.drainPendingReloads(ctx, p.Name(), pruned, opts)
+					if catchUpErr != nil {
+						if !isNoMuxAvailableError(catchUpErr) {
+							out.ReloadError = ScrubError(catchUpErr)
+							rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s deferred reload: %s", p.Name(), out.ReloadError))
+						}
+					} else {
+						if rOut != nil {
+							out.Reload = rOut
+							if rOut.Report != nil && rOut.Report.Summary.Reloaded > 0 {
+								out.CatchUpReloaded = rOut.Report.Summary.Reloaded
+								rep.CatchUpReloaded += rOut.Report.Summary.Reloaded
+							}
+						}
+						if !pendingReloadsEqual(pruned, remaining) {
+							autofailover.SetPendingReloads(&st, p.Name(), remaining)
+							stateDirty = true
+						}
+					}
+				}
+				out.PendingReloads = len(st.Providers[p.Name()].PendingReloads)
 			}
 		}
 		rep.Providers = append(rep.Providers, out)
@@ -518,6 +556,124 @@ func isNoMuxAvailableError(err error) bool {
 		strings.Contains(low, "not found in path") ||
 		strings.Contains(low, "no server running") ||
 		strings.Contains(low, "failed to connect to server")
+}
+
+func isDeferrableReloadResult(r mux.PaneResult) bool {
+	if r.Status == mux.StatusFailed {
+		return true
+	}
+	if r.Status != mux.StatusSkipped {
+		return false
+	}
+	if r.State == mux.StateBusy {
+		return true
+	}
+	return strings.Contains(strings.ToLower(r.Reason), "unsent draft")
+}
+
+func collectDeferredReloadPanes(rep *mux.Report) []string {
+	if rep == nil || len(rep.Results) == 0 {
+		return nil
+	}
+	var out []string
+	for _, r := range rep.Results {
+		if isDeferrableReloadResult(r) && strings.TrimSpace(r.PaneID) != "" {
+			out = append(out, r.PaneID)
+		}
+	}
+	return out
+}
+
+func pendingReloadsEqual(a, b []autofailover.PendingReload) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].PaneID != b[i].PaneID || a[i].TargetID != b[i].TargetID || a[i].Attempts != b[i].Attempts {
+			return false
+		}
+	}
+	return true
+}
+
+// drainPendingReloads attempts a non-force reload only on panes that were previously
+// busy/draft-holding when a failover switch ran, pruning closed, exited, or succeeded panes.
+func (a *App) drainPendingReloads(
+	ctx context.Context,
+	provName string,
+	pending []autofailover.PendingReload,
+	opts autoTickOptions,
+) (*reloadOutcome, []autofailover.PendingReload, error) {
+	m, err := a.openMux(ctx, opts.MuxKind)
+	if err != nil {
+		return nil, pending, err
+	}
+	livePanes, err := m.ListPanes(ctx, "")
+	if err != nil {
+		return nil, pending, err
+	}
+	liveSet := make(map[string]bool, len(livePanes))
+	for _, lp := range livePanes {
+		liveSet[lp.ID] = true
+	}
+
+	livePending := make([]autofailover.PendingReload, 0, len(pending))
+	liveIDs := make([]string, 0, len(pending))
+	for _, item := range pending {
+		if liveSet[item.PaneID] {
+			livePending = append(livePending, item)
+			liveIDs = append(liveIDs, item.PaneID)
+		}
+	}
+	if len(liveIDs) == 0 {
+		return nil, nil, nil
+	}
+
+	rOut, rerr := a.executeReload(ctx, reloadRequest{
+		Provider:    provName,
+		MuxKind:     opts.MuxKind,
+		PaneIDs:     liveIDs,
+		Force:       false,
+		IncludeSelf: false,
+		Prompt:      opts.Prompt,
+		NoPrompt:    opts.NoPrompt,
+		DryRun:      false,
+	})
+	if rerr != nil {
+		return nil, livePending, rerr
+	}
+
+	byID := make(map[string]mux.PaneResult, len(liveIDs))
+	if rOut.Report != nil {
+		for _, res := range rOut.Report.Results {
+			byID[res.PaneID] = res
+		}
+	}
+
+	remaining := make([]autofailover.PendingReload, 0, len(livePending))
+	for _, item := range livePending {
+		res, ok := byID[item.PaneID]
+		if !ok {
+			continue
+		}
+		if res.Status == mux.StatusReloaded || res.State == mux.StateOther {
+			continue
+		}
+		if res.Status == mux.StatusFailed {
+			item.Attempts++
+			if item.Attempts < autofailover.MaxPendingReloadAttempts {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+		if isDeferrableReloadResult(res) {
+			remaining = append(remaining, item)
+		}
+	}
+	if len(remaining) == 0 {
+		return &rOut, nil, nil
+	}
+	return &rOut, remaining, nil
 }
 
 func (a *App) cmdAutoTick(ctx context.Context, g GlobalFlags, args []string) int {
@@ -552,7 +708,7 @@ func (a *App) cmdAutoTick(ctx context.Context, g GlobalFlags, args []string) int
 		}
 		return 0
 	}
-	if !g.Quiet && (!opts.Daemon || rep.SwitchedCount > 0 || !rep.OK) {
+	if !g.Quiet && (!opts.Daemon || rep.SwitchedCount > 0 || rep.CatchUpReloaded > 0 || !rep.OK) {
 		a.printAutoTickReport(g, rep)
 	}
 	if !rep.OK {
@@ -612,7 +768,7 @@ func (a *App) cmdAutoRun(ctx context.Context, g GlobalFlags, args []string) int 
 		} else {
 			if g.JSON {
 				_ = writeJSON(a.Stdout, rep)
-			} else if !g.Quiet && (ticks == 0 || rep.SwitchedCount > 0 || !rep.OK || rep.KillSwitched) {
+			} else if !g.Quiet && (ticks == 0 || rep.SwitchedCount > 0 || rep.CatchUpReloaded > 0 || !rep.OK || rep.KillSwitched) {
 				a.printAutoTickReport(g, rep)
 			}
 		}
@@ -778,8 +934,12 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 			if activeStr == "" {
 				activeStr = "(none)"
 			}
-			_, _ = fmt.Fprintf(a.Stdout, "  %-7s active=%-22s rem=%-4s action=%s (%s)\n",
-				d.Provider, activeStr, pctStr, d.Action, d.Reason)
+			extra := ""
+			if pending := autofailover.PrunePendingReloads(st.Providers[d.Provider].PendingReloads, a.now(), d.ActiveID); len(pending) > 0 {
+				extra = fmt.Sprintf(" [pending reload: %d]", len(pending))
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "  %-7s active=%-22s rem=%-4s action=%s (%s)%s\n",
+				d.Provider, activeStr, pctStr, d.Action, d.Reason, extra)
 		}
 	}
 
@@ -1027,9 +1187,19 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 			if p.Reload != nil && p.Reload.Report != nil {
 				_, _ = fmt.Fprintf(a.Stdout, "  reloaded %d %s pane(s) (%d skipped, %d failed)\n",
 					p.Reload.Report.Summary.Reloaded, p.Provider, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
+				if p.PendingReloads > 0 {
+					_, _ = fmt.Fprintf(a.Stdout, "  deferred %d busy %s pane(s) for catch-up reload once idle/stalled\n", p.PendingReloads, p.Provider)
+				}
 			} else if p.ReloadNote != "" {
 				_, _ = fmt.Fprintf(a.Stdout, "  %s\n", p.ReloadNote)
 			}
+		case p.CatchUpReloaded > 0:
+			_, _ = fmt.Fprintf(a.Stdout, "%s%sAuto-reloaded %s:%s caught up %d deferred pane(s) onto %s",
+				prefix, pal.green, p.Provider, pal.reset, p.CatchUpReloaded, d.ActiveDesc)
+			if p.PendingReloads > 0 {
+				_, _ = fmt.Fprintf(a.Stdout, " (%d still busy)", p.PendingReloads)
+			}
+			_, _ = fmt.Fprintln(a.Stdout)
 		case d.ShouldSwitch && rep.DryRun:
 			_, _ = fmt.Fprintf(a.Stdout, "%s%swould switch %s:%s %s (%.0f%%) -> %s (%.0f%%)\n",
 				prefix, pal.cyan, p.Provider, pal.reset, d.ActiveDesc, derefFloat(d.ActivePct), d.TargetDesc, derefFloat(d.TargetPct))
