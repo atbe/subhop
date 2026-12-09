@@ -201,6 +201,12 @@ func (h *properHandle) touchLoop(interval, staleAfter time.Duration) {
 	}
 }
 
+// RemoveStaleProperLock safely removes an empty proper-lockfile directory whose
+// mtime is older than staleAfter, serialized via a sibling .takeover directory.
+func RemoveStaleProperLock(lockDir string, staleAfter time.Duration) bool {
+	return removeIfStillStale(lockDir, staleAfter)
+}
+
 // removeIfStillStale serializes stale-lock removal across competing waiters
 // via a sibling .takeover directory and re-checks mtime before calling os.Remove.
 func removeIfStillStale(lockDir string, staleAfter time.Duration) bool {

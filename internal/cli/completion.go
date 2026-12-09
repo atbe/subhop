@@ -122,11 +122,12 @@ func CompletionScript(shell string) (string, error) {
 
 const bashCompletionScript = `# bash completion for subhop
 _subhop_completions() {
-  local cur prev cmd cmds
+  local cur prev cmd cmds config_keys
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="status statusline whoami current active list ls use switch best watch add login remove rm alias usage rotate run reload export import backup restore rebuild init doctor config completion upgrade update verify version help"
+  cmds="status statusline whoami current active list ls use switch best watch add login remove rm alias disable enable priority usage rotate run reload export import backup restore rebuild init doctor config completion shell-init upgrade update verify version help"
+  config_keys="auto_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -144,7 +145,7 @@ _subhop_completions() {
       return 0
       ;;
     --strategy)
-      COMPREPLY=( $(compgen -W "most-headroom weekly-first 5h-first" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "most-headroom weekly-first 5h-first priority-weekly-first" -- "${cur}") )
       return 0
       ;;
     --bucket)
@@ -162,7 +163,7 @@ _subhop_completions() {
   esac
 
   case "${cmd}" in
-    use|switch|remove|rm|alias|run)
+    use|switch|remove|rm|alias|run|disable|enable|priority)
       if [[ "${cur}" == -* ]]; then
         COMPREPLY=( $(compgen -W "--provider --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
@@ -177,13 +178,13 @@ _subhop_completions() {
       ;;
     best)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --all --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
       else
         COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
       ;;
     statusline)
-      COMPREPLY=( $(compgen -W "--provider --format --warn-pct --json --no-color --color" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--provider --format --warn-pct --max-age --json --no-color --color --help" -- "${cur}") )
       ;;
     watch)
       if [[ "${cur}" == -* ]]; then
@@ -223,16 +224,29 @@ _subhop_completions() {
       COMPREPLY=( $(compgen -W "list create restore --provider --latest --yes --json" -- "${cur}") )
       ;;
     doctor)
-      COMPREPLY=( $(compgen -W "--provider --json" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--provider --fix --dry-run --json --no-color --color" -- "${cur}") )
       ;;
     config)
-      COMPREPLY=( $(compgen -W "--init --force --path --json" -- "${cur}") )
+      if [[ ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "get set --init --force --path --json" -- "${cur}") )
+      elif [[ "${COMP_WORDS[2]}" == "get" || "${COMP_WORDS[2]}" == "set" ]]; then
+        if [[ ${COMP_CWORD} -eq 3 ]]; then
+          COMPREPLY=( $(compgen -W "${config_keys}" -- "${cur}") )
+        else
+          COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
+        fi
+      else
+        COMPREPLY=( $(compgen -W "--init --force --path --json" -- "${cur}") )
+      fi
       ;;
     init)
       COMPREPLY=( $(compgen -W "--dry-run --json" -- "${cur}") )
       ;;
     completion)
       COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+      ;;
+    shell-init)
+      COMPREPLY=( $(compgen -W "bash zsh fish --with-aliases --with-prompt --json --help" -- "${cur}") )
       ;;
     upgrade|update)
       COMPREPLY=( $(compgen -W "--check --version --json" -- "${cur}") )
@@ -262,6 +276,13 @@ _subhop_providers() {
   _describe 'provider' provs
 }
 
+_subhop_config_keys() {
+  _values 'config key' \
+    auto_reload default_provider default_strategy storage_mode agy_desktop_sync \
+    warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check \
+    share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention
+}
+
 _subhop() {
   local -a commands
   commands=(
@@ -281,19 +302,23 @@ _subhop() {
     'remove:Remove a saved account from the vault'
     'rm:Alias for remove'
     'alias:Set or update an account alias'
+    'disable:Disable an account from automatic best/rotate selection'
+    'enable:Re-enable a disabled account'
+    'priority:Set priority tier (0-1000) for an account'
     'usage:Show normalized remaining quota and reset timers'
     'rotate:Switch to the highest-headroom eligible account'
-    'run:Launch an isolated parallel CLI session'
-    'reload:Reload live agy multiplexer panes with exact conversation resume'
+    'run:Launch an isolated parallel CLI session (--best supported)'
+    'reload:Reload live agy/codex multiplexer panes with exact conversation resume'
     'export:Write an encrypted PBKDF2 + AES-256-GCM archive'
     'import:Restore accounts from an encrypted archive'
     'backup:List, create, or restore vault backups'
     'restore:Restore a vault backup snapshot'
     'rebuild:Reconstruct registry.json from vault snapshots'
     'init:One-step onboarding and doctor check'
-    'doctor:Run read-only vault and provider health checks'
-    'config:Show or initialize config.json'
+    'doctor:Run vault and provider health checks (--fix --dry-run)'
+    'config:Show, initialize, get, or set config.json settings'
     'completion:Generate shell completion scripts (bash, zsh, fish)'
+    'shell-init:Emit one-liner shell setup (completions, aliases, prompt)'
     'upgrade:Self-update subhop from GitHub Releases'
     'update:Alias for upgrade'
     'verify:Verify binary SHA-256 against GitHub Release'
@@ -310,7 +335,7 @@ _subhop() {
       _arguments \
         '--provider[Target provider]:provider:_subhop_providers' \
         '--best[Select and switch to best healthy account]' \
-        '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first)' \
+        '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
         '--dry-run[Preview switch without mutating credentials]' \
@@ -322,7 +347,8 @@ _subhop() {
     best)
       _arguments \
         '--provider[Target provider]:provider:_subhop_providers' \
-        '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first)' \
+        '--all[Switch every multi-account provider to its best healthy account]' \
+        '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
         '--dry-run[Preview ranked best without switching]' \
@@ -331,13 +357,29 @@ _subhop() {
         '--no-color[Disable ANSI colors]' \
         '1:provider:_subhop_providers'
       ;;
+    run)
+      _arguments \
+        '--provider[Target provider]:provider:_subhop_providers' \
+        '--best[Select best healthy account before launching session]' \
+        '--strategy[Ranking strategy with --best]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
+        '--bucket[Quota bucket filter with --best]:bucket:(gemini claude fable claude/gpt codex)' \
+        '--min-pct[Skip accounts at or below remaining percent with --best]:pct:' \
+        '--follow-active[Follow active account switches on clean exit]' \
+        '--cross-account-resume[Allow resuming across distinct accounts]' \
+        '--resume[Conversation ID to resume]:id:' \
+        '--share-history[Share Claude history and project dirs]' \
+        '*:account:_subhop_accounts "$words[3]"'
+      _subhop_providers
+      ;;
     statusline)
       _arguments \
         '--provider[Filter by provider]:provider:_subhop_providers' \
         '--format[Output format]:format:(compact short json)' \
         '--warn-pct[Warn threshold percent]:pct:' \
+        '--max-age[Mark cached quota stale (~) after duration]:duration:' \
         '--json[Output JSON]' \
-        '--no-color[Disable ANSI colors]'
+        '--no-color[Disable ANSI colors]' \
+        '--help[Show usage and tmux/zsh/starship snippets]'
       ;;
     watch)
       _arguments \
@@ -346,12 +388,38 @@ _subhop() {
         '--no-color[Disable ANSI colors]' \
         '1:provider:_subhop_providers'
       ;;
-    remove|rm|alias|run)
+    remove|rm|alias|disable|enable|priority)
+      _arguments \
+        '--provider[Target provider]:provider:_subhop_providers' \
+        '--json[Output JSON]'
       _subhop_providers
       _subhop_accounts "$words[3]"
       ;;
+    doctor)
+      _arguments \
+        '--provider[Limit checks to provider]:provider:_subhop_providers' \
+        '--fix[Safely repair deterministic local issues]' \
+        '--dry-run[Preview repairs without modifying files]' \
+        '--json[Output JSON]' \
+        '--no-color[Disable ANSI colors]'
+      ;;
+    config)
+      if (( CURRENT == 3 )); then
+        _values 'subcommand' get set
+        _arguments '--init[Write starter config.json]' '--force[Overwrite existing config.json]' '--path[Print config file path]' '--json[Output JSON]'
+      elif [[ "$words[3]" == "get" || "$words[3]" == "set" ]]; then
+        if (( CURRENT == 4 )); then
+          _subhop_config_keys
+        else
+          _arguments '--json[Output JSON]'
+        fi
+      fi
+      ;;
     completion)
       _values 'shell' bash zsh fish
+      ;;
+    shell-init)
+      _arguments '--with-aliases[Add shb/shw/shs aliases]' '--with-prompt[Add 0ms cache-only prompt helper]' '--json[Output JSON]' '1:shell:(bash zsh fish)'
       ;;
     whoami|current|active)
       _arguments '--provider[Provider (claude|agy|codex)]:provider:(claude agy codex)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
@@ -387,31 +455,43 @@ complete -c subhop -n "__fish_use_subcommand" -a "add" -d "Adopt live CLI accoun
 complete -c subhop -n "__fish_use_subcommand" -a "login" -d "Run isolated account login"
 complete -c subhop -n "__fish_use_subcommand" -a "remove rm" -d "Remove saved account"
 complete -c subhop -n "__fish_use_subcommand" -a "alias" -d "Set account alias"
+complete -c subhop -n "__fish_use_subcommand" -a "disable" -d "Disable account from best/rotate selection"
+complete -c subhop -n "__fish_use_subcommand" -a "enable" -d "Re-enable disabled account"
+complete -c subhop -n "__fish_use_subcommand" -a "priority" -d "Set account priority tier (0-1000)"
 complete -c subhop -n "__fish_use_subcommand" -a "usage" -d "Show quota and reset timers"
 complete -c subhop -n "__fish_use_subcommand" -a "rotate" -d "Rotate to highest-headroom account"
 complete -c subhop -n "__fish_use_subcommand" -a "run" -d "Launch isolated parallel session"
-complete -c subhop -n "__fish_use_subcommand" -a "reload" -d "Reload live agy multiplexer panes"
+complete -c subhop -n "__fish_use_subcommand" -a "reload" -d "Reload live agy/codex multiplexer panes"
 complete -c subhop -n "__fish_use_subcommand" -a "export" -d "Export encrypted account archive"
 complete -c subhop -n "__fish_use_subcommand" -a "import" -d "Import encrypted account archive"
 complete -c subhop -n "__fish_use_subcommand" -a "backup" -d "Manage vault backups"
 complete -c subhop -n "__fish_use_subcommand" -a "restore" -d "Restore vault backup"
 complete -c subhop -n "__fish_use_subcommand" -a "rebuild" -d "Rebuild registry from snapshots"
 complete -c subhop -n "__fish_use_subcommand" -a "init" -d "One-step onboarding"
-complete -c subhop -n "__fish_use_subcommand" -a "doctor" -d "Read-only health diagnostics"
-complete -c subhop -n "__fish_use_subcommand" -a "config" -d "Show or initialize config"
+complete -c subhop -n "__fish_use_subcommand" -a "doctor" -d "Health diagnostics and --fix self-healing"
+complete -c subhop -n "__fish_use_subcommand" -a "config" -d "Show, initialize, get, or set config"
 complete -c subhop -n "__fish_use_subcommand" -a "completion" -d "Generate shell completions"
+complete -c subhop -n "__fish_use_subcommand" -a "shell-init" -d "Emit one-liner shell setup"
 complete -c subhop -n "__fish_use_subcommand" -a "upgrade update" -d "Self-update from GitHub Releases"
 complete -c subhop -n "__fish_use_subcommand" -a "verify" -d "Verify binary SHA-256"
 complete -c subhop -n "__fish_use_subcommand" -a "version" -d "Print version info"
-complete -c subhop -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
-complete -c subhop -n "__fish_seen_subcommand_from use switch remove rm alias run" -a "(subhop __complete providers 2>/dev/null; subhop __complete accounts 2>/dev/null)"
-complete -c subhop -n "__fish_seen_subcommand_from use switch" -l best -d "Select and switch to best healthy account"
-complete -c subhop -n "__fish_seen_subcommand_from best use switch" -l strategy -xa "most-headroom weekly-first 5h-first" -d "Ranking strategy"
-complete -c subhop -n "__fish_seen_subcommand_from best use switch" -l bucket -xa "gemini claude fable claude/gpt codex" -d "Quota bucket filter"
-complete -c subhop -n "__fish_seen_subcommand_from best use switch" -l min-pct -x -d "Minimum remaining percent"
+complete -c subhop -n "__fish_seen_subcommand_from completion shell-init" -a "bash zsh fish"
+complete -c subhop -n "__fish_seen_subcommand_from shell-init" -l with-aliases -d "Add shb/shw/shs aliases"
+complete -c subhop -n "__fish_seen_subcommand_from shell-init" -l with-prompt -d "Add 0ms cache-only prompt helper"
+complete -c subhop -n "__fish_seen_subcommand_from use switch remove rm alias run disable enable priority" -a "(subhop __complete providers 2>/dev/null; subhop __complete accounts 2>/dev/null)"
+complete -c subhop -n "__fish_seen_subcommand_from use switch run" -l best -d "Select best healthy account"
+complete -c subhop -n "__fish_seen_subcommand_from best" -l all -d "Switch every multi-account provider to best"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l strategy -xa "most-headroom weekly-first 5h-first priority-weekly-first" -d "Ranking strategy"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l bucket -xa "gemini claude fable claude/gpt codex" -d "Quota bucket filter"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l min-pct -x -d "Minimum remaining percent"
 complete -c subhop -n "__fish_seen_subcommand_from best watch" -a "(subhop __complete providers 2>/dev/null)"
 complete -c subhop -n "__fish_seen_subcommand_from statusline" -l format -xa "compact short json" -d "Output format"
 complete -c subhop -n "__fish_seen_subcommand_from statusline" -l warn-pct -x -d "Warn threshold percent"
+complete -c subhop -n "__fish_seen_subcommand_from statusline" -l max-age -x -d "Stale threshold duration (default 10m)"
 complete -c subhop -n "__fish_seen_subcommand_from statusline" -l no-color -d "Disable ANSI colors"
-complete -c subhop -n "__fish_seen_subcommand_from statusline best use switch watch" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
+complete -c subhop -n "__fish_seen_subcommand_from doctor" -l fix -d "Safely repair deterministic local issues"
+complete -c subhop -n "__fish_seen_subcommand_from doctor" -l dry-run -d "Preview repairs without modifying files"
+complete -c subhop -n "__fish_seen_subcommand_from config" -n "not __fish_seen_subcommand_from get set" -a "get set" -d "Get or set a config key"
+complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
+complete -c subhop -n "__fish_seen_subcommand_from statusline best use switch watch doctor disable enable priority run" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
 `

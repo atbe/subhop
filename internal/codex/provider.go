@@ -1082,6 +1082,25 @@ func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (stor
 	}, nil
 }
 
+// DoctorPermissionTargets exposes Codex local auth.json for `doctor --fix`.
+func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
+	cp := p.codexPaths()
+	return []provider.DoctorPermissionTarget{
+		{Path: cp.AuthFile, Mode: 0o600},
+	}
+}
+
+// DoctorLockTargets exposes Codex local locks for `doctor --fix`.
+func (p *Provider) DoctorLockTargets() []provider.DoctorLockTarget {
+	return nil
+}
+
+// ReconcileQuarantinedLive reconciles healthy live Codex credentials and clears false quarantine.
+func (p *Provider) ReconcileQuarantinedLive(ctx context.Context, accountID string) (bool, error) {
+	_, healed := p.reconcileLiveForAccount(ctx, accountID)
+	return healed, nil
+}
+
 // Doctor runs read-only diagnostics for OpenAI Codex CLI health, security,
 // permissions, pending journals, token expiry, duplicate lineage, and active drift.
 func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {

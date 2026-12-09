@@ -31,6 +31,7 @@ type App struct {
 	Stdout         io.Writer
 	Stderr         io.Writer
 	IsTTY          func() bool
+	IsStderrTTY    func() bool
 	Now            func() time.Time
 	Getenv         func(string) string
 	HTTPClient     *http.Client
@@ -108,12 +109,29 @@ func (a *App) fail(g GlobalFlags, code int, err error) int {
 	return code
 }
 
-func stdoutIsTerminal() bool {
-	fi, err := os.Stdout.Stat()
+func fileIsTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
 	if err != nil {
 		return false
 	}
 	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func stdoutIsTerminal() bool {
+	return fileIsTerminal(os.Stdout)
+}
+
+func (a *App) stderrIsTTY() bool {
+	if a.IsStderrTTY != nil {
+		return a.IsStderrTTY()
+	}
+	if f, ok := a.Stderr.(*os.File); ok {
+		return fileIsTerminal(f)
+	}
+	return false
 }
 
 // Run executes the subhop CLI and returns the process exit code.
@@ -185,7 +203,7 @@ func Run(ctx context.Context, app *App, args []string) int {
 	case "doctor":
 		return app.cmdDoctor(ctx, g, rest)
 	case "config":
-		return app.cmdConfig(g, rest)
+		return app.cmdConfig(ctx, g, rest)
 	case "completion":
 		return app.cmdCompletion(g, rest)
 	case "__complete", "__complete-accounts":
@@ -254,8 +272,8 @@ Account Commands:
   list, ls       List saved accounts across providers with quota and reset timers
   use, switch    Switch active account ([provider] <alias|email|id|->, --best, or interactive picker)
   best           Select and switch to the best healthy account (--strategy, --bucket, --min-pct, --dry-run, --reload)
-  statusline     0ms strictly cache-only status bar snippet (--format compact|short|json, --warn-pct)
-  watch          Persistent alt-screen live quota dashboard (Enter switch, b best, r refresh, R reload)
+  statusline     0ms strictly cache-only status bar snippet (--format compact|short|json, --warn-pct, --max-age)
+  watch          Persistent alt-screen live quota dashboard (Enter switch, b best, / filter, s sort, a alias, d disable, r refresh, R reload)
   add            Adopt the currently logged-in CLI account into the vault
   login          Run an isolated login flow for a new account
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
@@ -269,13 +287,13 @@ Quota & Rotation Commands:
 
 Vault & System Commands:
   init           One-step onboarding: initialize config, adopt live accounts, run doctor
-  doctor         Read-only health audit (permissions, locks, journals, keyring/file drift)
+  doctor         Health audit and safe self-healing (--fix, --dry-run, --json)
   export         Write an encrypted PBKDF2 + AES-256-GCM account archive (no argv passphrase)
   import         Restore accounts from an encrypted export archive (--purge to replace)
   backup         List, create, or restore vault credential backups
   restore        Restore a vault backup snapshot
   rebuild        Reconstruct registry.json from authoritative vault snapshots
-  config         Inspect or initialize config.json (--init, --path, --json)
+  config         Inspect, initialize, get, or set config.json (config get/set <key> [value], --init, --path, --json)
   completion     Generate dynamic shell completions (bash, zsh, fish)
   upgrade        Self-update subhop from GitHub Releases with SHA-256 verification (alias: update)
   verify         Verify the running binary SHA-256 against official GitHub Release checksums

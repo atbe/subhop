@@ -2,11 +2,19 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
 	"github.com/atbe/subhop/internal/provider"
+)
+
+const (
+	defaultStatuslineWarnPct = 15.0
+	defaultStatuslineMaxAge  = 10 * time.Minute
 )
 
 type statuslineEntry struct {
@@ -28,13 +36,63 @@ type statuslineEntry struct {
 	Error         string     `json:"error,omitempty"`
 }
 
+func printStatuslineHelp(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  subhop statusline [provider] [flags]
+
+0ms strictly cache-only status bar snippet (never makes network calls or mutates cache leases).
+
+Flags:
+  --provider <name>      Filter by provider (agy|claude|codex)
+  --format <fmt>         Output format: compact, short, or json (default: compact)
+  --warn-pct <0-100>     Warn when remaining % is at or below this threshold (default: config warn_pct or 15)
+  --max-age <duration>   Append subtle stale marker (~) when cached quota is older than this duration (default: 10m)
+  --json                 Output JSON (shorthand for --format json)
+  --no-color             Disable ANSI colors
+  --color                Force ANSI colors
+  -h, --help             Show this help message and shell/tmux/starship snippets
+
+Snippets:
+  tmux (~/.tmux.conf):
+    set -g status-interval 15
+    set -g status-right '#(subhop statusline --format compact --no-color) | %H:%M'
+
+  zsh (~/.zshrc):
+    setopt PROMPT_SUBST
+    RPROMPT='$(subhop statusline --format compact --no-color)'
+
+  starship (~/.config/starship.toml):
+    [custom.subhop]
+    command = "subhop statusline --format compact --no-color"
+    when = "command -v subhop"
+    format = "[$output]($style) "
+`)
+}
+
 // cmdStatusline renders a 0ms strictly cache-only status bar snippet.
 // It NEVER performs network calls or mutates UsageCache leases.
 func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) int {
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			printStatuslineHelp(a.Stdout)
+			return 0
+		}
+		if arg == "--" {
+			break
+		}
+	}
+
+	warnDefault := defaultStatuslineWarnPct
+	if a.Settings.WarnPct > 0 {
+		warnDefault = float64(a.Settings.WarnPct)
+	}
+
 	fs := a.newFlagSet("statusline")
+	fs.Usage = func() { printStatuslineHelp(a.Stderr) }
 	provFlag := fs.String("provider", "", "filter by provider (agy|claude|codex)")
 	formatFlag := fs.String("format", "compact", "output format (compact|short|json)")
-	warnPctFlag := fs.Float64("warn-pct", 15, "warn when remaining %% is at or below this threshold")
+	warnPctFlag := fs.Float64("warn-pct", warnDefault, "warn when remaining %% is at or below this threshold")
+	maxAgeFlag := fs.Duration("max-age", defaultStatuslineMaxAge, "mark cached quota stale (~) when older than duration")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON (shorthand for --format json)")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
@@ -43,7 +101,11 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 		"provider": true,
 		"format":   true,
 		"warn-pct": true,
+		"max-age":  true,
 	})); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	g.JSON = *jsonOut
@@ -65,6 +127,9 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 
 	if *warnPctFlag < 0 || *warnPctFlag > 100 {
 		return a.fail(g, 2, fmt.Errorf("--warn-pct must be between 0 and 100 (got %v)", *warnPctFlag))
+	}
+	if *maxAgeFlag < 0 {
+		return a.fail(g, 2, fmt.Errorf("--max-age must be non-negative (got %s)", *maxAgeFlag))
 	}
 
 	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
@@ -111,7 +176,6 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 					}
 				}
 			}
-			entry.Label = statuslineLabel(entry.Alias, entry.Email, entry.AccountID)
 		}
 
 		// Strictly read-only UsageCache.Peek (ZERO network calls, ZERO lease mutation).
@@ -153,6 +217,9 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 						entry.Stale = true
 						entry.Error = ScrubSecrets(ce.LastError)
 					}
+					if *maxAgeFlag > 0 && !snap.FetchedAt.IsZero() && now.Sub(snap.FetchedAt) > *maxAgeFlag {
+						entry.Stale = true
+					}
 				} else if ce.LastError != "" {
 					entry.Stale = true
 					entry.Error = ScrubSecrets(ce.LastError)
@@ -163,11 +230,14 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 		entries = append(entries, entry)
 	}
 
+	assignStatuslineLabels(entries)
+
 	if format == "json" {
 		return writeJSON(a.Stdout, map[string]any{
 			"ok":        true,
 			"format":    "json",
 			"warn_pct":  *warnPctFlag,
+			"max_age":   maxAgeFlag.String(),
 			"providers": entries,
 		})
 	}
@@ -180,11 +250,82 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 	return 0
 }
 
-func statuslineLabel(alias, email, id string) string {
+// assignStatuslineLabels assigns concise labels across active entries:
+//   - Prefer alias when set.
+//   - Otherwise strip @domain to local-part.
+//   - When multiple active entries share a local-part across distinct domains,
+//     disambiguate with local@shortdomain (never including .com/.net/.ai/.xyz).
+func assignStatuslineLabels(entries []statuslineEntry) {
+	domainsByLocal := make(map[string]map[string]struct{})
+	for _, e := range entries {
+		if !e.LoggedIn || e.Alias != "" || e.Email == "" {
+			continue
+		}
+		local, domain, ok := splitEmailParts(e.Email)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(local)
+		if domainsByLocal[key] == nil {
+			domainsByLocal[key] = make(map[string]struct{})
+		}
+		domainsByLocal[key][strings.ToLower(domain)] = struct{}{}
+	}
+
+	for i := range entries {
+		e := &entries[i]
+		if !e.LoggedIn {
+			continue
+		}
+		disambiguate := false
+		if e.Alias == "" && e.Email != "" {
+			if local, _, ok := splitEmailParts(e.Email); ok {
+				if len(domainsByLocal[strings.ToLower(local)]) > 1 {
+					disambiguate = true
+				}
+			}
+		}
+		e.Label = statuslineLabelCompact(e.Alias, e.Email, e.AccountID, disambiguate)
+	}
+}
+
+func splitEmailParts(email string) (local, domain string, ok bool) {
+	email = strings.TrimSpace(email)
+	at := strings.IndexByte(email, '@')
+	if at <= 0 || at >= len(email)-1 {
+		return "", "", false
+	}
+	return email[:at], email[at+1:], true
+}
+
+func shortDomainLabel(domain string) string {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d == "" {
+		return ""
+	}
+	parts := strings.Split(d, ".")
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	if len(parts) >= 3 && (parts[0] == "mail" || parts[0] == "www") {
+		return parts[1]
+	}
+	return parts[0]
+}
+
+func statuslineLabelCompact(alias, email, id string, disambiguate bool) string {
 	if alias != "" {
 		return alias
 	}
 	if email != "" {
+		if local, domain, ok := splitEmailParts(email); ok {
+			if disambiguate {
+				if short := shortDomainLabel(domain); short != "" {
+					return local + "@" + short
+				}
+			}
+			return local
+		}
 		return email
 	}
 	if id != "" {
@@ -285,6 +426,9 @@ func formatStatuslineEntry(e statuslineEntry, format string, warnPct float64, pa
 		suffix := "%"
 		if e.Warn {
 			suffix = "%!"
+		}
+		if e.Stale {
+			suffix += "~"
 		}
 		pctToken = fmt.Sprintf("%s%.0f%s%s", col, *e.RemainingPct, suffix, pal.reset)
 	case e.Error != "":

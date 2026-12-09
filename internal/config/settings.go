@@ -16,6 +16,9 @@ const CurrentSettingsSchema = 1
 type Settings struct {
 	SchemaVersion     int    `json:"schema_version"`
 	DefaultProvider   string `json:"default_provider,omitempty"`
+	DefaultStrategy   string `json:"default_strategy,omitempty"`
+	WarnPct           int    `json:"warn_pct,omitempty"`
+	UsageFreshnessSec int    `json:"usage_freshness_sec,omitempty"`
 	EncryptSnapshots  bool   `json:"encrypt_snapshots"`
 	NoColor           bool   `json:"no_color,omitempty"`
 	NoUpdateCheck     bool   `json:"no_update_check,omitempty"`
@@ -42,8 +45,8 @@ func DefaultSettings() Settings {
 	}
 }
 
-// Normalize applies defaults to zero/invalid fields and applies env overrides.
-func (s Settings) Normalize() Settings {
+// NormalizeStored applies defaults to zero/invalid fields without baking transient env vars.
+func (s Settings) NormalizeStored() Settings {
 	d := DefaultSettings()
 	if s.SchemaVersion <= 0 {
 		s.SchemaVersion = d.SchemaVersion
@@ -53,6 +56,18 @@ func (s Settings) Normalize() Settings {
 		s.DefaultProvider = strings.ToLower(strings.TrimSpace(s.DefaultProvider))
 	default:
 		s.DefaultProvider = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(s.DefaultStrategy)) {
+	case "most-headroom", "weekly-first", "5h-first", "priority-weekly-first":
+		s.DefaultStrategy = strings.ToLower(strings.TrimSpace(s.DefaultStrategy))
+	default:
+		s.DefaultStrategy = ""
+	}
+	if s.WarnPct < 0 || s.WarnPct > 100 {
+		s.WarnPct = 0
+	}
+	if s.UsageFreshnessSec < 0 || s.UsageFreshnessSec > 86400 {
+		s.UsageFreshnessSec = 0
 	}
 	switch strings.ToLower(strings.TrimSpace(s.AgyStorageMode)) {
 	case "auto", "file", "keyring":
@@ -69,6 +84,12 @@ func (s Settings) Normalize() Settings {
 	if s.BackupRetention <= 0 {
 		s.BackupRetention = d.BackupRetention
 	}
+	return s
+}
+
+// Normalize applies defaults to zero/invalid fields and applies env overrides.
+func (s Settings) Normalize() Settings {
+	s = s.NormalizeStored()
 	if envTruthy(os.Getenv("NO_COLOR")) {
 		s.NoColor = true
 	}
@@ -93,12 +114,12 @@ func envTruthy(v string) bool {
 	}
 }
 
-// LoadSettings reads Settings from path, returning DefaultSettings if absent.
-func LoadSettings(path string) (Settings, error) {
+// LoadSettingsStored reads Settings from path without applying transient env overrides.
+func LoadSettingsStored(path string) (Settings, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return DefaultSettings().Normalize(), nil
+			return DefaultSettings().NormalizeStored(), nil
 		}
 		return Settings{}, fmt.Errorf("read settings: %w", err)
 	}
@@ -106,12 +127,21 @@ func LoadSettings(path string) (Settings, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return Settings{}, fmt.Errorf("parse settings: %w", err)
 	}
+	return s.NormalizeStored(), nil
+}
+
+// LoadSettings reads Settings from path, returning DefaultSettings if absent.
+func LoadSettings(path string) (Settings, error) {
+	s, err := LoadSettingsStored(path)
+	if err != nil {
+		return Settings{}, err
+	}
 	return s.Normalize(), nil
 }
 
 // SaveSettings atomically persists Settings to path with 0600 permissions.
 func SaveSettings(path string, s Settings) error {
-	s = s.Normalize()
+	s = s.NormalizeStored()
 	if err := EnsurePrivateDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("ensure settings dir: %w", err)
 	}

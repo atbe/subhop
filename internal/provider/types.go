@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -135,6 +136,36 @@ type ManagedRunner interface {
 // UsageCache leases and support bypassing freshness/backoff floors on explicit refresh.
 type ForceQuotaFetcher interface {
 	FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (QuotaSnapshot, error)
+}
+
+// DoctorPermissionTarget describes a local file or directory whose Unix permissions
+// can be safely tightened to Mode by `subhop doctor --fix`.
+type DoctorPermissionTarget struct {
+	Path  string
+	Mode  os.FileMode
+	IsDir bool
+}
+
+// DoctorLockTarget describes a local lock file or directory eligible for stale cleanup
+// by `subhop doctor --fix`.
+type DoctorLockTarget struct {
+	Path       string
+	StaleAfter time.Duration
+	IsDir      bool
+}
+
+// DoctorFixProvider is optionally implemented by providers that expose deterministic
+// local repair targets and false-quarantine reconciliation for `subhop doctor --fix`.
+type DoctorFixProvider interface {
+	DoctorPermissionTargets() []DoctorPermissionTarget
+	DoctorLockTargets() []DoctorLockTarget
+	ReconcileQuarantinedLive(ctx context.Context, accountID string) (bool, error)
+}
+
+// DoctorReadOnlyProvider is optionally implemented by providers whose Doctor() may
+// auto-reconcile state, allowing `doctor --fix --dry-run` to stay strictly read-only.
+type DoctorReadOnlyProvider interface {
+	DoctorReadOnly(ctx context.Context, reg *store.Registry) []DoctorCheck
 }
 
 // Registry holds registered Provider implementations keyed by name.
