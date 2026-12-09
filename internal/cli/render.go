@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/rank"
 )
 
 type palette struct {
@@ -438,6 +439,27 @@ func FormatResetDisplay(t *time.Time, now time.Time) string {
 	return fmt.Sprintf("resets in %s (%s)", rel, abs)
 }
 
+func renderPaceCue(b *provider.Bucket, p palette, now time.Time) string {
+	if b == nil {
+		return ""
+	}
+	pace := rank.ComputePace(b.RemainingPct, b.Window, b.ResetsAt, now)
+	badge := pace.FormatPaceBadge()
+	if badge == "" {
+		return ""
+	}
+	col := p.dim
+	switch pace.Status {
+	case rank.PaceFast:
+		col = p.amber
+	case rank.PaceCritical:
+		col = p.red
+	case rank.PaceSurplus:
+		col = p.dim
+	}
+	return fmt.Sprintf("  %s· %s%s", col, badge, p.reset)
+}
+
 func formatWindowLine(indent, label, winLabel string, b *provider.Bucket, p palette, now time.Time, suffix string) string {
 	lbl := label
 	if len(lbl) > 10 {
@@ -448,6 +470,9 @@ func formatWindowLine(indent, label, winLabel string, b *provider.Bucket, p pale
 	line := fmt.Sprintf("%s%s%-10s%s  %s%-3s%s %s", indent, p.dim, lbl, p.reset, p.dim, winLabel, p.reset, bar)
 	if reset != "" {
 		line += fmt.Sprintf("  %s%s%s", p.dim, reset, p.reset)
+	}
+	if paceCue := renderPaceCue(b, p, now); paceCue != "" {
+		line += paceCue
 	}
 	if suffix != "" {
 		line += suffix

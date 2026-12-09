@@ -373,3 +373,40 @@ func TestImportPurgeFailurePreservesExistingVault(t *testing.T) {
 		t.Fatalf("partial acct_new1 snapshot was not rolled back: %v", err)
 	}
 }
+
+func TestAccountRecordPriorityAndDisabledCompat(t *testing.T) {
+	v := openTestVault(t, false)
+	// Legacy registry JSON without priority or disabled fields loads cleanly with zero defaults.
+	legacy := []byte(`{
+  "schema_version": 1,
+  "providers": {"agy": {"active_id": "a1"}},
+  "accounts": [{"id": "a1", "provider": "agy", "email": "a1@example.com", "fingerprint": "fp1"}]
+}`)
+	if err := WriteFileAtomic(v.Paths().RegistryFile, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := v.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry legacy: %v", err)
+	}
+	rec, ok := reg.FindAccount("agy", "a1")
+	if !ok || rec.Priority != 0 || rec.Disabled {
+		t.Fatalf("unexpected legacy defaults: %+v ok=%v", rec, ok)
+	}
+
+	// Updating priority & disabled persists cleanly and round-trips.
+	rec.Priority = 250
+	rec.Disabled = true
+	reg.UpsertAccount(rec)
+	if err := v.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	reloaded, err := v.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry reloaded: %v", err)
+	}
+	got, ok := reloaded.FindAccount("agy", "a1")
+	if !ok || got.Priority != 250 || !got.Disabled {
+		t.Fatalf("expected priority=250 disabled=true, got %+v ok=%v", got, ok)
+	}
+}

@@ -374,9 +374,6 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if !ok {
 		return provider.SwitchResult{}, fmt.Errorf("codex account %q not found", targetID)
 	}
-	if targetRec.Disabled && !opts.Force {
-		return provider.SwitchResult{}, fmt.Errorf("codex account %q is disabled", targetID)
-	}
 	if targetRec.Quarantined && !opts.Force {
 		if p.reconcileLiveForAccountWithToolLock(ctx, cp, reg, &targetRec) {
 			_ = p.vault.SaveRegistry(reg)
@@ -451,6 +448,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		Provider: ProviderName,
 		ToID:     targetRec.ID,
 		ToDesc:   accountDesc(targetRec),
+	}
+	if targetRec.Disabled {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("codex account %q is disabled (skipped by best/rotate; run 'subhop enable codex %s' to re-enable)", targetID, targetID))
 	}
 	if outgoingRec != nil {
 		res.FromID = outgoingRec.ID

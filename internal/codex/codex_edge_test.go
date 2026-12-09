@@ -202,12 +202,16 @@ func TestSwitchGuardsCorruptWipedForeignAndQuarantineSelfHeal(t *testing.T) {
 		t.Fatalf("expected alice quarantine cleared after self-heal")
 	}
 
-	// Disabled account blocks switch unless --force.
+	// Disabled account remains manually switchable via explicit Switch with a warning (skipped by best/rotate).
 	aliceAfter.Disabled = true
 	reg.UpsertAccount(aliceAfter)
 	_ = vault.SaveRegistry(reg)
-	if _, err := p.Switch(ctx, aliceRec.ID, provider.SwitchOptions{}); err == nil {
-		t.Fatalf("expected disabled account error")
+	disRes, err := p.Switch(ctx, aliceRec.ID, provider.SwitchOptions{})
+	if err != nil {
+		t.Fatalf("expected explicit Switch to disabled account to succeed, got %v", err)
+	}
+	if len(disRes.Warnings) == 0 || !strings.Contains(disRes.Warnings[0], "is disabled") {
+		t.Fatalf("expected disabled warning on explicit Switch, got %+v", disRes.Warnings)
 	}
 
 	// Pending journal for another provider blocks codex switch.

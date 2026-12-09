@@ -15,9 +15,10 @@ import (
 type Strategy string
 
 const (
-	StrategyMostHeadroom Strategy = "most-headroom"
-	StrategyWeeklyFirst  Strategy = "weekly-first"
-	Strategy5hFirst      Strategy = "5h-first"
+	StrategyMostHeadroom        Strategy = "most-headroom"
+	StrategyWeeklyFirst         Strategy = "weekly-first"
+	Strategy5hFirst             Strategy = "5h-first"
+	StrategyPriorityWeeklyFirst Strategy = "priority-weekly-first"
 
 	DefaultMinPct = 5.0
 )
@@ -31,17 +32,20 @@ func ParseStrategy(s string) (Strategy, error) {
 		return StrategyWeeklyFirst, nil
 	case string(Strategy5hFirst):
 		return Strategy5hFirst, nil
+	case string(StrategyPriorityWeeklyFirst):
+		return StrategyPriorityWeeklyFirst, nil
 	default:
-		return "", fmt.Errorf("unknown strategy %q (expected most-headroom, weekly-first, or 5h-first)", s)
+		return "", fmt.Errorf("unknown strategy %q (expected most-headroom, weekly-first, 5h-first, or priority-weekly-first)", s)
 	}
 }
 
 // Options configures candidate filtering and ranking.
 type Options struct {
-	Strategy Strategy
-	Bucket   string
-	MinPct   float64
-	HasMin   bool // distinguishes explicit MinPct == 0 from unset default
+	Strategy     Strategy
+	Bucket       string
+	MinPct       float64
+	HasMin       bool // distinguishes explicit MinPct == 0 from unset default
+	MinInclusive bool // when true, requires remaining >= MinPct (used by rotate --min-remaining)
 }
 
 // Candidate captures the evaluation outcome for a single account.
@@ -181,7 +185,7 @@ func SelectBest(
 
 	cands := make([]Candidate, 0, len(accounts))
 	for _, acct := range accounts {
-		c := evaluateCandidate(acct, quotas, activeID, bucketFilter, minPct)
+		c := evaluateCandidate(acct, quotas, activeID, bucketFilter, minPct, opts.MinInclusive)
 		cands = append(cands, c)
 	}
 
@@ -215,6 +219,7 @@ func evaluateCandidate(
 	activeID string,
 	bucketFilter string,
 	minPct float64,
+	minInclusive bool,
 ) Candidate {
 	c := Candidate{
 		Record: acct,
@@ -277,20 +282,31 @@ func evaluateCandidate(
 	c.LimitingGroup = limGrp
 	c.NextReset, c.FiveHReset, c.WeeklyReset = extractResets(buckets)
 
+	belowMin := func(v float64) bool {
+		if minInclusive {
+			return v < minPct
+		}
+		return v <= minPct
+	}
+
 	// On Claude, account-wide 5h/7d buckets gate model-specific buckets (e.g. Fable/Opus/Sonnet):
 	// an account with 0% on account-wide 5h cannot serve even if the model bucket is 80%.
 	if bucketFilter != "" && strings.EqualFold(acct.Provider, "claude") {
 		for _, b := range q.Buckets {
 			idLow := strings.ToLower(strings.TrimSpace(b.ID))
-			if (idLow == "5h" || idLow == "7d") && b.RemainingPct <= minPct {
+			if (idLow == "5h" || idLow == "7d") && belowMin(b.RemainingPct) {
 				c.SkipReason = fmt.Sprintf("account-wide %s limit exhausted (%.0f%% <= %.0f%%)", b.ID, b.RemainingPct, minPct)
 				return c
 			}
 		}
 	}
 
-	if rem <= minPct {
-		c.SkipReason = fmt.Sprintf("exhausted (%.0f%% <= %.0f%%)", rem, minPct)
+	if belowMin(rem) {
+		if minInclusive {
+			c.SkipReason = fmt.Sprintf("below minimum (%.0f%% < %.0f%%)", rem, minPct)
+		} else {
+			c.SkipReason = fmt.Sprintf("exhausted (%.0f%% <= %.0f%%)", rem, minPct)
+		}
 		return c
 	}
 
@@ -341,6 +357,13 @@ func candidateBefore(a, b Candidate, strategy Strategy) bool {
 			}
 		case Strategy5hFirst:
 			if cmp := compareResetAsc(a.FiveHReset, b.FiveHReset); cmp != 0 {
+				return cmp < 0
+			}
+		case StrategyPriorityWeeklyFirst:
+			if a.Record.Priority != b.Record.Priority {
+				return a.Record.Priority > b.Record.Priority
+			}
+			if cmp := compareResetAsc(a.WeeklyReset, b.WeeklyReset); cmp != 0 {
 				return cmp < 0
 			}
 		}
@@ -444,4 +467,61 @@ func summarizeIneligible(cands []Candidate, bucketFilter string, minPct float64)
 		return fmt.Sprintf("no eligible account above %.0f%% remaining for bucket %q", minPct, bucketFilter)
 	}
 	return fmt.Sprintf("no eligible account above %.0f%% remaining", minPct)
+}
+
+// SelectRotation evaluates whether the active account should rotate away and delegates
+// backup candidate selection to SelectBest so rotate and best share one ranking engine.
+func SelectRotation(
+	provName string,
+	accounts []store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	activeID string,
+	thresholdPct, minBackupPct int,
+	force bool,
+	opts Options,
+) provider.RotateDecision {
+	decision := provider.RotateDecision{CurrentID: activeID}
+	bucketFilter := strings.TrimSpace(opts.Bucket)
+
+	// Evaluate the active account's filtered remaining quota to decide whether rotation is needed.
+	if activeID != "" {
+		for _, acct := range accounts {
+			if acct.ID == activeID {
+				activeCand := evaluateCandidate(acct, quotas, activeID, bucketFilter, 0, true)
+				if activeCand.RemainingPct != nil && activeCand.Healthy {
+					decision.CurrentRem = *activeCand.RemainingPct
+					if !force && *activeCand.RemainingPct > float64(thresholdPct) {
+						decision.Reason = fmt.Sprintf("active account healthy (%.0f%% remaining > %d%% threshold)", *activeCand.RemainingPct, thresholdPct)
+						return decision
+					}
+				}
+				break
+			}
+		}
+	}
+
+	others := make([]store.AccountRecord, 0, len(accounts))
+	for _, acct := range accounts {
+		if acct.ID != activeID {
+			others = append(others, acct)
+		}
+	}
+
+	rankOpts := opts
+	rankOpts.Bucket = bucketFilter
+	rankOpts.MinPct = float64(minBackupPct)
+	rankOpts.HasMin = true
+	rankOpts.MinInclusive = true
+
+	bestRes := SelectBest(provName, others, quotas, "", rankOpts)
+	if !bestRes.Found || bestRes.Best == nil || bestRes.Best.RemainingPct == nil {
+		decision.Reason = fmt.Sprintf("no eligible backup account with >= %d%% remaining quota", minBackupPct)
+		return decision
+	}
+
+	decision.ShouldSwitch = true
+	decision.TargetID = bestRes.Best.Record.ID
+	decision.TargetRem = *bestRes.Best.RemainingPct
+	decision.Reason = fmt.Sprintf("selected %s (%.0f%% remaining via %s)", bestRes.Best.Record.ID, *bestRes.Best.RemainingPct, bestRes.Strategy)
+	return decision
 }
