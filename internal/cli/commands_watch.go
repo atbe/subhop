@@ -17,6 +17,7 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("watch")
 	provFlag := fs.String("provider", a.Settings.DefaultProvider, "initial provider tab filter (claude|agy|codex)")
 	intervalFlag := fs.Duration("interval", defaultWatchTickInterval, "local redraw and cache-cadence poll check interval")
+	autoFlag := fs.Bool("auto", false, "automatically switch away when an active account hits its configured limit")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
 
@@ -76,8 +77,12 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 		}
 	}
 
+	title := "subhop watch"
+	if *autoFlag {
+		title = "subhop watch [auto]"
+	}
 	err = RunWatchTUI(ctx, a.Stdin, a.Stdout, PickOptions{
-		HeaderTitle:   "subhop watch",
+		HeaderTitle:   title,
 		InitialFilter: provFilter,
 		ProviderNames: a.Registry.Names(),
 		Slots:         cachedSlots,
@@ -98,6 +103,22 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 				ForceRefresh: false,
 				ShowProgress: false,
 			})
+			if *autoFlag {
+				autoOpts := a.defaultAutoTickOptions(a.Settings)
+				if provFilter != "" {
+					autoOpts.Providers = []string{provFilter}
+				}
+				if rep, aerr := a.executeAutoTick(actx, autoOpts); aerr == nil && rep.SwitchedCount > 0 {
+					if afterReg, rerr := a.Vault.LoadRegistry(); rerr == nil {
+						updated, _, _ = a.buildSlotsWithOptions(actx, afterReg, watchProviders, true, quotaFetchOptions{
+							AutoFetch:    false,
+							ForceRefresh: false,
+							ShowProgress: false,
+						})
+					}
+					return updated, true, nil
+				}
+			}
 			return updated, needsFetch, nil
 		},
 		// Manual 'r' refresh still honors active HTTP 429 backoffs inside UsageCache.Reserve.

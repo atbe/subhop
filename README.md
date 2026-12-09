@@ -122,8 +122,9 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `list` (`ls`) | Grouped account view across providers with quota headroom (`--provider`, `--no-usage`, `--json`) |
 | `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--best`, `--reload`, `--dry-run`, `--sync-desktop`) |
 | `best` | Rank and switch to the best healthy account (`--all`, `--strategy most-headroom\|weekly-first\|5h-first\|priority-weekly-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`) |
+| `auto` | Automatic limit detection and failover with cooldown, hysteresis, rate cap, and optional user timer (`status`, `tick`, `run`, `on`, `off`, `install`, `uninstall`) |
 | `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--max-age`, `--no-color`) |
-| `watch` | Persistent alt-screen live quota dashboard (`/`, `s`, `b`, `a`, `d`, `r`, `R`, live pane badges) |
+| `watch` | Persistent alt-screen live quota dashboard (`/`, `s`, `b`, `a`, `d`, `r`, `R`, `--auto`, live pane badges) |
 | `reload` | Reload live `agy` or `codex` panes in `rex`/`tmux` with conversation-ID & startup-flag preservation (`--provider`, `--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
 | `run` | Launch an isolated parallel `claude`, `agy`, or `codex` session (`--best`, `--follow-active`, `--cross-account-resume`, `--resume <id>`) |
 | `add` / `login` | Adopt the live CLI account or run an isolated login (`--provider`, `--alias`, `--activate`) |
@@ -141,13 +142,14 @@ See [docs/cli.md](docs/cli.md) for every flag, environment variable, and trouble
 
 ## Formally verified protocols (TLA+)
 
-Five critical state machines are modeled in TLA+ under [`specs/`](specs/) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit, paired with executable trace-driven chaos conformance tests under [`internal/chaos/`](internal/chaos/):
+Six critical state machines are modeled in TLA+ under [`specs/`](specs/) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit, paired with executable trace-driven chaos conformance tests under [`internal/chaos/`](internal/chaos/):
 
 - **[`SwitchProtocol.tla`](specs/SwitchProtocol.tla)**: 6 safety invariants (`MutualExclusion`, `NoSlotPoisoning`, `NoLostRefreshToken`, `LiveCredentialFresh`, `NoFreshLockStolen`, `NoUnjournaledSplitBrain`) across **71,439 generated / 24,424 distinct states** + 4 buggy counterexamples.
 - **[`KeyringFallbackAndRecovery.tla`](specs/KeyringFallbackAndRecovery.tla)**: OS keyring outage fallback, split-brain prevention, and non-wedging journal recovery across **3,930 generated / 996 distinct states** + 3 buggy counterexamples.
 - **[`ReloadHandoff.tla`](specs/ReloadHandoff.tla)**: `rex`/`tmux` pane reload safety, flag preservation, shell-injection rejection, and orphaned-pane prevention across **5,428 generated / 3,582 distinct states** + 4 buggy counterexamples.
 - **[`LiveTokenReconcile.tla`](specs/LiveTokenReconcile.tla)**: Single-use refresh-token live reconciliation and false-quarantine self-healing across **50 generated / 20 distinct states** + 2 buggy counterexamples.
 - **[`BestSelection.tla`](specs/BestSelection.tla)**: Strategy optimality (including `priority-weekly-first`), quarantined/exhausted/errored hard safety filters, and zero-churn `already_best` invariant + buggy counterexamples.
+- **[`AutoFailover.tla`](specs/AutoFailover.tla)**: Limit-triggered automatic failover, fail-closed active quota errors, cooldown, hysteresis (`MinPct` + `MinGainPct`), and rolling switch rate caps across **37,200 generated / 6,707 distinct states** + 4 buggy counterexamples.
 
 ```sh
 task check   # fmt, golangci-lint, vet, chaos conformance, race tests (>=70% cover), cross-compile, everystate TLA+

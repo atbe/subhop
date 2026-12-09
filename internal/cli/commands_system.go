@@ -896,6 +896,17 @@ func configKeyList() []string {
 		"rotate_threshold_pct",
 		"min_backup_quota_pct",
 		"backup_retention",
+		"auto_failover",
+		"auto_providers",
+		"auto_strategy",
+		"auto_bucket",
+		"auto_trigger_pct",
+		"auto_min_pct",
+		"auto_min_gain_pct",
+		"auto_cooldown_sec",
+		"auto_max_switches_per_hour",
+		"auto_interval_sec",
+		"auto_failover_reload",
 	}
 }
 
@@ -931,6 +942,28 @@ func canonicalConfigKey(raw string) (string, error) {
 		return "min_backup_quota_pct", nil
 	case "backup_retention":
 		return "backup_retention", nil
+	case "auto_failover":
+		return "auto_failover", nil
+	case "auto_providers":
+		return "auto_providers", nil
+	case "auto_strategy":
+		return "auto_strategy", nil
+	case "auto_bucket":
+		return "auto_bucket", nil
+	case "auto_trigger_pct":
+		return "auto_trigger_pct", nil
+	case "auto_min_pct":
+		return "auto_min_pct", nil
+	case "auto_min_gain_pct":
+		return "auto_min_gain_pct", nil
+	case "auto_cooldown_sec":
+		return "auto_cooldown_sec", nil
+	case "auto_max_switches_per_hour":
+		return "auto_max_switches_per_hour", nil
+	case "auto_interval_sec":
+		return "auto_interval_sec", nil
+	case "auto_failover_reload":
+		return "auto_failover_reload", nil
 	default:
 		return "", fmt.Errorf("unknown config key %q (valid keys: %s)", raw, strings.Join(configKeyList(), ", "))
 	}
@@ -966,6 +999,28 @@ func getConfigValue(s config.Settings, key string) (any, string) {
 		return s.MinBackupQuota, strconv.Itoa(s.MinBackupQuota)
 	case "backup_retention":
 		return s.BackupRetention, strconv.Itoa(s.BackupRetention)
+	case "auto_failover":
+		return s.AutoFailover, strconv.FormatBool(s.AutoFailover)
+	case "auto_providers":
+		return s.AutoProviders, s.AutoProviders
+	case "auto_strategy":
+		return s.AutoStrategy, s.AutoStrategy
+	case "auto_bucket":
+		return s.AutoBucket, s.AutoBucket
+	case "auto_trigger_pct":
+		return s.AutoTriggerPct, strconv.Itoa(s.AutoTriggerPct)
+	case "auto_min_pct":
+		return s.AutoMinPct, strconv.Itoa(s.AutoMinPct)
+	case "auto_min_gain_pct":
+		return s.AutoMinGainPct, strconv.Itoa(s.AutoMinGainPct)
+	case "auto_cooldown_sec":
+		return s.AutoCooldownSec, strconv.Itoa(s.AutoCooldownSec)
+	case "auto_max_switches_per_hour":
+		return s.AutoMaxSwitchesPerHour, strconv.Itoa(s.AutoMaxSwitchesPerHour)
+	case "auto_interval_sec":
+		return s.AutoIntervalSec, strconv.Itoa(s.AutoIntervalSec)
+	case "auto_failover_reload":
+		return s.AutoFailoverReload, strconv.FormatBool(s.AutoFailoverReload)
 	default:
 		return nil, ""
 	}
@@ -1079,6 +1134,88 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 			return fmt.Errorf("invalid backup_retention %q (expected integer 1..100)", rawVal)
 		}
 		s.BackupRetention = n
+	case "auto_failover":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.AutoFailover = b
+	case "auto_providers":
+		v := strings.ToLower(val)
+		if v == "" || v == "all" || v == "none" || v == "unset" {
+			s.AutoProviders = ""
+			return nil
+		}
+		var cleaned []string
+		for _, part := range strings.Split(v, ",") {
+			p := strings.TrimSpace(part)
+			switch p {
+			case "claude", "agy", "codex":
+				cleaned = append(cleaned, p)
+			default:
+				return fmt.Errorf("invalid auto_providers entry %q (expected claude, agy, codex, or all)", p)
+			}
+		}
+		s.AutoProviders = strings.Join(cleaned, ",")
+	case "auto_strategy":
+		v := strings.ToLower(val)
+		switch v {
+		case "", "none", "unset":
+			s.AutoStrategy = ""
+		case "most-headroom", "weekly-first", "5h-first", "priority-weekly-first":
+			s.AutoStrategy = v
+		default:
+			return fmt.Errorf("invalid auto_strategy %q (expected most-headroom, weekly-first, 5h-first, priority-weekly-first, or none)", rawVal)
+		}
+	case "auto_bucket":
+		v := strings.ToLower(val)
+		if v == "none" || v == "unset" {
+			s.AutoBucket = ""
+		} else {
+			s.AutoBucket = v
+		}
+	case "auto_trigger_pct":
+		n, err := parseConfigIntRange(val, "auto_trigger_pct", 0, 99)
+		if err != nil {
+			return err
+		}
+		s.AutoTriggerPct = n
+	case "auto_min_pct":
+		n, err := parseConfigIntRange(val, "auto_min_pct", 1, 100)
+		if err != nil {
+			return err
+		}
+		s.AutoMinPct = n
+	case "auto_min_gain_pct":
+		n, err := parseConfigIntRange(val, "auto_min_gain_pct", 1, 100)
+		if err != nil {
+			return err
+		}
+		s.AutoMinGainPct = n
+	case "auto_cooldown_sec":
+		n, err := parseConfigIntRange(val, "auto_cooldown_sec", 30, 86400)
+		if err != nil {
+			return err
+		}
+		s.AutoCooldownSec = n
+	case "auto_max_switches_per_hour":
+		n, err := parseConfigIntRange(val, "auto_max_switches_per_hour", 1, 60)
+		if err != nil {
+			return err
+		}
+		s.AutoMaxSwitchesPerHour = n
+	case "auto_interval_sec":
+		n, err := parseConfigIntRange(val, "auto_interval_sec", 15, 3600)
+		if err != nil {
+			return err
+		}
+		s.AutoIntervalSec = n
+	case "auto_failover_reload":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.AutoFailoverReload = b
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
@@ -1162,6 +1299,8 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	_, _ = fmt.Fprintf(a.Stdout, "Agy storage mode: %s\n", settings.AgyStorageMode)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy desktop sync: %v\n", settings.AgyDesktopSync)
 	_, _ = fmt.Fprintf(a.Stdout, "Auto reload:      %v\n", settings.AutoReload)
+	_, _ = fmt.Fprintf(a.Stdout, "Auto failover:    %v (trigger<=%d%%, min>=%d%%, cooldown=%ds, reload=%v)\n",
+		settings.AutoFailover, settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoCooldownSec, settings.AutoFailoverReload)
 	_, _ = fmt.Fprintf(a.Stdout, "Default strategy: %s\n", strategyLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Warn threshold:   %s\n", warnLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Usage freshness:  %s\n", freshnessLabel)

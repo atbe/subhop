@@ -126,8 +126,8 @@ _subhop_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="status statusline whoami current active list ls use switch best watch add login remove rm alias disable enable priority usage rotate run reload export import backup restore rebuild init doctor config completion shell-init upgrade update verify version help"
-  config_keys="auto_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
+  cmds="status statusline whoami current active list ls use switch best auto watch add login remove rm alias disable enable priority usage rotate run reload export import backup restore rebuild init doctor config completion shell-init upgrade update verify version help"
+  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -186,12 +186,19 @@ _subhop_completions() {
         COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
       ;;
+    auto)
+      if [[ ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "status tick run on off enable disable install uninstall help" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "--provider --strategy --bucket --trigger-pct --min-pct --min-gain-pct --cooldown --max-per-hour --interval --reload --no-reload --mux --prompt --no-prompt --dry-run --daemon --json --no-color --color" -- "${cur}") )
+      fi
+      ;;
     statusline)
       COMPREPLY=( $(compgen -W "--provider --format --warn-pct --max-age --json --no-color --color --help" -- "${cur}") )
       ;;
     watch)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --interval --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --interval --auto --no-color --color" -- "${cur}") )
       else
         COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
@@ -281,7 +288,10 @@ _subhop_providers() {
 
 _subhop_config_keys() {
   _values 'config key' \
-    auto_reload default_provider default_strategy storage_mode agy_desktop_sync \
+    auto_reload auto_failover auto_providers auto_strategy auto_bucket \
+    auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec \
+    auto_max_switches_per_hour auto_interval_sec auto_failover_reload \
+    default_provider default_strategy storage_mode agy_desktop_sync \
     warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check \
     share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention
 }
@@ -299,6 +309,7 @@ _subhop() {
     'use:Switch active account (--best or interactive picker)'
     'switch:Alias for use'
     'best:Select and switch to the best healthy account'
+    'auto:Automatic limit detection and failover (status, tick, run, on, off, install, uninstall)'
     'watch:Persistent alt-screen live quota dashboard'
     'add:Adopt currently logged-in CLI account'
     'login:Run isolated login for a new account'
@@ -388,8 +399,30 @@ _subhop() {
       _arguments \
         '--provider[Initial provider tab filter]:provider:_subhop_providers' \
         '--interval[Refresh check interval]:duration:' \
+        '--auto[Auto-failover when active account hits limit]' \
         '--no-color[Disable ANSI colors]' \
         '1:provider:_subhop_providers'
+      ;;
+    auto)
+      if (( CURRENT == 3 )); then
+        _values 'subcommand' status tick run on off enable disable install uninstall help
+      else
+        _arguments \
+          '--provider[Target provider(s)]:provider:_subhop_providers' \
+          '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
+          '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
+          '--trigger-pct[Switch when active remaining percent <= value]:pct:' \
+          '--min-pct[Minimum candidate remaining percent]:pct:' \
+          '--min-gain-pct[Minimum headroom gain over active]:pct:' \
+          '--cooldown[Per-provider switch cooldown]:duration:' \
+          '--max-per-hour[Max switches per provider per hour]:count:' \
+          '--interval[Polling interval for run/install]:duration:' \
+          '--reload[Reload idle/stalled agy/codex panes after switch]' \
+          '--no-reload[Skip pane reload after switch]' \
+          '--dry-run[Preview without switching]' \
+          '--daemon[Honor config auto_failover flag]' \
+          '--json[Output JSON]'
+      fi
       ;;
     remove|rm|alias|disable|enable|priority)
       _arguments \
@@ -453,6 +486,7 @@ complete -c subhop -n "__fish_use_subcommand" -a "whoami current active" -d "Ins
 complete -c subhop -n "__fish_use_subcommand" -a "list ls" -d "List saved accounts"
 complete -c subhop -n "__fish_use_subcommand" -a "use switch" -d "Switch active account"
 complete -c subhop -n "__fish_use_subcommand" -a "best" -d "Select and switch to best healthy account"
+complete -c subhop -n "__fish_use_subcommand" -a "auto" -d "Automatic limit detection and failover"
 complete -c subhop -n "__fish_use_subcommand" -a "watch" -d "Persistent alt-screen live quota dashboard"
 complete -c subhop -n "__fish_use_subcommand" -a "add" -d "Adopt live CLI account"
 complete -c subhop -n "__fish_use_subcommand" -a "login" -d "Run isolated account login"
@@ -495,6 +529,8 @@ complete -c subhop -n "__fish_seen_subcommand_from statusline" -l no-color -d "D
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l fix -d "Safely repair deterministic local issues"
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l dry-run -d "Preview repairs without modifying files"
 complete -c subhop -n "__fish_seen_subcommand_from config" -n "not __fish_seen_subcommand_from get set" -a "get set" -d "Get or set a config key"
-complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
-complete -c subhop -n "__fish_seen_subcommand_from statusline best use switch watch doctor disable enable priority run" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
+complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
+complete -c subhop -n "__fish_seen_subcommand_from auto" -n "not __fish_seen_subcommand_from status tick run on off enable disable install uninstall" -a "status tick run on off enable disable install uninstall" -d "Auto-failover subcommand"
+complete -c subhop -n "__fish_seen_subcommand_from watch" -l auto -d "Auto-failover when active account hits limit"
+complete -c subhop -n "__fish_seen_subcommand_from statusline best auto use switch watch doctor disable enable priority run" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
 `

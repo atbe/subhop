@@ -947,4 +947,18 @@ func TestP1RegressionGuards(t *testing.T) {
 			t.Fatalf("unexpected preserved flags: %+v", flags)
 		}
 	})
+
+	t.Run("capacity_exhausted_agy_pane_is_reloadable", func(t *testing.T) {
+		capText := strings.Join([]string{
+			"⚠ You have exhausted your capacity on this model. Your quota will reset after 1h58m30s.",
+			"────────────────────────────────────────",
+			"> ",
+			"────────────────────────────────────────",
+			"Gemini 4 Neon · High   ? for shortcuts",
+		}, "\n")
+		a := ClassifyPane(Pane{ID: "%1"}, capText)
+		if a.State != StateIdle || !strings.Contains(a.Reason, "quota-stalled") {
+			t.Fatalf("expected quota-stalled idle state, got %+v", a)
+		}
+	})
 }
