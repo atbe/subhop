@@ -72,7 +72,7 @@ tasks:
         awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
 
   model:
-    desc: Run everystate TLA+ verification across all 6 protocol specs (21 Buggy counterexamples + 6 Fixed passes)
+    desc: Run everystate TLA+ verification across all 6 protocol specs (22 Buggy counterexamples + 6 Fixed passes)
     cmds:
       - |
         if command -v everystate >/dev/null 2>&1; then
@@ -117,7 +117,8 @@ tasks:
           specs/ReloadHandoffBuggyKillBusyOrSelf.cfg \
           specs/ReloadHandoffBuggyDropFlags.cfg \
           specs/ReloadHandoffBuggyShellInject.cfg \
-          specs/ReloadHandoffBuggyOrphanedPane.cfg; do
+          specs/ReloadHandoffBuggyOrphanedPane.cfg \
+          specs/ReloadHandoffBuggyVerifyExit.cfg; do
           check_buggy specs/ReloadHandoff.tla "$cfg"
         done
         $EVERYSTATE -config specs/ReloadHandoff.cfg specs/ReloadHandoff.tla

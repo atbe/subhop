@@ -4,6 +4,17 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.5.0
+
+- Added automatic limit-detection failover mode (`subhop auto on|off|status|tick|run|logs`, `internal/autofailover`, `specs/AutoFailover.tla` + 4 buggy counterexamples) with configurable cooldown, rolling 1h switch cap, hysteresis gain threshold, default `1%` trigger threshold, fail-closed quota error handling, systemd/launchd user service management with hardened PATH, and deferred catch-up reloads for busy/draft-holding panes.
+- Hardened `subhop reload` and `subhop auto` handoff reliability (`internal/mux`, `internal/autofailover`, `internal/cli`) so interactive `agy` and `codex` panes never get orphaned at a bare shell prompt or stuck with truncated `/exit` fragments:
+  - Detect and clear truncated or unsubmitted `/exit` input (`> it`, `> xit`, `> /ex`, `> /exit`) via `Escape` + `Ctrl+U` and retry cleanly up to 3 attempts, plus clean up any leftover partial `/exit` on timeout (`NeverPoisonInputBox`).
+  - Narrow malformed-UUID detection to actual resume lines while unwrapping soft-wrapped UUIDs (`rex capture --unwrap --trim` with automatic cached fallback for older `rex` binaries, and `tmux capture-pane -J`), preventing false-positive aborts on shell history or narrow panes while keeping shell-injection rejection intact.
+  - Capture authoritative pre-exit conversation UUID and process PID from argv before sending `/exit`, wait for the original PID to finish exiting, and fall back to the captured UUID when exit stdout omits one (preserving `-c` fallback for `Goodbye!` empty sessions).
+  - Verify relaunch startup in `relaunchAndWaitForPrompt`: confirm shell idle state via `PaneShellChecker` (`rex` foreground PID / `tmux display-message`), never resend into a booting TUI, login screen, or trust prompt, submit Enter only when the command sits typed on the prompt line, and clear + resend once when shell prompt init silently swallows input.
+  - Persist durable `RecoverExited` hints (with allowlisted `SanitizePersistedFlags`, `Executable`, and `ConversationID`) in `auto-state.json` whenever `/exit` was sent and timed out or relaunch failed; catch-up ticks recover late-exited panes (using `RecoverOnly` when active quota is unhealthy so live panes are never reloaded onto an unhealthy account), carry hints across back-to-back failover switches without resetting attempt limits, and strictly require a visible exited-agent banner with no typed shell input (`NeverHijackActiveShell`).
+  - Added `subhop reload --resume-exited` (plus bash/zsh completions), raised default reload timeouts (`ExitTimeout=20s`, `ResumeTimeout=25s`, `SendDelay=120ms`), surfaced per-pane reload failure details in `subhop auto tick`, expanded `specs/ReloadHandoff.tla` (+ `ReloadHandoffBuggyVerifyExit.cfg` in CI) with `NeverPoisonInputBox`, `NeverHijackActiveShell`, and `NeverInjectIntoBootingTUI`, and added unit + chaos fault-matrix coverage.
+
 ## v0.4.0
 
 - Added Quota Burn-Rate / Pace Engine (`internal/rank/pace.go`): pure `ComputePace` for `5h` and `weekly`/`7d` windows computing elapsed fraction, expected remaining %, delta %, status (`surplus`/`on-pace`/`fast`/`critical`), and capped estimated exhaustion time, rendered subtly across `status`, `list`, `usage`, `add`, picker, and `watch`.

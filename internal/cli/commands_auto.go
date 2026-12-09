@@ -471,16 +471,20 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			out.Switched = swRes.Switched
 
 			reloadedCount := 0
-			var deferredPanes []string
+			prevRecover := filterRecoverExitedPending(autofailover.PrunePendingReloads(st.Providers[p.Name()].PendingReloads, now, dec.TargetID))
+			var deferredItems []autofailover.PendingReload
+			var reloadReport *mux.Report
 			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
+				prevHints := recoveryHintsFromPending(prevRecover)
 				rOut, rerr := a.executeReload(ctx, reloadRequest{
-					Provider:    p.Name(),
-					MuxKind:     opts.MuxKind,
-					Force:       false,
-					IncludeSelf: false,
-					Prompt:      opts.Prompt,
-					NoPrompt:    opts.NoPrompt,
-					DryRun:      false,
+					Provider:      p.Name(),
+					MuxKind:       opts.MuxKind,
+					Force:         false,
+					IncludeSelf:   false,
+					RecoveryHints: prevHints,
+					Prompt:        opts.Prompt,
+					NoPrompt:      opts.NoPrompt,
+					DryRun:        false,
 				})
 				if rerr != nil {
 					if isNoMuxAvailableError(rerr) {
@@ -492,15 +496,17 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 				} else {
 					out.Reload = &rOut
 					if rOut.Report != nil {
+						reloadReport = rOut.Report
 						reloadedCount = rOut.Report.Summary.Reloaded
-						deferredPanes = collectDeferredReloadPanes(rOut.Report)
+						deferredItems = collectDeferredReloadItems(p.Name(), rOut.Report)
 					}
 				}
 			}
 			if swRes.Switched {
 				rep.SwitchedCount++
+				mergedPending := mergeCarriedRecoverExited(prevRecover, deferredItems, reloadReport)
 				autofailover.RecordSwitch(&st, now, dec, reloadedCount)
-				autofailover.QueuePendingReloads(&st, now, p.Name(), dec.TargetID, deferredPanes)
+				autofailover.QueuePendingReloadItems(&st, now, p.Name(), dec.TargetID, mergedPending)
 				out.PendingReloads = len(st.Providers[p.Name()].PendingReloads)
 				stateDirty = true
 			}
@@ -508,12 +514,30 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			prevPending := st.Providers[p.Name()].PendingReloads
 			if len(prevPending) > 0 {
 				pruned := autofailover.PrunePendingReloads(prevPending, now, activeID)
-				if len(pruned) != len(prevPending) {
+				if !pendingReloadsEqual(prevPending, pruned) {
 					autofailover.SetPendingReloads(&st, p.Name(), pruned)
 					stateDirty = true
 				}
-				if len(pruned) > 0 && opts.Reload && activeID != "" && dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct {
-					rOut, remaining, catchUpErr := a.drainPendingReloads(ctx, p.Name(), pruned, opts)
+				activeHealthy := activeID != "" && dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct
+				hasRecover := autofailover.HasRecoverExited(pruned)
+				if len(pruned) > 0 && opts.Reload && (activeHealthy || (activeID != "" && hasRecover)) {
+					toDrain := pruned
+					var holdBack []autofailover.PendingReload
+					recoverOnly := false
+					if !activeHealthy {
+						// Active quota is unavailable or low: only recover exited panes sitting at bare shell,
+						// never reloading live running panes onto an unhealthy account.
+						recoverOnly = true
+						toDrain = make([]autofailover.PendingReload, 0, len(pruned))
+						for _, item := range pruned {
+							if item.RecoverExited {
+								toDrain = append(toDrain, item)
+							} else {
+								holdBack = append(holdBack, item)
+							}
+						}
+					}
+					rOut, remaining, catchUpErr := a.drainPendingReloads(ctx, p.Name(), toDrain, opts, recoverOnly)
 					if catchUpErr != nil {
 						if !isNoMuxAvailableError(catchUpErr) {
 							out.ReloadError = ScrubError(catchUpErr)
@@ -527,8 +551,11 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 								rep.CatchUpReloaded += rOut.Report.Summary.Reloaded
 							}
 						}
-						if !pendingReloadsEqual(pruned, remaining) {
-							autofailover.SetPendingReloads(&st, p.Name(), remaining)
+						merged := make([]autofailover.PendingReload, 0, len(remaining)+len(holdBack))
+						merged = append(merged, remaining...)
+						merged = append(merged, holdBack...)
+						if !pendingReloadsEqual(pruned, merged) {
+							autofailover.SetPendingReloads(&st, p.Name(), merged)
 							stateDirty = true
 						}
 					}
@@ -571,17 +598,112 @@ func isDeferrableReloadResult(r mux.PaneResult) bool {
 	return strings.Contains(strings.ToLower(r.Reason), "unsent draft")
 }
 
-func collectDeferredReloadPanes(rep *mux.Report) []string {
+func collectDeferredReloadItems(provName string, rep *mux.Report) []autofailover.PendingReload {
 	if rep == nil || len(rep.Results) == 0 {
 		return nil
 	}
-	var out []string
+	var out []autofailover.PendingReload
 	for _, r := range rep.Results {
 		if isDeferrableReloadResult(r) && strings.TrimSpace(r.PaneID) != "" {
-			out = append(out, r.PaneID)
+			item := autofailover.PendingReload{
+				PaneID:         r.PaneID,
+				RecoverExited:  r.Status == mux.StatusFailed && r.ExitSent,
+				Executable:     r.Executable,
+				ConversationID: r.ConversationID,
+				PreservedFlags: mux.SanitizePersistedFlags(provName, r.PreservedFlags),
+			}
+			out = append(out, item)
 		}
 	}
 	return out
+}
+
+func filterRecoverExitedPending(pending []autofailover.PendingReload) []autofailover.PendingReload {
+	var out []autofailover.PendingReload
+	for _, item := range pending {
+		if item.RecoverExited {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// mergeCarriedRecoverExited merges previous RecoverExited hints into the post-switch
+// deferred queue, preserving Attempts counts and never silently dropping unrecovered
+// exited panes when reload is disabled or transiently fails.
+func mergeCarriedRecoverExited(
+	prevRecover []autofailover.PendingReload,
+	newDeferred []autofailover.PendingReload,
+	rep *mux.Report,
+) []autofailover.PendingReload {
+	if len(prevRecover) == 0 {
+		return newDeferred
+	}
+	prevByID := make(map[string]autofailover.PendingReload, len(prevRecover))
+	for _, p := range prevRecover {
+		prevByID[p.PaneID] = p
+	}
+	repByID := make(map[string]mux.PaneResult)
+	if rep != nil {
+		for _, r := range rep.Results {
+			repByID[r.PaneID] = r
+		}
+	}
+
+	out := make([]autofailover.PendingReload, 0, len(newDeferred)+len(prevRecover))
+	seen := make(map[string]bool, len(newDeferred)+len(prevRecover))
+	for _, item := range newDeferred {
+		if prev, had := prevByID[item.PaneID]; had {
+			// Preserve prior attempt counter (and increment on repeat failure) so MaxPendingReloadAttempts still bounds retries.
+			item.Attempts = prev.Attempts + 1
+			if item.Executable == "" {
+				item.Executable = prev.Executable
+			}
+			if item.ConversationID == "" {
+				item.ConversationID = prev.ConversationID
+			}
+			if len(item.PreservedFlags) == 0 {
+				item.PreservedFlags = prev.PreservedFlags
+			}
+			if item.Attempts >= autofailover.MaxPendingReloadAttempts {
+				seen[item.PaneID] = true
+				continue
+			}
+		}
+		seen[item.PaneID] = true
+		out = append(out, item)
+	}
+	for _, prev := range prevRecover {
+		if seen[prev.PaneID] {
+			continue
+		}
+		if r, inspected := repByID[prev.PaneID]; inspected {
+			if r.Status == mux.StatusReloaded || r.State == mux.StateOther {
+				// Either recovered cleanly or confirmed no longer a recoverable exited pane (e.g. user moved on).
+				continue
+			}
+		}
+		out = append(out, prev)
+	}
+	return out
+}
+
+func recoveryHintsFromPending(pending []autofailover.PendingReload) map[string]mux.RecoveryHint {
+	var hints map[string]mux.RecoveryHint
+	for _, item := range pending {
+		if !item.RecoverExited {
+			continue
+		}
+		if hints == nil {
+			hints = make(map[string]mux.RecoveryHint)
+		}
+		hints[item.PaneID] = mux.RecoveryHint{
+			Executable:     item.Executable,
+			ConversationID: item.ConversationID,
+			PreservedFlags: item.PreservedFlags,
+		}
+	}
+	return hints
 }
 
 func pendingReloadsEqual(a, b []autofailover.PendingReload) bool {
@@ -589,20 +711,33 @@ func pendingReloadsEqual(a, b []autofailover.PendingReload) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].PaneID != b[i].PaneID || a[i].TargetID != b[i].TargetID || a[i].Attempts != b[i].Attempts {
+		if a[i].PaneID != b[i].PaneID ||
+			a[i].TargetID != b[i].TargetID ||
+			a[i].Attempts != b[i].Attempts ||
+			a[i].RecoverExited != b[i].RecoverExited ||
+			a[i].Executable != b[i].Executable ||
+			a[i].ConversationID != b[i].ConversationID ||
+			len(a[i].PreservedFlags) != len(b[i].PreservedFlags) {
 			return false
+		}
+		for j := range a[i].PreservedFlags {
+			if a[i].PreservedFlags[j] != b[i].PreservedFlags[j] {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 // drainPendingReloads attempts a non-force reload only on panes that were previously
-// busy/draft-holding when a failover switch ran, pruning closed, exited, or succeeded panes.
+// busy, draft-holding, or failed after /exit when a failover switch ran, recovering
+// late-exited panes via RecoveryHints and pruning closed or succeeded panes.
 func (a *App) drainPendingReloads(
 	ctx context.Context,
 	provName string,
 	pending []autofailover.PendingReload,
 	opts autoTickOptions,
+	recoverOnly bool,
 ) (*reloadOutcome, []autofailover.PendingReload, error) {
 	m, err := a.openMux(ctx, opts.MuxKind)
 	if err != nil {
@@ -630,14 +765,16 @@ func (a *App) drainPendingReloads(
 	}
 
 	rOut, rerr := a.executeReload(ctx, reloadRequest{
-		Provider:    provName,
-		MuxKind:     opts.MuxKind,
-		PaneIDs:     liveIDs,
-		Force:       false,
-		IncludeSelf: false,
-		Prompt:      opts.Prompt,
-		NoPrompt:    opts.NoPrompt,
-		DryRun:      false,
+		Provider:      provName,
+		MuxKind:       opts.MuxKind,
+		PaneIDs:       liveIDs,
+		Force:         false,
+		IncludeSelf:   false,
+		RecoverOnly:   recoverOnly,
+		RecoveryHints: recoveryHintsFromPending(livePending),
+		Prompt:        opts.Prompt,
+		NoPrompt:      opts.NoPrompt,
+		DryRun:        false,
 	})
 	if rerr != nil {
 		return nil, livePending, rerr
@@ -656,14 +793,34 @@ func (a *App) drainPendingReloads(
 		if !ok {
 			continue
 		}
-		if res.Status == mux.StatusReloaded || res.State == mux.StateOther {
+		if res.Status == mux.StatusReloaded {
+			continue
+		}
+		if recoverOnly && res.Status == mux.StatusSkipped && res.State != mux.StateOther {
+			// Pane is still running agy/codex while active account is unhealthy: keep pending for a healthy tick.
+			remaining = append(remaining, item)
 			continue
 		}
 		if res.Status == mux.StatusFailed {
 			item.Attempts++
+			if res.ExitSent {
+				item.RecoverExited = true
+				if res.Executable != "" {
+					item.Executable = res.Executable
+				}
+				if res.ConversationID != "" {
+					item.ConversationID = res.ConversationID
+				}
+				if len(res.PreservedFlags) > 0 {
+					item.PreservedFlags = mux.SanitizePersistedFlags(provName, res.PreservedFlags)
+				}
+			}
 			if item.Attempts < autofailover.MaxPendingReloadAttempts {
 				remaining = append(remaining, item)
 			}
+			continue
+		}
+		if res.State == mux.StateOther {
 			continue
 		}
 		if isDeferrableReloadResult(res) {
@@ -1187,8 +1344,13 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 			if p.Reload != nil && p.Reload.Report != nil {
 				_, _ = fmt.Fprintf(a.Stdout, "  reloaded %d %s pane(s) (%d skipped, %d failed)\n",
 					p.Reload.Report.Summary.Reloaded, p.Provider, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
+				for _, r := range p.Reload.Report.Results {
+					if r.Status == mux.StatusFailed {
+						_, _ = fmt.Fprintf(a.Stderr, "  failed pane %s: %s\n", r.PaneID, ScrubSecrets(r.Error))
+					}
+				}
 				if p.PendingReloads > 0 {
-					_, _ = fmt.Fprintf(a.Stdout, "  deferred %d busy %s pane(s) for catch-up reload once idle/stalled\n", p.PendingReloads, p.Provider)
+					_, _ = fmt.Fprintf(a.Stdout, "  deferred %d %s pane(s) for catch-up reload/recovery\n", p.PendingReloads, p.Provider)
 				}
 			} else if p.ReloadNote != "" {
 				_, _ = fmt.Fprintf(a.Stdout, "  %s\n", p.ReloadNote)

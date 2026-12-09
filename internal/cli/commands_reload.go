@@ -26,16 +26,19 @@ func (s *stringSliceFlag) Set(v string) error {
 }
 
 type reloadRequest struct {
-	Provider    string
-	MuxKind     string
-	Session     string
-	PaneIDs     []string
-	Force       bool
-	IncludeSelf bool
-	Prompt      string
-	NoPrompt    bool
-	DryRun      bool
-	Timeout     time.Duration
+	Provider      string
+	MuxKind       string
+	Session       string
+	PaneIDs       []string
+	Force         bool
+	IncludeSelf   bool
+	ResumeExited  bool
+	RecoverOnly   bool
+	RecoveryHints map[string]mux.RecoveryHint
+	Prompt        string
+	NoPrompt      bool
+	DryRun        bool
+	Timeout       time.Duration
 }
 
 type reloadOutcome struct {
@@ -81,6 +84,9 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	opts.PaneIDs = req.PaneIDs
 	opts.Force = req.Force
 	opts.IncludeSelf = req.IncludeSelf
+	opts.ResumeExited = req.ResumeExited
+	opts.RecoverOnly = req.RecoverOnly
+	opts.RecoveryHints = req.RecoveryHints
 	opts.Prompt = req.Prompt
 	opts.NoPrompt = req.NoPrompt
 	opts.DryRun = req.DryRun
@@ -295,6 +301,7 @@ func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	allFlag := fs.Bool("all", false, "also interrupt and reload busy panes")
 	forceFlag := fs.Bool("force", false, "also interrupt and reload busy panes")
 	includeSelf := fs.Bool("include-self", false, "include caller's own block/pane if running agy")
+	resumeExited := fs.Bool("resume-exited", false, "also recover panes where agy/codex exited to a bare shell prompt")
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending a continuation prompt after resume")
 	dryRun := fs.Bool("dry-run", false, "discover and classify panes without sending any terminal input")
@@ -324,16 +331,17 @@ func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	out, err := a.executeReload(ctx, reloadRequest{
-		Provider:    *provFlag,
-		MuxKind:     *muxFlag,
-		Session:     *sessionFlag,
-		PaneIDs:     paneFlags,
-		Force:       *forceFlag || *allFlag,
-		IncludeSelf: *includeSelf,
-		Prompt:      *promptFlag,
-		NoPrompt:    *noPrompt,
-		DryRun:      *dryRun,
-		Timeout:     *timeoutFlag,
+		Provider:     *provFlag,
+		MuxKind:      *muxFlag,
+		Session:      *sessionFlag,
+		PaneIDs:      paneFlags,
+		Force:        *forceFlag || *allFlag,
+		IncludeSelf:  *includeSelf,
+		ResumeExited: *resumeExited,
+		Prompt:       *promptFlag,
+		NoPrompt:     *noPrompt,
+		DryRun:       *dryRun,
+		Timeout:      *timeoutFlag,
 	})
 	if err != nil {
 		return a.fail(g, 1, err)

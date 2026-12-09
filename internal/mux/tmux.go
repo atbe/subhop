@@ -16,7 +16,10 @@ type Tmux struct {
 	Getenv func(string) string
 }
 
-var _ Multiplexer = (*Tmux)(nil)
+var (
+	_ Multiplexer      = (*Tmux)(nil)
+	_ PaneShellChecker = (*Tmux)(nil)
+)
 
 // NewTmux constructs a Tmux multiplexer wrapper using bin (default "tmux").
 func NewTmux(bin string, getenv func(string) string) *Tmux {
@@ -149,11 +152,25 @@ func (t *Tmux) ListPanes(ctx context.Context, sessionFilter string) ([]Pane, err
 }
 
 func (t *Tmux) Capture(ctx context.Context, paneID string) (string, error) {
-	out, err := t.run(ctx, "capture-pane", "-p", "-t", paneID, "-S", "-200")
+	out, err := t.run(ctx, "capture-pane", "-p", "-J", "-t", paneID, "-S", "-200")
 	if err != nil {
 		return "", fmt.Errorf("tmux capture-pane %s: %w", paneID, err)
 	}
 	return string(out), nil
+}
+
+// IsPaneIdleAtShell queries tmux for the pane's live foreground command so reload
+// recovery never injects commands into a newly starting TUI or another program.
+func (t *Tmux) IsPaneIdleAtShell(ctx context.Context, paneID string) (bool, bool) {
+	out, err := t.run(ctx, "display-message", "-p", "-t", paneID, "#{pane_current_command}")
+	if err != nil {
+		return false, false
+	}
+	cmd := strings.ToLower(strings.TrimSpace(string(out)))
+	if cmd == "" {
+		return false, false
+	}
+	return isInteractiveShellName(cmd), true
 }
 
 func (t *Tmux) SendText(ctx context.Context, paneID string, text string) error {
@@ -182,6 +199,8 @@ func mapTmuxKey(k Key) (string, error) {
 		return "Escape", nil
 	case KeyCtrlC:
 		return "C-c", nil
+	case KeyCtrlU:
+		return "C-u", nil
 	default:
 		return "", fmt.Errorf("unsupported tmux key %q", k)
 	}

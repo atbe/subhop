@@ -398,3 +398,257 @@ func TestAutoTickDefersBusyPaneAndCatchesUpOnceIdle(t *testing.T) {
 		t.Fatalf("expected no reload on tick 4, got %+v", rep4)
 	}
 }
+
+type lateExitFakeMux struct {
+	*cliFakeMux
+	stallExit map[string]bool
+	lastText  map[string]string
+}
+
+func (f *lateExitFakeMux) SendText(ctx context.Context, paneID string, text string) error {
+	f.mu.Lock()
+	if f.lastText == nil {
+		f.lastText = make(map[string]string)
+	}
+	f.lastText[paneID] = text
+	f.mu.Unlock()
+	return f.cliFakeMux.SendText(ctx, paneID, text)
+}
+
+func (f *lateExitFakeMux) SendKey(ctx context.Context, paneID string, key mux.Key) error {
+	f.mu.Lock()
+	stalled := f.stallExit[paneID]
+	last := f.lastText[paneID]
+	if stalled && key == mux.KeyEnter && last == "/exit" {
+		// Simulate agy taking longer than ExitTimeout to flush and exit.
+		f.sent = append(f.sent, paneID+":KEY:"+string(key))
+		f.mu.Unlock()
+		return nil
+	}
+	if key == mux.KeyEnter && strings.HasPrefix(last, "agy ") {
+		f.sent = append(f.sent, paneID+":KEY:"+string(key))
+		f.screens[paneID] = testAgyIdle
+		f.mu.Unlock()
+		return nil
+	}
+	f.mu.Unlock()
+	return f.cliFakeMux.SendKey(ctx, paneID, key)
+}
+
+func TestAutoTickRecoversLateExitedPaneInsteadOfOrphaning(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+
+	const origUUID = "deadbeef-1111-2222-3333-444455556666"
+	base := newCLIFakeMux()
+	base.panes = []mux.Pane{{ID: "block:slow-exit", Session: "demo", Label: "shell"}}
+	base.screens = map[string]string{"block:slow-exit": testAgyIdle}
+	lm := &lateExitFakeMux{
+		cliFakeMux: base,
+		stallExit:  map[string]bool{"block:slow-exit": true},
+	}
+
+	h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) {
+		return lm, nil
+	}
+	h.app.ReloadDefaults = mux.ReloadOptions{
+		ExitTimeout:   80 * time.Millisecond,
+		ResumeTimeout: 300 * time.Millisecond,
+		PollInterval:  10 * time.Millisecond,
+		SettleDelay:   10 * time.Millisecond,
+		SendDelay:     5 * time.Millisecond,
+		InspectArgv: func(_ context.Context, _ string, _ mux.Pane) ([]string, error) {
+			return []string{"agy", "--dangerously-skip-permissions", "--conversation=" + origUUID}, nil
+		},
+	}
+
+	// Tick 1: agy-1 (0%) -> agy-2 (60%). block:slow-exit receives /exit and times out before exiting.
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep1 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep1); err != nil {
+		t.Fatalf("decode tick 1: %v (%s)", err, out)
+	}
+	if rep1.SwitchedCount != 1 || rep1.Providers[0].PendingReloads != 1 {
+		t.Fatalf("expected switched + 1 RecoverExited pending reload, got %+v", rep1)
+	}
+
+	// Verify durable auto-state.json persisted RecoverExited metadata.
+	st, err := autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	pend := st.Providers["agy"].PendingReloads
+	if len(pend) != 1 || !pend[0].RecoverExited || pend[0].ConversationID != origUUID {
+		t.Fatalf("expected durable RecoverExited hint with origUUID, got %+v", pend)
+	}
+
+	// Now simulate agy finishing its slow exit to bare shell right after Tick 1 returned.
+	lm.mu.Lock()
+	lm.stallExit["block:slow-exit"] = false
+	lm.screens["block:slow-exit"] = testAgyExited
+	lm.mu.Unlock()
+
+	// Even if active quota API temporarily errors on Tick 2, RecoverExited panes MUST still recover!
+	h.agy.quotas["agy-2"] = provider.QuotaSnapshot{Provider: "agy", AccountID: "agy-2", Error: "transient timeout"}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep2 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep2); err != nil {
+		t.Fatalf("decode tick 2: %v (%s)", err, out)
+	}
+	if rep2.CatchUpReloaded != 1 || rep2.Providers[0].PendingReloads != 0 {
+		t.Fatalf("expected late-exited pane recovered on tick 2 instead of orphaned, got %+v", rep2)
+	}
+
+	// Verify relaunch preserved --dangerously-skip-permissions and resumed UUID.
+	lm.mu.Lock()
+	sentLog := strings.Join(lm.sent, "\n")
+	lm.mu.Unlock()
+	if !strings.Contains(sentLog, "agy --dangerously-skip-permissions --conversation="+testConvUUID) {
+		t.Fatalf("expected preserved flags + exact UUID on catch-up recovery, sent:\n%s", sentLog)
+	}
+
+	// Verify PrunePendingReloads re-targets RecoverExited items across active account switches.
+	retargeted := autofailover.PrunePendingReloads([]autofailover.PendingReload{
+		{PaneID: "block:a", TargetID: "agy-2", QueuedAt: h.now, RecoverExited: true, ConversationID: origUUID},
+		{PaneID: "block:b", TargetID: "agy-2", QueuedAt: h.now, RecoverExited: false},
+	}, h.now.Add(1*time.Minute), "agy-3")
+	if len(retargeted) != 1 || retargeted[0].PaneID != "block:a" || retargeted[0].TargetID != "agy-3" {
+		t.Fatalf("expected RecoverExited item re-targeted to agy-3 and non-exited item pruned, got %+v", retargeted)
+	}
+}
+
+func TestAutoTickUnhealthyRecoverOnlySkipsStillRunningPaneAndPreservesRecoverAcrossSwitch(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	reg.UpsertAccount(store.AccountRecord{ID: "agy-3", Provider: "agy", Alias: "third", Email: "third@example.com"})
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	p0 := 0.0
+	p50 := 50.0
+	p90 := 90.0
+	// Keep agy-3 below agy-2 (60%) on Tick 1 so Tick 1 deterministically switches agy-1 -> agy-2.
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 50}},
+		BindingRemPct: &p50, LimitingGroup: "Gemini 5h",
+	}
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+
+	const origUUID = "cccccccc-dddd-eeee-ffff-111111111111"
+	base := newCLIFakeMux()
+	base.panes = []mux.Pane{{ID: "block:still-running", Session: "s1", Window: "0", Label: "still-running"}}
+	base.screens = map[string]string{"block:still-running": testAgyIdle}
+	lm := &lateExitFakeMux{
+		cliFakeMux: base,
+		stallExit:  map[string]bool{"block:still-running": true},
+	}
+
+	h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) {
+		return lm, nil
+	}
+	h.app.ReloadDefaults = mux.ReloadOptions{
+		ExitTimeout:   60 * time.Millisecond,
+		ResumeTimeout: 250 * time.Millisecond,
+		PollInterval:  10 * time.Millisecond,
+		SettleDelay:   10 * time.Millisecond,
+		SendDelay:     5 * time.Millisecond,
+		InspectArgv: func(_ context.Context, _ string, _ mux.Pane) ([]string, error) {
+			return []string{"agy", "--dangerously-skip-permissions", "--conversation=" + origUUID}, nil
+		},
+	}
+
+	// Tick 1: switch agy-1 -> agy-2; block:still-running times out after /exit -> queued as RecoverExited.
+	code, _, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 1 failed: code=%d err=%s", code, errOut)
+	}
+
+	// Tick 2: active agy-2 is UNHEALTHY (transient error), and block:still-running is STILL running agy.
+	// RecoverOnly mode must NOT send /exit or reload it while active account is unhealthy.
+	lm.mu.Lock()
+	lm.sent = nil
+	lm.mu.Unlock()
+	h.agy.quotas["agy-2"] = provider.QuotaSnapshot{Provider: "agy", AccountID: "agy-2", Error: "transient timeout"}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	lm.mu.Lock()
+	sentOnUnhealthy := append([]string(nil), lm.sent...)
+	lm.mu.Unlock()
+	if len(sentOnUnhealthy) != 0 {
+		t.Fatalf("unhealthy RecoverOnly tick must NOT send input to still-running pane, sent=%v", sentOnUnhealthy)
+	}
+
+	// Tick 3: agy-2 drops to 0% and agy-3 has 90% -> back-to-back failover switch to agy-3.
+	// Reload fails again on block:still-running -> carried RecoverExited hint is re-targeted to agy-3
+	// AND Attempts increments (not reset to 0) so MaxPendingReloadAttempts still bounds retries.
+	h.agy.quotas["agy-2"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-2",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 0}},
+		BindingRemPct: &p0, LimitingGroup: "Gemini 5h",
+	}
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 90}},
+		BindingRemPct: &p90, LimitingGroup: "Gemini 5h",
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	code, _, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 3 failed: code=%d err=%s", code, errOut)
+	}
+	st, err := autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	pend := st.Providers["agy"].PendingReloads
+	if len(pend) != 1 || !pend[0].RecoverExited || pend[0].TargetID != "agy-3" || pend[0].ConversationID != origUUID {
+		t.Fatalf("expected RecoverExited hint carried and re-targeted to agy-3 across switch, got %+v", pend)
+	}
+	if pend[0].Attempts != 1 {
+		t.Fatalf("expected Attempts incremented to 1 on repeat failure across switch, got %+v", pend[0])
+	}
+
+	// Tick 4: switch agy-3 (0%) -> agy-1 (90%) with --no-reload: prior RecoverExited hint MUST NOT be
+	// dropped when reload is disabled, and its Attempts=1 must be preserved intact.
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 0}},
+		BindingRemPct: &p0, LimitingGroup: "Gemini 5h",
+	}
+	h.agy.quotas["agy-1"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-1",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 90}},
+		BindingRemPct: &p90, LimitingGroup: "Gemini 5h",
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	code, _, errOut = h.run("--json", "auto", "tick", "--provider", "agy", "--no-reload")
+	if code != 0 {
+		t.Fatalf("tick 4 failed: code=%d err=%s", code, errOut)
+	}
+	st, err = autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState tick 4: %v", err)
+	}
+	pend = st.Providers["agy"].PendingReloads
+	if len(pend) != 1 || !pend[0].RecoverExited || pend[0].TargetID != "agy-1" || pend[0].Attempts != 1 {
+		t.Fatalf("expected RecoverExited hint preserved with Attempts=1 on --no-reload switch, got %+v", pend)
+	}
+}

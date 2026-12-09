@@ -220,3 +220,42 @@ func TestCmdUseWithReload(t *testing.T) {
 		}
 	})
 }
+
+func TestCmdReloadResumeExitedFlag(t *testing.T) {
+	h := newHarness(t)
+	fm := newCLIFakeMux()
+	fm.panes = []mux.Pane{{ID: "block:exited-1", Session: "demo", Label: "shell", CurrentCommand: "zsh"}}
+	fm.screens = map[string]string{"block:exited-1": testAgyExited}
+	attachFakeMux(h, fm)
+
+	// Without --resume-exited, exited pane is skipped.
+	code, out, errOut := h.run("reload", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("reload failed: code=%d err=%q out=%q", code, errOut, out)
+	}
+	var payload1 struct {
+		Summary mux.Summary `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload1); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if payload1.Summary.Reloaded != 0 {
+		t.Fatalf("expected 0 reloaded without --resume-exited, got %+v", payload1.Summary)
+	}
+
+	// With --resume-exited, exited pane is recovered cleanly.
+	code, out, errOut = h.run("reload", "--resume-exited", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("reload --resume-exited failed: code=%d err=%q out=%q", code, errOut, out)
+	}
+	var payload2 struct {
+		Summary mux.Summary      `json:"summary"`
+		Results []mux.PaneResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload2); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if payload2.Summary.Reloaded != 1 || len(payload2.Results) != 1 || payload2.Results[0].ConversationID != testConvUUID {
+		t.Fatalf("expected 1 recovered exited pane with UUID %s, got %+v", testConvUUID, payload2)
+	}
+}

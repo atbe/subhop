@@ -18,11 +18,13 @@ type Rex struct {
 
 	mu            sync.RWMutex
 	blockSessions map[string]string
+	noUnwrap      bool
 }
 
 var (
 	_ Multiplexer           = (*Rex)(nil)
 	_ BlockProcessInspector = (*Rex)(nil)
+	_ PaneShellChecker      = (*Rex)(nil)
 )
 
 type rexProcessResponse struct {
@@ -55,6 +57,15 @@ func (r *Rex) InspectBlockPIDs(ctx context.Context, paneID string) (int, int) {
 		fgPID = resp.Foreground.PID
 	}
 	return shellPID, fgPID
+}
+
+// IsPaneIdleAtShell reports whether the block's foreground process is its shell process.
+func (r *Rex) IsPaneIdleAtShell(ctx context.Context, paneID string) (bool, bool) {
+	shellPID, fgPID := r.InspectBlockPIDs(ctx, paneID)
+	if shellPID <= 0 || fgPID <= 0 {
+		return false, false
+	}
+	return fgPID == shellPID, true
 }
 
 func (r *Rex) recordBlockSession(blockID, sessionArg string) {
@@ -180,8 +191,28 @@ func isRexTerminalBlock(b rexBlock) bool {
 }
 
 func (r *Rex) Capture(ctx context.Context, paneID string) (string, error) {
-	args := append([]string{"capture"}, r.blockTargetArgs(paneID)...)
-	args = append(args, "--trim")
+	r.mu.RLock()
+	skipUnwrap := r.noUnwrap
+	r.mu.RUnlock()
+
+	base := append([]string{"capture"}, r.blockTargetArgs(paneID)...)
+	if !skipUnwrap {
+		args := append(append([]string{}, base...), "--unwrap", "--trim")
+		out, err := r.run(ctx, nil, args...)
+		if err == nil {
+			return string(out), nil
+		}
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "unknown flag") || strings.Contains(low, "unrecognized") || strings.Contains(low, "flag provided but not defined") {
+			r.mu.Lock()
+			r.noUnwrap = true
+			r.mu.Unlock()
+		} else {
+			return "", fmt.Errorf("rex capture %s: %w", paneID, err)
+		}
+	}
+
+	args := append(append([]string{}, base...), "--trim")
 	out, err := r.run(ctx, nil, args...)
 	if err != nil {
 		return "", fmt.Errorf("rex capture %s: %w", paneID, err)
@@ -219,6 +250,8 @@ func mapRexKey(k Key) (string, error) {
 		return "escape", nil
 	case KeyCtrlC:
 		return "ctrl+c", nil
+	case KeyCtrlU:
+		return "ctrl+u", nil
 	default:
 		return "", fmt.Errorf("unsupported rex key %q", k)
 	}

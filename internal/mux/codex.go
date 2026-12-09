@@ -298,6 +298,46 @@ func PreserveCodexArgs(origArgv []string) (bin string, preserved []string) {
 	return bin, preserved
 }
 
+// ExtractCodexArgvConversationID extracts a strict UUID session ID from an interactive
+// `codex [flags] resume <uuid>` argv before `--`.
+func ExtractCodexArgvConversationID(origArgv []string) (string, bool) {
+	if len(origArgv) == 0 {
+		return "", false
+	}
+	effective := origArgv
+	if unwrapped, ok := unwrapCodexArgv(origArgv); ok {
+		effective = unwrapped
+	}
+	args := effective[1:]
+	sawResume := false
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "" {
+			continue
+		}
+		if arg == "--" {
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && (codexValueFlags[arg] || codexStrippedValueFlags[arg]) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if !sawResume {
+			if strings.EqualFold(arg, "resume") {
+				sawResume = true
+			}
+			continue
+		}
+		if IsValidUUID(arg) {
+			return arg, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
 // ExtractCodexConversationID extracts the last strict `codex resume <uuid>` line
 // printed by Codex on exit. Rejects non-UUID values and shell metacharacters.
 func ExtractCodexConversationID(capture string) (string, bool) {
@@ -336,16 +376,31 @@ func extractAllCodexConversationMatches(capture string) []convMatch {
 	return matches
 }
 
+var codexResumeLinePrefix = regexp.MustCompile(`(?i)^\s*(?:To continue this session,\s+run\s+)?codex\s+resume\s+`)
+
 func hasMalformedCodexConversationLine(capture string) bool {
 	lines := nonEmptyLines(capture)
-	for _, line := range tailSlice(lines, 25) {
-		if strings.Contains(line, "codex resume ") && !codexResumeLinePattern.MatchString(line) {
-			// Ignore generic help text like "codex resume [OPTIONS]".
-			if strings.Contains(line, "[OPTIONS]") || strings.Contains(line, "[SESSION_ID]") || strings.Contains(line, "--last") {
+	tail := tailSlice(lines, 25)
+	for idx := 0; idx < len(tail); idx++ {
+		line := tail[idx]
+		if !codexResumeLinePrefix.MatchString(line) {
+			continue
+		}
+		if codexResumeLinePattern.MatchString(line) {
+			continue
+		}
+		// Ignore generic help text like "codex resume [OPTIONS]".
+		if strings.Contains(line, "[OPTIONS]") || strings.Contains(line, "[SESSION_ID]") || strings.Contains(line, "--last") {
+			continue
+		}
+		// Allow narrow-pane wrapped valid `codex resume <uuid>` pairs.
+		if idx+1 < len(tail) && len(line) < 72 {
+			if codexResumeLinePattern.MatchString(line+tail[idx+1]) || codexResumeLinePattern.MatchString(line+" "+tail[idx+1]) {
+				idx++
 				continue
 			}
-			return true
 		}
+		return true
 	}
 	return false
 }
@@ -520,7 +575,7 @@ func hasCodexInputPrompt(lines []string) bool {
 	return false
 }
 
-func hasUnsentCodexDraftInput(capture string) bool {
+func extractCodexInputDraft(capture string) (string, bool) {
 	lines := nonEmptyLines(capture)
 	for _, line := range tailSlice(lines, 6) {
 		t := strings.TrimSpace(line)
@@ -534,7 +589,12 @@ func hasUnsentCodexDraftInput(capture string) bool {
 			strings.HasPrefix(low, "try \"") {
 			continue
 		}
-		return true
+		return draft, true
 	}
-	return false
+	return "", false
+}
+
+func hasUnsentCodexDraftInput(capture string) bool {
+	_, ok := extractCodexInputDraft(capture)
+	return ok
 }

@@ -91,13 +91,17 @@ func (p Policy) Normalized() Policy {
 	return out
 }
 
-// PendingReload tracks a busy or draft-holding pane skipped during failover so
-// subsequent ticks reload it cleanly onto TargetID once it becomes idle/stalled.
+// PendingReload tracks a busy, draft-holding, or exited-after-/exit pane skipped or failed
+// during failover so subsequent ticks reload or recover it cleanly onto TargetID.
 type PendingReload struct {
-	PaneID   string    `json:"pane_id"`
-	TargetID string    `json:"target_id"`
-	QueuedAt time.Time `json:"queued_at"`
-	Attempts int       `json:"attempts,omitempty"`
+	PaneID         string    `json:"pane_id"`
+	TargetID       string    `json:"target_id"`
+	QueuedAt       time.Time `json:"queued_at"`
+	Attempts       int       `json:"attempts,omitempty"`
+	RecoverExited  bool      `json:"recover_exited,omitempty"`
+	Executable     string    `json:"executable,omitempty"`
+	ConversationID string    `json:"conversation_id,omitempty"`
+	PreservedFlags []string  `json:"preserved_flags,omitempty"`
 }
 
 // ProviderState tracks durable per-provider anti-thrash state.
@@ -383,6 +387,8 @@ func RecordSwitch(st *State, now time.Time, dec Decision, reloaded int) {
 }
 
 // PrunePendingReloads drops expired, exhausted, mismatched, or duplicate pending reloads.
+// Items with RecoverExited=true are preserved across target changes (re-targeted to activeID)
+// so a pane that finished exiting to shell is never orphaned across back-to-back failovers.
 func PrunePendingReloads(pending []PendingReload, now time.Time, activeID string) []PendingReload {
 	if len(pending) == 0 {
 		return nil
@@ -398,7 +404,10 @@ func PrunePendingReloads(pending []PendingReload, now time.Time, activeID string
 			continue
 		}
 		if activeID != "" && tid != activeID {
-			continue
+			if !item.RecoverExited {
+				continue
+			}
+			tid = activeID
 		}
 		if item.QueuedAt.IsZero() || now.Sub(item.QueuedAt) >= PendingReloadTTL {
 			continue
@@ -410,12 +419,27 @@ func PrunePendingReloads(pending []PendingReload, now time.Time, activeID string
 		item.PaneID = pid
 		item.TargetID = tid
 		item.QueuedAt = item.QueuedAt.UTC()
+		if len(item.PreservedFlags) > 0 {
+			cp := make([]string, len(item.PreservedFlags))
+			copy(cp, item.PreservedFlags)
+			item.PreservedFlags = cp
+		}
 		out = append(out, item)
 	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+// HasRecoverExited reports whether any pending reload item requires exited-pane recovery.
+func HasRecoverExited(pending []PendingReload) bool {
+	for _, item := range pending {
+		if item.RecoverExited {
+			return true
+		}
+	}
+	return false
 }
 
 // SetPendingReloads updates a provider's deferred reload queue in-place.
@@ -434,35 +458,55 @@ func SetPendingReloads(st *State, provName string, pending []PendingReload) {
 		ps.PendingReloads = nil
 	} else {
 		cp := make([]PendingReload, len(pending))
-		copy(cp, pending)
+		for i, item := range pending {
+			if len(item.PreservedFlags) > 0 {
+				flags := make([]string, len(item.PreservedFlags))
+				copy(flags, item.PreservedFlags)
+				item.PreservedFlags = flags
+			}
+			cp[i] = item
+		}
 		ps.PendingReloads = cp
 	}
 	st.Providers[provName] = ps
 }
 
-// QueuePendingReloads replaces a provider's pending reload queue after a failover switch.
-func QueuePendingReloads(st *State, now time.Time, provName, targetID string, paneIDs []string) {
+// QueuePendingReloadItems replaces a provider's pending reload queue after a failover switch,
+// preserving RecoverExited hints and deduplicating by PaneID.
+func QueuePendingReloadItems(st *State, now time.Time, provName, targetID string, items []PendingReload) {
 	now = now.UTC()
 	targetID = strings.TrimSpace(targetID)
-	if len(paneIDs) == 0 || targetID == "" {
+	if len(items) == 0 || targetID == "" {
 		SetPendingReloads(st, provName, nil)
 		return
 	}
-	seen := make(map[string]bool, len(paneIDs))
-	items := make([]PendingReload, 0, len(paneIDs))
-	for _, id := range paneIDs {
-		pid := strings.TrimSpace(id)
+	seen := make(map[string]bool, len(items))
+	out := make([]PendingReload, 0, len(items))
+	for _, item := range items {
+		pid := strings.TrimSpace(item.PaneID)
 		if pid == "" || seen[pid] {
 			continue
 		}
 		seen[pid] = true
-		items = append(items, PendingReload{
-			PaneID:   pid,
-			TargetID: targetID,
-			QueuedAt: now,
-		})
+		item.PaneID = pid
+		item.TargetID = targetID
+		if item.QueuedAt.IsZero() {
+			item.QueuedAt = now
+		} else {
+			item.QueuedAt = item.QueuedAt.UTC()
+		}
+		out = append(out, item)
 	}
-	SetPendingReloads(st, provName, items)
+	SetPendingReloads(st, provName, out)
+}
+
+// QueuePendingReloads replaces a provider's pending reload queue after a failover switch.
+func QueuePendingReloads(st *State, now time.Time, provName, targetID string, paneIDs []string) {
+	items := make([]PendingReload, 0, len(paneIDs))
+	for _, id := range paneIDs {
+		items = append(items, PendingReload{PaneID: id})
+	}
+	QueuePendingReloadItems(st, now, provName, targetID, items)
 }
 
 func activeEffectiveRemaining(

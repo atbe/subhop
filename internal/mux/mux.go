@@ -16,11 +16,11 @@ import (
 const DefaultContinuationPrompt = "this session was restarted, please continue where you left off"
 
 const (
-	defaultExitTimeout   = 12 * time.Second
-	defaultResumeTimeout = 20 * time.Second
+	defaultExitTimeout   = 20 * time.Second
+	defaultResumeTimeout = 25 * time.Second
 	defaultPollInterval  = 250 * time.Millisecond
 	defaultSettleDelay   = 200 * time.Millisecond
-	defaultSendDelay     = 80 * time.Millisecond
+	defaultSendDelay     = 120 * time.Millisecond
 	maxReloadConcurrency = 4
 )
 
@@ -31,6 +31,7 @@ const (
 	KeyEnter  Key = "enter"
 	KeyEscape Key = "escape"
 	KeyCtrlC  Key = "ctrl+c"
+	KeyCtrlU  Key = "ctrl+u"
 )
 
 // PaneState classifies what is currently running inside a multiplexer pane/block.
@@ -83,6 +84,12 @@ type BlockProcessInspector interface {
 	InspectBlockPIDs(ctx context.Context, paneID string) (shellPID int, foregroundPID int)
 }
 
+// PaneShellChecker is an optional interface implemented by multiplexers (rex, tmux)
+// that can verify whether a pane's live foreground process is an interactive shell.
+type PaneShellChecker interface {
+	IsPaneIdleAtShell(ctx context.Context, paneID string) (atShell bool, confirmed bool)
+}
+
 // PaneAnalysis is the classified screen state of a Pane.
 type PaneAnalysis struct {
 	State       PaneState
@@ -100,6 +107,14 @@ type Multiplexer interface {
 	SendKey(ctx context.Context, paneID string, key Key) error
 }
 
+// RecoveryHint carries pre-exit metadata so a pane that finished exiting to shell
+// after an interrupted or timed-out reload can be relaunched safely on a catch-up pass.
+type RecoveryHint struct {
+	Executable     string
+	ConversationID string
+	PreservedFlags []string
+}
+
 // ReloadOptions controls pane selection, interruption, timeouts, and continuation prompting.
 type ReloadOptions struct {
 	Provider      string // "agy" (default) or "codex"
@@ -107,6 +122,9 @@ type ReloadOptions struct {
 	PaneIDs       []string
 	Force         bool
 	IncludeSelf   bool
+	ResumeExited  bool
+	RecoverOnly   bool
+	RecoveryHints map[string]RecoveryHint
 	Prompt        string
 	NoPrompt      bool
 	DryRun        bool
@@ -130,9 +148,11 @@ type PaneResult struct {
 	Label           string       `json:"label,omitempty"`
 	State           PaneState    `json:"state"`
 	Status          ReloadStatus `json:"status"`
+	Executable      string       `json:"executable,omitempty"`
 	ConversationID  string       `json:"conversation_id,omitempty"`
 	PreservedFlags  []string     `json:"preserved_flags,omitempty"`
 	RelaunchCommand string       `json:"relaunch_command,omitempty"`
+	ExitSent        bool         `json:"exit_sent,omitempty"`
 	PromptSent      bool         `json:"prompt_sent,omitempty"`
 	Reason          string       `json:"reason,omitempty"`
 	Error           string       `json:"error,omitempty"`
@@ -160,11 +180,12 @@ type Report struct {
 }
 
 var (
-	ansiPattern     = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	strictUUIDRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	convLinePattern = regexp.MustCompile(`^\s*agy\s+--conversation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$`)
-	horizontalRule  = strings.Repeat("─", 10)
-	brailleSpinners = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⡿⣟⣯⣷⣾⣽⣻⢿"
+	ansiPattern       = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	strictUUIDRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	convLinePattern   = regexp.MustCompile(`^\s*agy\s+--conversation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$`)
+	agyResumePrefixRe = regexp.MustCompile(`(?i)^\s*agy\s+--conversation=`)
+	horizontalRule    = strings.Repeat("─", 10)
+	brailleSpinners   = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⡿⣟⣯⣷⣾⣽⣻⢿"
 )
 
 // Open returns a Multiplexer for kind ("auto", "rex", or "tmux").
@@ -315,8 +336,11 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	}
 
 	// If agy just printed its exit resume banner at the bottom of the screen, it has exited to shell.
+	if len(extractAllConversationMatches(strings.Join(last6, "\n"))) > 0 {
+		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "agy exited to shell"}
+	}
 	for _, l := range last6 {
-		if convLinePattern.MatchString(l) || strings.Contains(l, "Resume with -c") {
+		if strings.Contains(l, "Resume with -c") {
 			return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "agy exited to shell"}
 		}
 	}
@@ -670,7 +694,7 @@ func ReloadAll(ctx context.Context, m Multiplexer, opts ReloadOptions) (Report, 
 
 	report.Summary.TotalPanes = len(report.Results)
 	for _, res := range report.Results {
-		if res.State != StateOther {
+		if res.State != StateOther || res.Status == StatusReloaded || res.Status == StatusWouldReload {
 			report.Summary.MatchedPanes++
 			if opts.Provider == "agy" {
 				report.Summary.AgyPanes++
@@ -800,8 +824,19 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	res.State = analysis.State
 
 	if analysis.ScreenState == StateOther {
+		hint, hasHint := opts.RecoveryHints[pane.ID]
+		if (hasHint || opts.ResumeExited) && (!pane.IsSelf || opts.IncludeSelf) {
+			if recovered, ok := tryRecoverExitedPane(ctx, m, pane, initialCap, analysis, hint, opts); ok {
+				return recovered
+			}
+		}
 		res.Status = StatusSkipped
 		res.Reason = analysis.Reason
+		return res
+	}
+	if opts.RecoverOnly {
+		res.Status = StatusSkipped
+		res.Reason = opts.Provider + " pane is still running (recover-only mode)"
 		return res
 	}
 	if analysis.State == StateSelf && !opts.IncludeSelf {
@@ -841,6 +876,7 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		return res
 	}
 	origArgv := procInfo.Argv
+	origPID := procInfo.PID
 	if opts.Provider == "codex" {
 		if verr := ValidateCodexReloadArgv(origArgv); verr != nil {
 			res.Status = StatusSkipped
@@ -848,14 +884,22 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 			return res
 		}
 	}
+	origConvID, _ := extractArgvConversationIDForProvider(opts.Provider, origArgv)
 	var previewCmd string
 	var preservedFlags []string
+	var origBin string
 	if opts.Provider == "codex" {
+		origBin, _ = PreserveCodexArgs(origArgv)
 		previewCmd, preservedFlags = PreviewCodexRelaunchCommand(origArgv)
 	} else {
+		origBin, _ = PreserveAgyArgs(origArgv)
 		previewCmd, preservedFlags = PreviewRelaunchCommand(origArgv)
 	}
+	res.Executable = origBin
 	res.PreservedFlags = preservedFlags
+	if origConvID != "" {
+		res.ConversationID = origConvID
+	}
 
 	if opts.DryRun {
 		res.RelaunchCommand = previewCmd
@@ -912,11 +956,18 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	preMatches := extractAllMatchesForProvider(opts.Provider, curCap)
 	preTail := tailFingerprint(curCap)
 
+	// Precompute a validated recovery command before sending /exit so any timeout or
+	// interrupted relaunch leaves durable recovery metadata for catch-up ticks.
+	fallbackCmd, fallbackFlags := buildFallbackRelaunchCommand(opts.Provider, origArgv, origConvID)
+
 	if err := m.SendText(ctx, pane.ID, "/exit"); err != nil {
 		res.Status = StatusFailed
 		res.Error = fmt.Sprintf("send /exit: %v", err)
 		return res
 	}
+	res.ExitSent = true
+	res.PreservedFlags = fallbackFlags
+	res.RelaunchCommand = fallbackCmd
 	if err := sleepCtx(ctx, opts.SendDelay); err != nil {
 		res.Status = StatusFailed
 		res.Error = err.Error()
@@ -929,7 +980,7 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 4: Poll until process exits to shell and extract strict UUID conversation ID.
-	convID, exitCleanNoUUID, err := waitForExitAndConversationID(ctx, m, pane, len(preMatches), preTail, opts)
+	convID, exitCap, exitCleanNoUUID, err := waitForExitAndConversationID(ctx, m, pane, origPID, len(preMatches), preTail, opts)
 	var relaunchCmd string
 	var preserved []string
 	usedFallbackContinue := false
@@ -939,7 +990,22 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 			res.Error = err.Error()
 			return res
 		}
-		if opts.Provider == "codex" {
+		if IsValidUUID(origConvID) && !hasGoodbyeEmptyExit(exitCap) {
+			// Process exited cleanly without printing a parseable stdout UUID, but we captured
+			// the authoritative conversation UUID from its pre-exit argv.
+			res.ConversationID = origConvID
+			var berr error
+			if opts.Provider == "codex" {
+				relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(origArgv, origConvID)
+			} else {
+				relaunchCmd, preserved, berr = BuildRelaunchCommand(origArgv, origConvID)
+			}
+			if berr != nil {
+				res.Status = StatusFailed
+				res.Error = berr.Error()
+				return res
+			}
+		} else if opts.Provider == "codex" {
 			// Codex exited cleanly without printing a session UUID: resume most recent session.
 			var berr error
 			relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(origArgv, "")
@@ -985,37 +1051,11 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 	}
 
-	// Step 5: Relaunch agy with exact conversation ID (or -c fallback) and preserved startup flags.
+	// Step 5 & 6: Relaunch with preserved flags and verify the TUI prompt returns,
+	// retrying cleanly if the shell swallowed input during prompt initialization.
 	res.PreservedFlags = preserved
 	res.RelaunchCommand = relaunchCmd
-	var sendErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := m.SendText(ctx, pane.ID, relaunchCmd); err != nil {
-			sendErr = fmt.Errorf("send relaunch command: %w", err)
-			_ = sleepCtx(ctx, opts.SettleDelay)
-			continue
-		}
-		if err := sleepCtx(ctx, opts.SendDelay); err != nil {
-			res.Status = StatusFailed
-			res.Error = err.Error()
-			return res
-		}
-		if err := m.SendKey(ctx, pane.ID, KeyEnter); err != nil {
-			sendErr = fmt.Errorf("submit relaunch command: %w", err)
-			_ = sleepCtx(ctx, opts.SettleDelay)
-			continue
-		}
-		sendErr = nil
-		break
-	}
-	if sendErr != nil {
-		res.Status = StatusFailed
-		res.Error = sendErr.Error()
-		return res
-	}
-
-	// Step 6: Wait until agy's idle prompt returns, dismissing any startup toast.
-	resumedAnalysis, err := waitForResumePrompt(ctx, m, pane, opts)
+	resumedAnalysis, err := relaunchAndWaitForPrompt(ctx, m, pane, relaunchCmd, tailFingerprint(exitCap), opts)
 	if err != nil {
 		res.Status = StatusFailed
 		res.Error = err.Error()
@@ -1101,7 +1141,7 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 	}
 }
 
-func hasUnsentDraftInput(capture string) bool {
+func extractAgyInputDraft(capture string) (string, bool) {
 	lines := nonEmptyLines(capture)
 	recent := tailSlice(lines, 6)
 	firstRule := -1
@@ -1118,24 +1158,328 @@ func hasUnsentDraftInput(capture string) bool {
 							strings.HasPrefix(low, "send a message") || strings.HasPrefix(low, "try \"") {
 							continue
 						}
-						return true
+						return draft, true
 					}
 				}
 			}
 			firstRule = i
 		}
 	}
-	return false
+	return "", false
+}
+
+func hasUnsentDraftInput(capture string) bool {
+	_, ok := extractAgyInputDraft(capture)
+	return ok
+}
+
+func extractInputDraftForProvider(prov, capture string) (string, bool) {
+	if normalizeMuxProvider(prov) == "codex" {
+		return extractCodexInputDraft(capture)
+	}
+	return extractAgyInputDraft(capture)
+}
+
+// isPartialExitCommand reports whether draft looks like a truncated or unsubmitted `/exit`
+// command left in the input box after we sent `/exit` (for example `> it`, `> xit`, `> /ex`, `> /exit`).
+func isPartialExitCommand(draft string) bool {
+	switch strings.ToLower(strings.TrimSpace(draft)) {
+	case "/", "/e", "/ex", "/exi", "/exit", "exit", "xit", "it", "t":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasMalformedConversationLine(capture string) bool {
 	lines := nonEmptyLines(capture)
-	for _, line := range tailSlice(lines, 25) {
-		if strings.Contains(line, "--conversation=") && !convLinePattern.MatchString(line) {
+	tail := tailSlice(lines, 25)
+	for idx := 0; idx < len(tail); idx++ {
+		line := tail[idx]
+		if !agyResumePrefixRe.MatchString(line) {
+			continue
+		}
+		if convLinePattern.MatchString(line) {
+			continue
+		}
+		// Allow narrow-pane wrapped valid `agy --conversation=<uuid>` pairs.
+		if idx+1 < len(tail) && len(line) < 56 && convLinePattern.MatchString(line+tail[idx+1]) {
+			idx++
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func extractArgvConversationIDForProvider(prov string, origArgv []string) (string, bool) {
+	if normalizeMuxProvider(prov) == "codex" {
+		return ExtractCodexArgvConversationID(origArgv)
+	}
+	return ExtractArgvConversationID(origArgv)
+}
+
+func buildFallbackRelaunchCommand(prov string, origArgv []string, origConvID string) (string, []string) {
+	if normalizeMuxProvider(prov) == "codex" {
+		if IsValidUUID(origConvID) {
+			if cmd, flags, err := BuildCodexRelaunchCommand(origArgv, origConvID); err == nil {
+				return cmd, flags
+			}
+		}
+		cmd, flags, _ := BuildCodexRelaunchCommand(origArgv, "")
+		return cmd, flags
+	}
+	if IsValidUUID(origConvID) {
+		if cmd, flags, err := BuildRelaunchCommand(origArgv, origConvID); err == nil {
+			return cmd, flags
+		}
+	}
+	bin, flags := PreserveAgyArgs(origArgv)
+	return formatRelaunchCommand(bin, flags, "-c"), flags
+}
+
+func hasGoodbyeEmptyExit(capture string) bool {
+	lines := nonEmptyLines(capture)
+	for _, l := range tailSlice(lines, 6) {
+		if strings.EqualFold(strings.TrimSpace(l), "goodbye!") {
 			return true
 		}
 	}
 	return false
+}
+
+func isExitedAgentCapture(prov, capture string, analysis PaneAnalysis) bool {
+	if normalizeMuxProvider(prov) == "codex" {
+		return analysis.Reason == "codex exited to shell"
+	}
+	if analysis.Reason == "agy exited to shell" {
+		return true
+	}
+	if hasGoodbyeEmptyExit(capture) {
+		return true
+	}
+	return containsAnyFold(tailSlice(nonEmptyLines(capture), 6), "resume with -c or:")
+}
+
+// hasPendingShellCommand reports whether the bottom shell prompt line already contains
+// typed user input (e.g. `user@host:~/ws$ rm -rf build`) so recovery never appends a
+// relaunch command to or submits an in-progress shell command.
+func hasPendingShellCommand(capture string) bool {
+	lines := nonEmptyLines(capture)
+	if len(lines) == 0 {
+		return false
+	}
+	last := strings.TrimSpace(lines[len(lines)-1])
+	for _, marker := range []string{"> $ ", "$ ", "# ", "% ", "❯ ", "➜ "} {
+		if idx := strings.LastIndex(last, marker); idx >= 0 {
+			after := strings.TrimSpace(last[idx+len(marker):])
+			if after != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func canRecoverExitedPane(
+	ctx context.Context,
+	m Multiplexer,
+	pane Pane,
+	prov string,
+	capture string,
+	analysis PaneAnalysis,
+) bool {
+	// Require visible exited-agent context on screen so we never hijack a shell the user
+	// has moved on to, and never inject into a shell prompt with typed user input.
+	if !isExitedAgentCapture(prov, capture, analysis) {
+		return false
+	}
+	if hasPendingShellCommand(capture) {
+		return false
+	}
+	// Never inject a relaunch command into a pane that is running another foreground program
+	// (e.g. vim, claude, or a trust prompt).
+	if strings.Contains(analysis.Reason, "trust prompt") ||
+		strings.Contains(analysis.Reason, "claude code pane") ||
+		strings.Contains(analysis.Reason, "not codex") {
+		return false
+	}
+	if psc, ok := m.(PaneShellChecker); ok {
+		if atShell, confirmed := psc.IsPaneIdleAtShell(ctx, pane.ID); confirmed && !atShell {
+			return false
+		}
+	} else if bpi, ok := m.(BlockProcessInspector); ok {
+		shellPID, fgPID := bpi.InspectBlockPIDs(ctx, pane.ID)
+		if shellPID > 0 && fgPID > 0 && fgPID != shellPID {
+			return false
+		}
+	}
+	if cmd := strings.ToLower(strings.TrimSpace(pane.CurrentCommand)); cmd != "" && !isInteractiveShellName(cmd) {
+		return false
+	}
+	return true
+}
+
+func isInteractiveShellName(cmd string) bool {
+	cmd = strings.TrimPrefix(cmd, "-")
+	switch cmd {
+	case "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh", "nu", "elvish", "pwsh", "powershell", "cmd", "cmd.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func tryRecoverExitedPane(
+	ctx context.Context,
+	m Multiplexer,
+	pane Pane,
+	initialCap string,
+	analysis PaneAnalysis,
+	hint RecoveryHint,
+	opts ReloadOptions,
+) (PaneResult, bool) {
+	if !canRecoverExitedPane(ctx, m, pane, opts.Provider, initialCap, analysis) {
+		return PaneResult{}, false
+	}
+
+	res := PaneResult{
+		PaneID:     pane.ID,
+		Session:    pane.Session,
+		Window:     pane.Window,
+		Label:      pane.Label,
+		State:      analysis.State,
+		Executable: hint.Executable,
+		ExitSent:   true,
+	}
+
+	if hasMalformedConversationLineForProvider(opts.Provider, initialCap) && !IsValidUUID(hint.ConversationID) {
+		res.Status = StatusFailed
+		res.Error = fmt.Sprintf("refused malformed or injected %s resume line in exited pane", opts.Provider)
+		return res, true
+	}
+
+	// Extract the most recent valid conversation UUID from the bottom 25 lines, falling back to hint.ConversationID.
+	convID := ""
+	lines := nonEmptyLines(initialCap)
+	matches := extractAllMatchesForProvider(opts.Provider, initialCap)
+	if len(matches) > 0 {
+		last := matches[len(matches)-1]
+		if len(lines)-last.lineIndex <= 25 && IsValidUUID(last.id) {
+			convID = last.id
+		}
+	}
+	if convID == "" && IsValidUUID(hint.ConversationID) && !hasGoodbyeEmptyExit(initialCap) {
+		convID = hint.ConversationID
+	}
+
+	execBin := strings.TrimSpace(hint.Executable)
+	if execBin == "" {
+		if opts.Provider == "codex" {
+			execBin = "codex"
+		} else {
+			execBin = "agy"
+		}
+	}
+	syntheticArgv := make([]string, 0, len(hint.PreservedFlags)+1)
+	syntheticArgv = append(syntheticArgv, execBin)
+	syntheticArgv = append(syntheticArgv, hint.PreservedFlags...)
+	if opts.Provider == "codex" {
+		if verr := ValidateCodexReloadArgv(syntheticArgv); verr != nil {
+			res.Status = StatusFailed
+			res.Error = verr.Error()
+			return res, true
+		}
+	}
+
+	var relaunchCmd string
+	var preserved []string
+	usedFallbackContinue := false
+	if convID != "" {
+		res.ConversationID = convID
+		var berr error
+		if opts.Provider == "codex" {
+			relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(syntheticArgv, convID)
+		} else {
+			relaunchCmd, preserved, berr = BuildRelaunchCommand(syntheticArgv, convID)
+		}
+		if berr != nil {
+			res.Status = StatusFailed
+			res.Error = berr.Error()
+			return res, true
+		}
+	} else {
+		relaunchCmd, preserved = buildFallbackRelaunchCommand(opts.Provider, syntheticArgv, "")
+		usedFallbackContinue = opts.Provider != "codex"
+	}
+
+	res.PreservedFlags = preserved
+	res.RelaunchCommand = relaunchCmd
+
+	if opts.DryRun {
+		res.Status = StatusWouldReload
+		res.Reason = opts.Provider + " exited to shell (recoverable)"
+		return res, true
+	}
+
+	if opts.BeforeRelaunch != nil {
+		if serr := opts.BeforeRelaunch(ctx); serr != nil {
+			res.Status = StatusFailed
+			res.Error = fmt.Sprintf("wait for active switch before relaunch: %v", serr)
+			return res, true
+		}
+	}
+
+	resumedAnalysis, err := relaunchAndWaitForPrompt(ctx, m, pane, relaunchCmd, tailFingerprint(initialCap), opts)
+	if err != nil {
+		res.Status = StatusFailed
+		res.Error = err.Error()
+		return res, true
+	}
+	if resumedAnalysis.ModalOpen {
+		if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
+			res.Status = StatusFailed
+			res.Error = fmt.Sprintf("dismiss startup toast: %v", err)
+			return res, true
+		}
+		if err := sleepCtx(ctx, opts.SettleDelay); err != nil {
+			res.Status = StatusFailed
+			res.Error = err.Error()
+			return res, true
+		}
+	}
+
+	if !opts.NoPrompt && !usedFallbackContinue {
+		prompt := sanitizePrompt(opts.Prompt)
+		if prompt == "" {
+			prompt = DefaultContinuationPrompt
+		}
+		if err := sleepCtx(ctx, opts.SettleDelay); err != nil {
+			res.Status = StatusFailed
+			res.Error = err.Error()
+			return res, true
+		}
+		if err := m.SendText(ctx, pane.ID, prompt); err != nil {
+			res.Status = StatusFailed
+			res.Error = fmt.Sprintf("send continuation prompt: %v", err)
+			return res, true
+		}
+		if err := sleepCtx(ctx, opts.SendDelay); err != nil {
+			res.Status = StatusFailed
+			res.Error = err.Error()
+			return res, true
+		}
+		if err := m.SendKey(ctx, pane.ID, KeyEnter); err != nil {
+			res.Status = StatusFailed
+			res.Error = fmt.Sprintf("submit continuation prompt: %v", err)
+			return res, true
+		}
+		res.PromptSent = true
+	}
+
+	res.Status = StatusReloaded
+	res.Reason = "recovered exited " + opts.Provider + " pane"
+	return res, true
 }
 
 func tailFingerprint(capture string) string {
@@ -1147,59 +1491,117 @@ func waitForExitAndConversationID(
 	ctx context.Context,
 	m Multiplexer,
 	pane Pane,
+	origPID int,
 	preMatchCount int,
 	preTail string,
 	opts ReloadOptions,
-) (string, bool, error) {
+) (string, string, bool, error) {
 	deadline := time.Now().Add(opts.ExitTimeout)
 	var shellReturnAt time.Time
 	var pendingConvID string
 	var pendingSeenAt time.Time
 	var lastCap string
 
+	exitAttempts := 1
+	lastExitSentAt := time.Now()
+	retryAfter := opts.SettleDelay * 4
+	if opts.SettleDelay >= 100*time.Millisecond && retryAfter < 1200*time.Millisecond {
+		retryAfter = 1200 * time.Millisecond
+	}
+	if maxRetry := opts.ExitTimeout / 3; maxRetry > 0 && retryAfter > maxRetry {
+		retryAfter = maxRetry
+	}
+	if retryAfter < opts.PollInterval {
+		retryAfter = opts.PollInterval
+	}
+
+	bpi, hasBPI := m.(BlockProcessInspector)
+
 	for {
 		if err := sleepCtx(ctx, opts.PollInterval); err != nil {
-			return "", false, err
+			return "", lastCap, false, err
 		}
 		capText, err := m.Capture(ctx, pane.ID)
 		if err != nil {
-			return "", false, fmt.Errorf("capture pane while waiting for /exit: %w", err)
+			return "", lastCap, false, fmt.Errorf("capture pane while waiting for /exit: %w", err)
 		}
 		lastCap = capText
 		an := classifyPaneForProvider(opts.Provider, pane, capText)
 		if an.ScreenState == StateOther {
+			// If we know the exact pre-exit PID and the multiplexer confirms it is still
+			// foreground, wait for it to finish exiting before sending the relaunch command.
+			if origPID > 0 && hasBPI {
+				_, fgPID := bpi.InspectBlockPIDs(ctx, pane.ID)
+				if fgPID == origPID {
+					if time.Now().After(deadline) {
+						return "", lastCap, false, fmt.Errorf("timed out after %s waiting for %s process %d to exit", opts.ExitTimeout, opts.Provider, origPID)
+					}
+					continue
+				}
+			}
 			if shellReturnAt.IsZero() {
 				shellReturnAt = time.Now()
 			}
 			convID, hasPromptLine := extractNewPostExitConversationIDForProvider(opts.Provider, capText, preMatchCount, preTail)
 			if convID != "" {
 				if hasPromptLine {
-					return convID, false, nil
+					// Allow multi-line async shell prompts to finish initializing before typing relaunchCmd.
+					_ = sleepCtx(ctx, opts.SettleDelay)
+					return convID, lastCap, false, nil
 				}
 				if pendingConvID == "" {
 					pendingConvID = convID
 					pendingSeenAt = time.Now()
 				} else if time.Since(pendingSeenAt) >= opts.SettleDelay*3 {
-					return pendingConvID, false, nil
+					_ = sleepCtx(ctx, opts.SettleDelay)
+					return pendingConvID, lastCap, false, nil
 				}
 			} else if time.Since(shellReturnAt) >= opts.SettleDelay*8 && time.Since(shellReturnAt) >= 1500*time.Millisecond {
 				if hasMalformedConversationLineForProvider(opts.Provider, capText) {
-					return "", false, fmt.Errorf("refused malformed or injected %s resume line after /exit", opts.Provider)
+					return "", lastCap, false, fmt.Errorf("refused malformed or injected %s resume line after /exit", opts.Provider)
 				}
-				return "", true, fmt.Errorf("%s exited without printing a valid conversation UUID (empty session or invalid output)", opts.Provider)
+				return "", lastCap, true, fmt.Errorf("%s exited without printing a valid conversation UUID (empty session or invalid output)", opts.Provider)
+			}
+		} else if exitAttempts < 3 && time.Since(lastExitSentAt) >= retryAfter {
+			// Detect dropped/truncated `/exit` characters (e.g. `> it` or unsubmitted `> /exit`)
+			// sitting in the input box; clear with Escape + Ctrl+U and retry cleanly.
+			if draft, hasDraft := extractInputDraftForProvider(opts.Provider, capText); hasDraft && isPartialExitCommand(draft) {
+				_ = m.SendKey(ctx, pane.ID, KeyEscape)
+				_ = sleepCtx(ctx, opts.SendDelay)
+				_ = m.SendKey(ctx, pane.ID, KeyCtrlU)
+				if serr := sleepCtx(ctx, opts.SettleDelay); serr != nil {
+					return "", lastCap, false, serr
+				}
+				if serr := m.SendText(ctx, pane.ID, "/exit"); serr != nil {
+					return "", lastCap, false, fmt.Errorf("retry /exit: %w", serr)
+				}
+				if serr := sleepCtx(ctx, opts.SendDelay); serr != nil {
+					return "", lastCap, false, serr
+				}
+				if serr := m.SendKey(ctx, pane.ID, KeyEnter); serr != nil {
+					return "", lastCap, false, fmt.Errorf("retry submit /exit: %w", serr)
+				}
+				exitAttempts++
+				lastExitSentAt = time.Now()
 			}
 		}
 		if time.Now().After(deadline) {
 			if pendingConvID != "" {
-				return pendingConvID, false, nil
+				return pendingConvID, lastCap, false, nil
 			}
 			if !shellReturnAt.IsZero() {
 				if hasMalformedConversationLineForProvider(opts.Provider, lastCap) {
-					return "", false, fmt.Errorf("refused malformed or injected %s resume line after /exit", opts.Provider)
+					return "", lastCap, false, fmt.Errorf("refused malformed or injected %s resume line after /exit", opts.Provider)
 				}
-				return "", true, fmt.Errorf("timed out waiting for valid %s resume UUID after /exit", opts.Provider)
+				return "", lastCap, true, fmt.Errorf("timed out waiting for valid %s resume UUID after /exit", opts.Provider)
 			}
-			return "", false, fmt.Errorf("timed out after %s waiting for %s to exit", opts.ExitTimeout, opts.Provider)
+			// Never leave a leftover `/exit` fragment (`> it`) poisoning the input box on timeout.
+			if draft, hasDraft := extractInputDraftForProvider(opts.Provider, lastCap); hasDraft && isPartialExitCommand(draft) {
+				_ = m.SendKey(ctx, pane.ID, KeyEscape)
+				_ = sleepCtx(ctx, opts.SendDelay)
+				_ = m.SendKey(ctx, pane.ID, KeyCtrlU)
+			}
+			return "", lastCap, false, fmt.Errorf("timed out after %s waiting for %s to exit", opts.ExitTimeout, opts.Provider)
 		}
 	}
 }
@@ -1285,8 +1687,50 @@ func extractNewPostExitConversationIDForProvider(prov, postCap string, preMatchC
 	return last.id, hasPromptLine
 }
 
-func waitForResumePrompt(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOptions) (PaneAnalysis, error) {
-	deadline := time.Now().Add(opts.ResumeTimeout)
+func sendRelaunchCommand(ctx context.Context, m Multiplexer, pane Pane, relaunchCmd string, opts ReloadOptions) error {
+	var sendErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := m.SendText(ctx, pane.ID, relaunchCmd); err != nil {
+			sendErr = fmt.Errorf("send relaunch command: %w", err)
+			_ = sleepCtx(ctx, opts.SettleDelay)
+			continue
+		}
+		if err := sleepCtx(ctx, opts.SendDelay); err != nil {
+			return err
+		}
+		if err := m.SendKey(ctx, pane.ID, KeyEnter); err != nil {
+			sendErr = fmt.Errorf("submit relaunch command: %w", err)
+			_ = sleepCtx(ctx, opts.SettleDelay)
+			continue
+		}
+		return nil
+	}
+	return sendErr
+}
+
+// relaunchAndWaitForPrompt sends relaunchCmd and polls until the resumed TUI prompt appears.
+// If the shell silently swallowed input or dropped Enter during prompt initialization,
+// it verifies the pane is still at the pre-relaunch shell (never a booting TUI or trust prompt)
+// and retries cleanly once.
+func relaunchAndWaitForPrompt(ctx context.Context, m Multiplexer, pane Pane, relaunchCmd string, preRelaunchTail string, opts ReloadOptions) (PaneAnalysis, error) {
+	overallDeadline := time.Now().Add(opts.ResumeTimeout)
+	swallowCheckAfter := opts.SettleDelay * 12
+	if maxCheck := opts.ResumeTimeout / 2; maxCheck > 0 && swallowCheckAfter > maxCheck {
+		swallowCheckAfter = maxCheck
+	}
+	if swallowCheckAfter < opts.PollInterval*3 {
+		swallowCheckAfter = opts.PollInterval * 3
+	}
+
+	psc, hasPSC := m.(PaneShellChecker)
+	bpi, hasBPI := m.(BlockProcessInspector)
+
+	if err := sendRelaunchCommand(ctx, m, pane, relaunchCmd, opts); err != nil {
+		return PaneAnalysis{}, err
+	}
+	sentAt := time.Now()
+	retriedSwallow := false
+
 	for {
 		if err := sleepCtx(ctx, opts.PollInterval); err != nil {
 			return PaneAnalysis{}, err
@@ -1299,7 +1743,59 @@ func waitForResumePrompt(ctx context.Context, m Multiplexer, pane Pane, opts Rel
 		if an.ScreenState == StateIdle {
 			return an, nil
 		}
-		if time.Now().After(deadline) {
+		if an.ScreenState == StateOther && !retriedSwallow && time.Since(sentAt) >= swallowCheckAfter && time.Now().Before(overallDeadline) {
+			// Never resend into a trust prompt, login screen, or booting TUI.
+			if strings.Contains(an.Reason, "trust prompt") ||
+				containsAnyFold(tailSlice(nonEmptyLines(capText), 10), "sign in", "authenticating", "loading conversation") {
+				continue
+			}
+
+			stillAtShell := true
+			if hasPSC {
+				if atShell, confirmed := psc.IsPaneIdleAtShell(ctx, pane.ID); confirmed {
+					stillAtShell = atShell
+				}
+			} else if hasBPI {
+				shellPID, fgPID := bpi.InspectBlockPIDs(ctx, pane.ID)
+				if shellPID > 0 && fgPID > 0 && fgPID != shellPID {
+					stillAtShell = false
+				}
+			}
+			if !stillAtShell {
+				continue
+			}
+
+			lines := nonEmptyLines(capText)
+			tail2 := tailSlice(lines, 2)
+			joinedSpaced := strings.Join(tail2, " ")
+			joinedTight := strings.Join(tail2, "")
+			// Only assume the command was swallowed when the screen still matches the pre-relaunch
+			// shell; only assume Enter was dropped when the shell prompt line itself changed to show
+			// the typed relaunch command. If the screen changed to anything else (e.g. a booting TUI),
+			// do not inject duplicate input.
+			screenUnchanged := preRelaunchTail != "" && tailFingerprint(capText) == preRelaunchTail
+			cmdTypedWithoutEnter := !screenUnchanged && hasPendingShellCommand(capText) &&
+				(strings.Contains(joinedSpaced, relaunchCmd) || strings.Contains(joinedTight, relaunchCmd))
+			if !cmdTypedWithoutEnter && !screenUnchanged {
+				continue
+			}
+
+			retriedSwallow = true
+			if cmdTypedWithoutEnter {
+				// Command text reached the shell prompt, only Enter was dropped.
+				_ = m.SendKey(ctx, pane.ID, KeyEnter)
+			} else {
+				// Shell prompt initialization swallowed or truncated the command; clear line and resend.
+				_ = m.SendKey(ctx, pane.ID, KeyCtrlU)
+				_ = sleepCtx(ctx, opts.SettleDelay)
+				if rerr := sendRelaunchCommand(ctx, m, pane, relaunchCmd, opts); rerr != nil {
+					return PaneAnalysis{}, rerr
+				}
+			}
+			sentAt = time.Now()
+			continue
+		}
+		if time.Now().After(overallDeadline) {
 			return PaneAnalysis{}, fmt.Errorf("timed out after %s waiting for resumed %s prompt", opts.ResumeTimeout, opts.Provider)
 		}
 	}

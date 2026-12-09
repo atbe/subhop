@@ -436,6 +436,24 @@ case "$cmd" in
     cat "$state/panes.txt"
     exit 0
     ;;
+  display-message)
+    target=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-t" ] && [ $# -ge 2 ]; then
+        target="$2"
+        shift 2
+        continue
+      fi
+      shift
+    done
+    pdir=$(pane_dir "$target")
+    if grep -q "Antigravity CLI" "$pdir/screen" 2>/dev/null; then
+      printf 'agy\n'
+    else
+      printf 'zsh\n'
+    fi
+    exit 0
+    ;;
   capture-pane)
     target=""
     while [ $# -gt 0 ]; do
@@ -607,5 +625,183 @@ func TestChaosReloadHandoffTmuxAndSubhopLockCoordination(t *testing.T) {
 	}
 	if barAt.Before(relAt) {
 		t.Fatalf(".subhop.lock coordination violated: relaunch proceeded at %v BEFORE switch released lock at %v", barAt, relAt)
+	}
+}
+
+// TestChaosReloadHandoffReliabilityMatrix replays the newly modeled ReloadHandoff.tla
+// fault classes against the real mux.Rex CLI wrapper:
+//   - partial_exit_drop (`> it` left in input box -> cleared via ctrl+u and retried cleanly)
+//   - swallowed_once (shell prompt silently swallows first relaunch -> verified and retried)
+//   - uuid_wrapped_history (prior shell history + narrow-pane wrapped UUID -> no false malformed abort)
+func TestChaosReloadHandoffReliabilityMatrix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell rex harness runs on unix")
+	}
+
+	stateDir := t.TempDir()
+	sessionsJSON := `{"sessions":[{"session_id":"sess-rel","label":"rel"}]}`
+	blocksJSON := `{"blocks":[` +
+		`{"block_id":"block:partial-exit","label":"partial-exit","creator_name":"terminal","flavor":"terminal","window_id":"w1"},` +
+		`{"block_id":"block:swallow-relaunch","label":"swallow-relaunch","creator_name":"terminal","flavor":"terminal","window_id":"w1"},` +
+		`{"block_id":"block:wrapped-history","label":"wrapped-history","creator_name":"terminal","flavor":"terminal","window_id":"w1"}` +
+		`]}`
+	if err := os.WriteFile(filepath.Join(stateDir, "sessions.json"), []byte(sessionsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "blocks.json"), []byte(blocksJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	partialItScreen := "Antigravity CLI v1.5.26\n──────────────────────────────\n> it\n──────────────────────────────\n? for shortcuts    Gemini 2.5 Pro · high\n"
+	wrappedWithHistoryExit := strings.Join([]string{
+		"user@host:~/ws",
+		"> $ agy --dangerously-skip-permissions --conversation=11111111-1111-1111-1111-111111111111",
+		"Resume with -c or:",
+		"agy --conversation=55555555-5555-5555-5555-",
+		"555555555555",
+		"user@host:~/ws$",
+	}, "\n")
+
+	setupPane := func(id, exitScreen string) {
+		pdir := filepath.Join(stateDir, strings.ReplaceAll(id, ":", "_"))
+		if err := os.MkdirAll(pdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(pdir, "screen"), []byte(screenIdleAgy), 0o600)
+		_ = os.WriteFile(filepath.Join(pdir, "exit_screen"), []byte(exitScreen), 0o600)
+		_ = os.WriteFile(filepath.Join(pdir, "resumed_screen"), []byte(screenIdleAgy), 0o600)
+		_ = os.WriteFile(filepath.Join(pdir, "partial_screen"), []byte(partialItScreen), 0o600)
+	}
+	setupPane("block:partial-exit", screenShellCleanUUID)
+	setupPane("block:swallow-relaunch", screenShellCleanUUID)
+	setupPane("block:wrapped-history", wrappedWithHistoryExit)
+	_ = os.WriteFile(filepath.Join(stateDir, "block_partial-exit", "drop_first_exit"), []byte("1"), 0o600)
+	_ = os.WriteFile(filepath.Join(stateDir, "block_swallow-relaunch", "swallow_first_relaunch"), []byte("1"), 0o600)
+
+	binPath := filepath.Join(stateDir, "rex")
+	script := `#!/bin/sh
+set -eu
+state="` + stateDir + `"
+cmd="$1"
+shift
+
+block_dir() {
+  safe=$(printf '%s' "$1" | tr ':' '_')
+  printf '%s/%s' "$state" "$safe"
+}
+find_block() {
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-b" ] && [ $# -ge 2 ]; then
+      printf '%s' "$2"
+      return 0
+    fi
+    shift
+  done
+  return 1
+}
+
+case "$cmd" in
+  ls)
+    cat "$state/sessions.json"
+    exit 0
+    ;;
+  block)
+    sub="$1"
+    shift
+    case "$sub" in
+      ls) cat "$state/blocks.json"; exit 0 ;;
+      call) printf '{"child":{"pid":0},"foreground":{"pid":0}}\n'; exit 0 ;;
+    esac
+    ;;
+  capture)
+    bid=$(find_block "$@")
+    pdir=$(block_dir "$bid")
+    cat "$pdir/screen"
+    exit 0
+    ;;
+  send)
+    bid=$(find_block "$@")
+    pdir=$(block_dir "$bid")
+    txt=$(cat)
+    printf 'TEXT:%s\n' "$txt" >> "$pdir/log"
+    printf '%s' "$txt" > "$pdir/pending"
+    exit 0
+    ;;
+  send-key)
+    bid=$(find_block "$@")
+    pdir=$(block_dir "$bid")
+    key=""
+    for arg in "$@"; do key="$arg"; done
+    printf 'KEY:%s\n' "$key" >> "$pdir/log"
+    if [ "$key" = "ctrl+u" ]; then
+      cp "$pdir/resumed_screen" "$pdir/screen"
+      printf '' > "$pdir/pending"
+      exit 0
+    fi
+    if [ "$key" = "enter" ]; then
+      pend=$(cat "$pdir/pending" 2>/dev/null || true)
+      printf '' > "$pdir/pending"
+      if [ "$pend" = "/exit" ]; then
+        if [ -f "$pdir/drop_first_exit" ]; then
+          command rm -f "$pdir/drop_first_exit"
+          cp "$pdir/partial_screen" "$pdir/screen"
+        else
+          cp "$pdir/exit_screen" "$pdir/screen"
+        fi
+      else
+        case "$pend" in
+          agy*)
+            if [ -f "$pdir/swallow_first_relaunch" ]; then
+              command rm -f "$pdir/swallow_first_relaunch"
+              # Silently swallowed (exit 0, screen stays at shell prompt).
+            else
+              cp "$pdir/resumed_screen" "$pdir/screen"
+            fi
+            ;;
+        esac
+      fi
+    fi
+    exit 0
+    ;;
+esac
+echo "unexpected rex invocation: $cmd $*" >&2
+exit 1
+`
+	if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	m := mux.NewRex(binPath, func(string) string { return "" })
+	opts := mux.ReloadOptions{
+		PollInterval:  15 * time.Millisecond,
+		SettleDelay:   15 * time.Millisecond,
+		SendDelay:     10 * time.Millisecond,
+		ExitTimeout:   3 * time.Second,
+		ResumeTimeout: 2 * time.Second,
+		InspectArgv: func(_ context.Context, _ string, _ mux.Pane) ([]string, error) {
+			return []string{"agy", "--dangerously-skip-permissions"}, nil
+		},
+	}
+
+	rep, err := mux.ReloadAll(context.Background(), m, opts)
+	if err != nil {
+		t.Fatalf("ReloadAll(rex reliability): %v", err)
+	}
+	byID := make(map[string]mux.PaneResult, len(rep.Results))
+	for _, r := range rep.Results {
+		byID[r.PaneID] = r
+	}
+
+	if r := byID["block:partial-exit"]; r.Status != mux.StatusReloaded {
+		t.Fatalf("partial-exit failed to recover from `> it`: %+v", r)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(stateDir, "block_partial-exit", "log")); !strings.Contains(string(raw), "KEY:ctrl+u") {
+		t.Fatalf("expected ctrl+u cleanup in partial-exit log, got %q", string(raw))
+	}
+	if r := byID["block:swallow-relaunch"]; r.Status != mux.StatusReloaded {
+		t.Fatalf("swallow-relaunch failed to retry after silent shell swallow: %+v", r)
+	}
+	if r := byID["block:wrapped-history"]; r.Status != mux.StatusReloaded || r.ConversationID != "55555555-5555-5555-5555-555555555555" {
+		t.Fatalf("wrapped-history failed: %+v", r)
 	}
 }
