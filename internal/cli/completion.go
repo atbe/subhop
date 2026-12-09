@@ -126,7 +126,7 @@ _subhop_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="status whoami current active list ls use switch add login remove rm alias usage rotate run reload export import backup restore rebuild init doctor config completion upgrade update verify version help"
+  cmds="status statusline whoami current active list ls use switch best watch add login remove rm alias usage rotate run reload export import backup restore rebuild init doctor config completion upgrade update verify version help"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -143,6 +143,18 @@ _subhop_completions() {
       COMPREPLY=( $(compgen -W "gemini 3p" -- "${cur}") )
       return 0
       ;;
+    --strategy)
+      COMPREPLY=( $(compgen -W "most-headroom weekly-first 5h-first" -- "${cur}") )
+      return 0
+      ;;
+    --bucket)
+      COMPREPLY=( $(compgen -W "gemini claude fable claude/gpt codex" -- "${cur}") )
+      return 0
+      ;;
+    --format)
+      COMPREPLY=( $(compgen -W "compact short json" -- "${cur}") )
+      return 0
+      ;;
     --mux)
       COMPREPLY=( $(compgen -W "auto rex tmux" -- "${cur}") )
       return 0
@@ -152,7 +164,7 @@ _subhop_completions() {
   case "${cmd}" in
     use|switch|remove|rm|alias|run)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
         local prov=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
@@ -161,6 +173,23 @@ _subhop_completions() {
         local dyn
         dyn="$(subhop __complete providers 2>/dev/null) $(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
         COMPREPLY=( $(compgen -W "${dyn}" -- "${cur}") )
+      fi
+      ;;
+    best)
+      if [[ "${cur}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "--provider --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
+      fi
+      ;;
+    statusline)
+      COMPREPLY=( $(compgen -W "--provider --format --warn-pct --json --no-color --color" -- "${cur}") )
+      ;;
+    watch)
+      if [[ "${cur}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "--provider --interval --no-color --color" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
       ;;
     reload)
@@ -237,13 +266,16 @@ _subhop() {
   local -a commands
   commands=(
     'status:Show active accounts, quota headroom, and warnings'
+    'statusline:0ms strictly cache-only status bar snippet'
     'whoami:Instant summary of active live account per provider'
     'current:Alias for whoami'
     'active:Alias for whoami'
     'list:List saved accounts with quota and reset countdowns'
     'ls:Alias for list'
-    'use:Switch active account (or interactive picker)'
+    'use:Switch active account (--best or interactive picker)'
     'switch:Alias for use'
+    'best:Select and switch to the best healthy account'
+    'watch:Persistent alt-screen live quota dashboard'
     'add:Adopt currently logged-in CLI account'
     'login:Run isolated login for a new account'
     'remove:Remove a saved account from the vault'
@@ -274,7 +306,47 @@ _subhop() {
   fi
 
   case "$words[2]" in
-    use|switch|remove|rm|alias|run)
+    use|switch)
+      _arguments \
+        '--provider[Target provider]:provider:_subhop_providers' \
+        '--best[Select and switch to best healthy account]' \
+        '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first)' \
+        '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
+        '--min-pct[Skip accounts at or below remaining percent]:pct:' \
+        '--dry-run[Preview switch without mutating credentials]' \
+        '--reload[Reload live multiplexer panes after switch]' \
+        '--json[Output JSON]' \
+        '*:account:_subhop_accounts "$words[3]"'
+      _subhop_providers
+      ;;
+    best)
+      _arguments \
+        '--provider[Target provider]:provider:_subhop_providers' \
+        '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first)' \
+        '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
+        '--min-pct[Skip accounts at or below remaining percent]:pct:' \
+        '--dry-run[Preview ranked best without switching]' \
+        '--reload[Reload live multiplexer panes after switch]' \
+        '--json[Output JSON]' \
+        '--no-color[Disable ANSI colors]' \
+        '1:provider:_subhop_providers'
+      ;;
+    statusline)
+      _arguments \
+        '--provider[Filter by provider]:provider:_subhop_providers' \
+        '--format[Output format]:format:(compact short json)' \
+        '--warn-pct[Warn threshold percent]:pct:' \
+        '--json[Output JSON]' \
+        '--no-color[Disable ANSI colors]'
+      ;;
+    watch)
+      _arguments \
+        '--provider[Initial provider tab filter]:provider:_subhop_providers' \
+        '--interval[Refresh check interval]:duration:' \
+        '--no-color[Disable ANSI colors]' \
+        '1:provider:_subhop_providers'
+      ;;
+    remove|rm|alias|run)
       _subhop_providers
       _subhop_accounts "$words[3]"
       ;;
@@ -305,9 +377,12 @@ _subhop "$@"
 const fishCompletionScript = `# fish completion for subhop
 complete -c subhop -f
 complete -c subhop -n "__fish_use_subcommand" -a "status" -d "Show active accounts and quota headroom"
+complete -c subhop -n "__fish_use_subcommand" -a "statusline" -d "0ms strictly cache-only status bar snippet"
 complete -c subhop -n "__fish_use_subcommand" -a "whoami current active" -d "Instant summary of active live account per provider"
 complete -c subhop -n "__fish_use_subcommand" -a "list ls" -d "List saved accounts"
 complete -c subhop -n "__fish_use_subcommand" -a "use switch" -d "Switch active account"
+complete -c subhop -n "__fish_use_subcommand" -a "best" -d "Select and switch to best healthy account"
+complete -c subhop -n "__fish_use_subcommand" -a "watch" -d "Persistent alt-screen live quota dashboard"
 complete -c subhop -n "__fish_use_subcommand" -a "add" -d "Adopt live CLI account"
 complete -c subhop -n "__fish_use_subcommand" -a "login" -d "Run isolated account login"
 complete -c subhop -n "__fish_use_subcommand" -a "remove rm" -d "Remove saved account"
@@ -330,4 +405,13 @@ complete -c subhop -n "__fish_use_subcommand" -a "verify" -d "Verify binary SHA-
 complete -c subhop -n "__fish_use_subcommand" -a "version" -d "Print version info"
 complete -c subhop -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 complete -c subhop -n "__fish_seen_subcommand_from use switch remove rm alias run" -a "(subhop __complete providers 2>/dev/null; subhop __complete accounts 2>/dev/null)"
+complete -c subhop -n "__fish_seen_subcommand_from use switch" -l best -d "Select and switch to best healthy account"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch" -l strategy -xa "most-headroom weekly-first 5h-first" -d "Ranking strategy"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch" -l bucket -xa "gemini claude fable claude/gpt codex" -d "Quota bucket filter"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch" -l min-pct -x -d "Minimum remaining percent"
+complete -c subhop -n "__fish_seen_subcommand_from best watch" -a "(subhop __complete providers 2>/dev/null)"
+complete -c subhop -n "__fish_seen_subcommand_from statusline" -l format -xa "compact short json" -d "Output format"
+complete -c subhop -n "__fish_seen_subcommand_from statusline" -l warn-pct -x -d "Warn threshold percent"
+complete -c subhop -n "__fish_seen_subcommand_from statusline" -l no-color -d "Disable ANSI colors"
+complete -c subhop -n "__fish_seen_subcommand_from statusline best use switch watch" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
 `

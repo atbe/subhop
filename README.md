@@ -66,10 +66,12 @@ subhop run agy -- --help
 subhop login --provider claude --alias personal --activate
 ```
 
-Inside the interactive TUI (`subhop` or `subhop use`):
+Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
 - `↑` / `↓` (or `j` / `k`) moves between accounts
-- `Tab` (or `←` / `→`) filters `All` / `Claude` / `Antigravity`
-- `r` force-refreshes live quotas asynchronously in place
+- `Tab` (or `←` / `→`) filters `All` / `Claude` / `Antigravity` (plus any additional configured provider)
+- `r` refreshes live quotas asynchronously in place (strictly honoring active HTTP 429 backoffs)
+- `R` reloads idle/stalled `rex`/`tmux` panes inline while showing live session badges in the footer
+- `b` (in `subhop watch`) switches the active provider to its `--best` healthy account in place
 - `1`-`9` jumps straight to a slot
 - `Enter` switches atomically (and for Antigravity, offers to reload idle/stalled `rex`/`tmux` panes inline, or reloads automatically with `auto_reload: true` / `SUBHOP_AUTO_RELOAD=1`), `q` / `Esc` exits cleanly
 
@@ -108,7 +110,10 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `status` | Active accounts per provider with live quota bars and local reset timestamps (`--no-usage`, `--json`) |
 | `whoami` (`current`, `active`) | Instant (<10ms, zero network) summary of live active account per provider (`--provider`, `--quota`, `--json`) |
 | `list` (`ls`) | Grouped account view across providers with live quota headroom (`--provider`, `--no-usage`, `--json`) |
-| `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--reload`, `--dry-run`, `--sync-desktop`) |
+| `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--best`, `--reload`, `--dry-run`, `--sync-desktop`) |
+| `best` | Rank and switch to the best healthy account (`--strategy most-headroom\|weekly-first\|5h-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`) |
+| `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--no-color`) |
+| `watch` | Persistent alt-screen live quota dashboard with inline switch, `b` best, `r` refresh, `R` reload, and live pane badges |
 | `reload` | Reload live `agy` panes in `rex`/`tmux` with exact conversation-ID & startup-flag preservation (`--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
 | `add` | Adopt the currently logged-in `claude` or `agy` account into the vault (`--provider`, `--alias`) |
 | `login` | Run isolated login for a new account (`--activate` commits & switches immediately) |

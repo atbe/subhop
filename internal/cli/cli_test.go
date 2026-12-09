@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ const (
 )
 
 type fakeProvider struct {
+	mu               sync.Mutex
 	name             string
 	vault            *store.Vault
 	supportsRun      bool
@@ -59,6 +61,8 @@ var _ provider.Provider = (*fakeProvider)(nil)
 func (f *fakeProvider) Name() string { return f.name }
 
 func (f *fakeProvider) InspectLive(_ context.Context, _ []store.AccountRecord) (provider.LiveIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.live, nil
 }
 
@@ -91,6 +95,8 @@ func (f *fakeProvider) CaptureLive(_ context.Context, alias string) (store.Accou
 }
 
 func (f *fakeProvider) Switch(_ context.Context, targetID string, opts provider.SwitchOptions) (provider.SwitchResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastSwitchOpts = opts
 	if f.switchErr != nil {
 		return provider.SwitchResult{}, f.switchErr

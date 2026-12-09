@@ -1,0 +1,307 @@
+package rank
+
+import (
+	"testing"
+	"time"
+
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
+)
+
+func ptrFloat(v float64) *float64 { return &v }
+func ptrTime(t time.Time) *time.Time {
+	u := t.UTC()
+	return &u
+}
+
+func TestParseStrategy(t *testing.T) {
+	cases := []struct {
+		in   string
+		want Strategy
+		err  bool
+	}{
+		{"", StrategyMostHeadroom, false},
+		{"most-headroom", StrategyMostHeadroom, false},
+		{"MOST-HEADROOM", StrategyMostHeadroom, false},
+		{"weekly-first", StrategyWeeklyFirst, false},
+		{"5h-first", Strategy5hFirst, false},
+		{"random", "", true},
+	}
+	for _, tc := range cases {
+		got, err := ParseStrategy(tc.in)
+		if tc.err && err == nil {
+			t.Fatalf("ParseStrategy(%q) expected error", tc.in)
+		}
+		if !tc.err && (err != nil || got != tc.want) {
+			t.Fatalf("ParseStrategy(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestSelectBestStrategiesAndSafetyFilters(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	accts := []store.AccountRecord{
+		{ID: "a_quar", Provider: "agy", Alias: "quar", Email: "quar@example.com", Quarantined: true},
+		{ID: "a_dis", Provider: "agy", Alias: "dis", Email: "dis@example.com", Disabled: true},
+		{ID: "a_auth", Provider: "agy", Alias: "auth", Email: "auth@example.com"},
+		{ID: "a_low", Provider: "agy", Alias: "low", Email: "low@example.com"},
+		{ID: "a_high", Provider: "agy", Alias: "high", Email: "high@example.com"},
+		{ID: "a_week", Provider: "agy", Alias: "week", Email: "week@example.com"},
+		{ID: "a_five", Provider: "agy", Alias: "five", Email: "five@example.com"},
+	}
+
+	quotas := map[string]provider.QuotaSnapshot{
+		"a_quar": {
+			Provider: "agy", AccountID: "a_quar", BindingRemPct: ptrFloat(100),
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 100, ResetsAt: ptrTime(now.Add(1 * time.Hour))},
+				{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 100, ResetsAt: ptrTime(now.Add(2 * time.Hour))},
+			},
+		},
+		"a_dis": {
+			Provider: "agy", AccountID: "a_dis", BindingRemPct: ptrFloat(100),
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 100, ResetsAt: ptrTime(now.Add(1 * time.Hour))},
+			},
+		},
+		"a_auth": {
+			Provider: "agy", AccountID: "a_auth", Error: "HTTP 401 invalid_grant re-login required", Stale: true,
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 99, ResetsAt: ptrTime(now.Add(1 * time.Hour))},
+			},
+		},
+		"a_low": {
+			Provider: "agy", AccountID: "a_low", BindingRemPct: ptrFloat(5),
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 5, ResetsAt: ptrTime(now.Add(10 * time.Minute))},
+				{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 5, ResetsAt: ptrTime(now.Add(30 * time.Minute))},
+			},
+		},
+		"a_high": {
+			Provider: "agy", AccountID: "a_high", BindingRemPct: ptrFloat(92),
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 92, ResetsAt: ptrTime(now.Add(4 * time.Hour))},
+				{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 95, ResetsAt: ptrTime(now.Add(6 * 24 * time.Hour))},
+			},
+		},
+		"a_week": {
+			Provider: "agy", AccountID: "a_week", BindingRemPct: ptrFloat(40),
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 40, ResetsAt: ptrTime(now.Add(3 * time.Hour))},
+				{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 50, ResetsAt: ptrTime(now.Add(6 * time.Hour))},
+			},
+		},
+		"a_five": {
+			Provider: "agy", AccountID: "a_five", BindingRemPct: ptrFloat(30),
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 30, ResetsAt: ptrTime(now.Add(25 * time.Minute))},
+				{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 80, ResetsAt: ptrTime(now.Add(5 * 24 * time.Hour))},
+			},
+		},
+	}
+
+	t.Run("most-headroom skips unsafe and picks highest remaining", func(t *testing.T) {
+		res := SelectBest("agy", accts, quotas, "a_low", Options{Strategy: StrategyMostHeadroom})
+		if !res.Found || res.Best == nil || res.Best.Record.ID != "a_high" {
+			t.Fatalf("expected a_high, got %+v", res)
+		}
+		if res.AlreadyBest {
+			t.Fatal("expected AlreadyBest=false")
+		}
+	})
+
+	t.Run("weekly-first picks soonest weekly reset above min-pct", func(t *testing.T) {
+		res := SelectBest("agy", accts, quotas, "a_high", Options{Strategy: StrategyWeeklyFirst})
+		if !res.Found || res.Best == nil || res.Best.Record.ID != "a_week" {
+			t.Fatalf("expected a_week, got %+v", res)
+		}
+	})
+
+	t.Run("5h-first picks soonest 5h reset above min-pct", func(t *testing.T) {
+		res := SelectBest("agy", accts, quotas, "a_high", Options{Strategy: Strategy5hFirst})
+		if !res.Found || res.Best == nil || res.Best.Record.ID != "a_five" {
+			t.Fatalf("expected a_five, got %+v", res)
+		}
+	})
+
+	t.Run("explicit min-pct=0 allows 5% account", func(t *testing.T) {
+		res := SelectBest("agy", accts, quotas, "a_high", Options{
+			Strategy: Strategy5hFirst,
+			MinPct:   0,
+			HasMin:   true,
+		})
+		if !res.Found || res.Best == nil || res.Best.Record.ID != "a_low" {
+			t.Fatalf("expected a_low with min-pct=0, got %+v", res)
+		}
+	})
+
+	t.Run("already best detected cleanly", func(t *testing.T) {
+		res := SelectBest("agy", accts, quotas, "a_high", Options{Strategy: StrategyMostHeadroom})
+		if !res.Found || !res.AlreadyBest || res.Best.Record.ID != "a_high" {
+			t.Fatalf("expected AlreadyBest=true for a_high, got %+v", res)
+		}
+	})
+}
+
+func TestSelectBestBucketMatching(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	accts := []store.AccountRecord{
+		{ID: "acct1", Provider: "agy", Email: "one@example.com"},
+		{ID: "acct2", Provider: "agy", Email: "two@example.com"},
+	}
+	quotas := map[string]provider.QuotaSnapshot{
+		"acct1": {
+			Provider: "agy", AccountID: "acct1",
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 90, ResetsAt: ptrTime(now.Add(2 * time.Hour))},
+				{ID: "3p-5h", Group: "Claude and GPT models", Window: "5h", RemainingPct: 10, ResetsAt: ptrTime(now.Add(2 * time.Hour))},
+			},
+		},
+		"acct2": {
+			Provider: "agy", AccountID: "acct2",
+			Buckets: []provider.Bucket{
+				{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 20, ResetsAt: ptrTime(now.Add(2 * time.Hour))},
+				{ID: "3p-5h", Group: "Claude and GPT models", Window: "5h", RemainingPct: 85, ResetsAt: ptrTime(now.Add(2 * time.Hour))},
+			},
+		},
+	}
+
+	gem := SelectBest("agy", accts, quotas, "", Options{Bucket: "Gemini"})
+	if !gem.Found || gem.Best.Record.ID != "acct1" {
+		t.Fatalf("expected acct1 for gemini bucket, got %+v", gem)
+	}
+	for _, b := range []string{"claude/gpt", "3p", "claude"} {
+		res := SelectBest("agy", accts, quotas, "", Options{Bucket: b})
+		if !res.Found || res.Best.Record.ID != "acct2" {
+			t.Fatalf("expected acct2 for bucket %q, got %+v", b, res)
+		}
+	}
+
+	// Claude Fable and Codex canonical bucket matching.
+	clAccts := []store.AccountRecord{
+		{ID: "c1", Provider: "claude", Email: "c1@example.com"},
+		{ID: "c2", Provider: "claude", Email: "c2@example.com"},
+	}
+	clQuotas := map[string]provider.QuotaSnapshot{
+		"c1": {
+			Provider: "claude", AccountID: "c1",
+			Buckets: []provider.Bucket{
+				{ID: "7d", Group: "Claude", Window: "weekly", RemainingPct: 95},
+				{ID: "7d-fable", Group: "Fable", Window: "weekly", RemainingPct: 15},
+			},
+		},
+		"c2": {
+			Provider: "claude", AccountID: "c2",
+			Buckets: []provider.Bucket{
+				{ID: "7d", Group: "Claude", Window: "weekly", RemainingPct: 50},
+				{ID: "7d-fable", Group: "Fable", Window: "weekly", RemainingPct: 80},
+			},
+		},
+	}
+	fable := SelectBest("claude", clAccts, clQuotas, "", Options{Bucket: "fable"})
+	if !fable.Found || fable.Best.Record.ID != "c2" {
+		t.Fatalf("expected c2 for fable bucket, got %+v", fable)
+	}
+	codexMatch := FilterBuckets([]provider.Bucket{
+		{ID: "codex-5h", Group: "Codex", Window: "5h", RemainingPct: 75},
+		{ID: "other", Group: "Other", Window: "5h", RemainingPct: 10},
+	}, "codex")
+	if len(codexMatch) != 1 || codexMatch[0].ID != "codex-5h" {
+		t.Fatalf("expected codex bucket match, got %+v", codexMatch)
+	}
+}
+
+func TestSelectBestHealthyPreferredOverStaleAndDeterministicTieBreak(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	t.Run("healthy beats stale-errored even if stale has higher cached pct", func(t *testing.T) {
+		accts := []store.AccountRecord{
+			{ID: "stale_high", Provider: "claude", Email: "a@example.com"},
+			{ID: "healthy_mid", Provider: "claude", Email: "b@example.com"},
+		}
+		quotas := map[string]provider.QuotaSnapshot{
+			"stale_high": {
+				Provider: "claude", AccountID: "stale_high", Stale: true, Error: "HTTP 429 rate limited",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 95}},
+			},
+			"healthy_mid": {
+				Provider: "claude", AccountID: "healthy_mid",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 60}},
+			},
+		}
+		res := SelectBest("claude", accts, quotas, "", Options{})
+		if !res.Found || res.Best.Record.ID != "healthy_mid" {
+			t.Fatalf("expected healthy_mid over stale_high, got %+v", res)
+		}
+	})
+
+	t.Run("falls back to non-auth stale cached quota if all accounts are rate-limited", func(t *testing.T) {
+		accts := []store.AccountRecord{
+			{ID: "s1", Provider: "claude", Email: "a@example.com"},
+			{ID: "s2", Provider: "claude", Email: "b@example.com"},
+		}
+		quotas := map[string]provider.QuotaSnapshot{
+			"s1": {
+				Provider: "claude", AccountID: "s1", Stale: true, Error: "HTTP 429",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 40}},
+			},
+			"s2": {
+				Provider: "claude", AccountID: "s2", Stale: true, Error: "HTTP 429",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 80}},
+			},
+		}
+		res := SelectBest("claude", accts, quotas, "", Options{})
+		if !res.Found || res.Best.Record.ID != "s2" {
+			t.Fatalf("expected s2 stale fallback, got %+v", res)
+		}
+	})
+
+	t.Run("tie-breaker order: headroom -> reset -> active -> email", func(t *testing.T) {
+		t1 := now.Add(1 * time.Hour)
+		t2 := now.Add(2 * time.Hour)
+		accts := []store.AccountRecord{
+			{ID: "z_later", Provider: "claude", Email: "a@example.com"},
+			{ID: "b_email", Provider: "claude", Email: "b@example.com"},
+			{ID: "c_active", Provider: "claude", Email: "c@example.com"},
+		}
+		quotas := map[string]provider.QuotaSnapshot{
+			"z_later": {
+				Provider: "claude", AccountID: "z_later",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 80, ResetsAt: &t2}},
+			},
+			"b_email": {
+				Provider: "claude", AccountID: "b_email",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 80, ResetsAt: &t1}},
+			},
+			"c_active": {
+				Provider: "claude", AccountID: "c_active",
+				Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 80, ResetsAt: &t1}},
+			},
+		}
+		// Active wins tie at same headroom + reset.
+		res := SelectBest("claude", accts, quotas, "c_active", Options{})
+		if !res.Found || !res.AlreadyBest || res.Best.Record.ID != "c_active" {
+			t.Fatalf("expected active account c_active to win tie, got %+v", res)
+		}
+		// Without active tie, alphabetical email wins (b_email < c_active).
+		res2 := SelectBest("claude", accts, quotas, "", Options{})
+		if !res2.Found || res2.Best.Record.ID != "b_email" {
+			t.Fatalf("expected b_email to win email tie-break, got %+v", res2)
+		}
+	})
+
+	t.Run("no eligible account returns Found=false cleanly", func(t *testing.T) {
+		accts := []store.AccountRecord{
+			{ID: "q1", Provider: "agy", Quarantined: true},
+			{ID: "e1", Provider: "agy"},
+		}
+		quotas := map[string]provider.QuotaSnapshot{
+			"e1": {Provider: "agy", AccountID: "e1", BindingRemPct: ptrFloat(2)},
+		}
+		res := SelectBest("agy", accts, quotas, "e1", Options{})
+		if res.Found || res.Best != nil {
+			t.Fatalf("expected Found=false, got %+v", res)
+		}
+	})
+}

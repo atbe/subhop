@@ -89,7 +89,11 @@ subhop use agy main --sync-desktop --close-desktop --relaunch
 ```
 
 Flags:
-- `--provider <claude|agy>`: disambiguate target provider
+- `--provider <claude|agy|codex>`: disambiguate target provider
+- `--best`: automatically select and switch to the best healthy account (supports `--strategy`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`)
+- `--strategy <most-headroom|weekly-first|5h-first>`: ranking strategy when `--best` is set
+- `--bucket <name>`: optional quota bucket filter when `--best` is set (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
+- `--min-pct <pct>`: minimum remaining % threshold when `--best` is set (default `5`)
 - `--dry-run`: preview without mutating live credentials (also previews `--reload` without sending terminal input)
 - `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy `agy` panes)
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
@@ -104,6 +108,65 @@ Flags:
 - `--prompt <text>` / `--no-prompt`: customize or disable the post-resume continuation prompt
 - `--timeout <duration>`: per-pane reload timeout override
 - `--json`: structured JSON result
+
+### `subhop best`
+
+Select and switch to the best healthy account for a provider using `internal/rank` (backed by `specs/BestSelection.tla`). Skips disabled, quarantined, unauthenticated/errored (when healthy candidates exist), and exhausted (`<= --min-pct`, default `5%`) accounts with deterministic tie-breaking (`headroom -> reset -> active -> email`).
+
+If the top account is already active, `subhop best` exits `0` with `already_best: true` without touching live credentials. Quota reads strictly reuse `UsageCache` (never triggering extra Claude bursts or bypassing active HTTP 429 backoffs).
+
+```sh
+subhop best agy                                      # switch to highest-headroom healthy agy account
+subhop best agy --strategy weekly-first --dry-run    # preview soonest expiring weekly quota above 5%
+subhop best claude --bucket fable --min-pct 10       # rank by Fable bucket headroom above 10%
+subhop best --dry-run                                # preview ranked best per provider
+subhop use agy --best --reload                       # equivalent flag on use, with live pane reload
+```
+
+Flags:
+- `--provider <claude|agy|codex>`: target provider (or positional `[provider]`)
+- `--strategy <most-headroom|weekly-first|5h-first>`: ranking strategy (default `most-headroom`)
+- `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
+- `--min-pct <pct>`: skip accounts at or below this remaining % (default `5`)
+- `--dry-run`: print ranked candidates per provider without switching
+- `--reload` (plus `--mux`, `--session`, `--pane`, `--block`, `--all`, `--force`, `--include-self`, `--prompt`, `--no-prompt`, `--timeout`): reload live multiplexer panes after switching
+- `--json`, `--no-color`, `--color`
+
+### `subhop statusline`
+
+0ms strictly cache-only status bar output for shell prompts, `tmux`, and `rex`. Performs zero network calls and never mutates `UsageCache` leases (reads only `UsageCache.Peek` + local live identity).
+
+```sh
+subhop statusline                        # compact: agy:main 87% (46m) | claude:work 100%
+subhop statusline --format short         # ultra-compact: agy:87% | claude:100%
+subhop statusline --provider agy --warn-pct 20 --no-color
+subhop statusline --json
+```
+
+Flags:
+- `--provider <agy|claude|codex>`: filter to a single provider
+- `--format <compact|short|json>`: output format (default `compact`)
+- `--warn-pct <pct>`: warn threshold (default `15`; marks `<= warn-pct` in red with `!`)
+- `--json`, `--no-color`, `--color`
+
+### `subhop watch`
+
+Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`).
+
+```sh
+subhop watch
+subhop watch --provider agy --interval 5s
+```
+
+Keys:
+- `↑` / `↓` (`j` / `k`): move selection
+- `Enter`: switch to highlighted account in-place
+- `b`: switch active tab/highlighted provider to its `--best` account in-place
+- `r`: manual quota refresh (still honoring active HTTP 429 backoffs)
+- `R`: reload idle/stalled `agy` panes inline without leaving the TUI
+- `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter
+- `1`-`9`: jump to slot
+- `q` / `Esc` / `Ctrl+C`: quit cleanly and restore terminal state
 
 ### `subhop reload`
 

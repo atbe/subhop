@@ -114,7 +114,7 @@ func RenderQuotaBar(remPct float64, p palette) string {
 	return fmt.Sprintf("%s%s%s%s%s %3.0f%%%s", col, fullCells, p.gray, emptyCells, col, clamped, p.reset)
 }
 
-// RenderProviderTag renders a color-coded provider badge (claude / agy).
+// RenderProviderTag renders a color-coded provider badge (claude / agy / codex).
 func RenderProviderTag(prov string, p palette) string {
 	name := strings.ToLower(strings.TrimSpace(prov))
 	switch name {
@@ -122,6 +122,8 @@ func RenderProviderTag(prov string, p palette) string {
 		return p.magenta + p.bold + "claude" + p.reset
 	case "agy":
 		return p.cyan + p.bold + "agy" + p.reset
+	case "codex":
+		return p.blue + p.bold + "codex" + p.reset
 	default:
 		return p.bold + name + p.reset
 	}
