@@ -141,6 +141,19 @@ tasks:
     cmds:
       - go build -trimpath -ldflags="-s -w -X main.Version={{.VERSION}}" -o "{{.BIN_NAME}}" .
 
+  demo:
+    desc: Record deterministic 3-provider PTY demo GIF into docs/assets/demo.gif
+    cmds:
+      - |
+        if command -v uv >/dev/null 2>&1; then
+          uv run scripts/record-demo.py --out docs/assets/demo.gif
+        elif command -v python3 >/dev/null 2>&1 && python3 -c "import PIL, pyte" >/dev/null 2>&1; then
+          python3 scripts/record-demo.py --out docs/assets/demo.gif
+        else
+          echo "demo recorder requires uv or python3 with pillow+pyte (skipping)"
+          exit 0
+        fi
+
   install:
     desc: Build and atomically install subhop into INSTALL_DIR (~/.local/bin)
     cmds:

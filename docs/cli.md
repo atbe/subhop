@@ -23,7 +23,7 @@ Global flags can be placed before the subcommand (and `--json`, `--no-color`, `-
 
 ### `subhop status`
 
-Show the active account per provider, normalized remaining quota headroom, 5h/weekly windows, and any health warnings (pending crash journal, wiped live token, keyring/file drift).
+Show the active account per provider, normalized remaining quota headroom, 5h/weekly windows, burn-rate pace cues (`surplus`, `fast ~1h40m left`), and any health warnings (pending crash journal, wiped live token, keyring/file drift).
 
 ```sh
 subhop status
@@ -31,7 +31,7 @@ subhop status --provider claude
 subhop status --no-usage --json
 ```
 
-Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
 ### `subhop whoami` (`current`, `active`)
 
@@ -43,40 +43,28 @@ subhop current --provider agy
 subhop active --quota --json
 ```
 
-Flags: `--provider <claude|agy>`, `--quota`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex>`, `--quota`, `--json`, `--no-color`, `--color`.
 
 ### `subhop list` (`ls`)
 
-List all saved accounts with active marker (`*`), 1-based slot number, provider, alias, email/ID, plan/auth mode, 5h & weekly remaining %, reset countdowns, and account status (`ok`, `quarantined`, `disabled`, `stale`).
+List all saved accounts with active marker (`*`), 1-based slot number, provider, alias, email/ID, plan/auth mode, 5h & weekly remaining %, reset countdowns, pace cues, and account status (`ok`, `quarantined`, `disabled`, `stale`).
 
 ```sh
 subhop list
 subhop ls --provider agy --json
 ```
 
-Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color`.
-
-### `subhop whoami` (`current`, `active`)
-
-Instant (<10ms, zero network calls by default) summary of the currently active live account for each provider, inspecting live credentials directly on disk/keyring and flagging any drift against `registry.json`.
-
-```sh
-subhop whoami
-subhop current --provider agy
-subhop active --quota --json
-```
-
-Flags: `--provider <claude|agy>`, `--quota`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
 ### `subhop use` (`switch`)
 
 Switch the active account for a provider. Targets resolve by exact ID, alias, email, 1-based slot number, unambiguous prefix, or `-` (toggle to the previous account). Switching to the already-active account is an idempotent no-op returning exit `0`.
 
-When run on an interactive terminal without a target, `subhop use` (or bare `subhop`) opens an instant raw-mode arrow-key TUI showing live color-coded quota bars, relative countdowns, and exact local reset timestamps.
+When run on an interactive terminal without a target, `subhop use` (or bare `subhop`) opens an instant raw-mode arrow-key TUI showing live color-coded quota bars, relative countdowns, exact local reset timestamps, live fuzzy filter (`/`), sort cycling (`s`), and instant jump-to-best (`b`).
 
 For `claude`, `subhop use` writes `.credentials.json` first and `~/.claude.json` second with strictly advancing mtime and bumped `profileFetchedAt` so already-running `claude` sessions adopt the new account automatically without restart (unless `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or a non-first-party `ANTHROPIC_BASE_URL` overrides disk credentials, which `subhop doctor` flags).
 
-For `agy`, `subhop use` updates the active account for all new `agy` launches. Pass `--reload` (or run `subhop reload`) to restart already-running `agy` panes in `rex` or `tmux` with exact conversation-ID resume, original CLI flags preserved, and an automatic continuation prompt.
+For `agy` and `codex`, `subhop use` updates the active account for all new launches. Pass `--reload` (or run `subhop reload`) to restart already-running panes in `rex` or `tmux` with exact conversation-ID resume, original CLI flags preserved, and an automatic continuation prompt.
 
 ```sh
 subhop use                                # interactive TTY picker
@@ -91,41 +79,45 @@ subhop use agy main --sync-desktop --close-desktop --relaunch
 Flags:
 - `--provider <claude|agy|codex>`: disambiguate target provider
 - `--best`: automatically select and switch to the best healthy account (supports `--strategy`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`)
-- `--strategy <most-headroom|weekly-first|5h-first>`: ranking strategy when `--best` is set
+- `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy when `--best` is set
 - `--bucket <name>`: optional quota bucket filter when `--best` is set (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: minimum remaining % threshold when `--best` is set (default `5`)
 - `--dry-run`: preview without mutating live credentials (also previews `--reload` without sending terminal input)
-- `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy `agy` panes)
+- `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy panes)
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
 - `--close-desktop`: (`agy`) stop running Desktop / `agy --hub` before syncing
 - `--relaunch`: (`agy`) relaunch Desktop after syncing
-- `--reload`: (`agy`) reload running `agy` multiplexer panes (`rex`/`tmux`) after switching
+- `--reload`: (`agy`, `codex`) reload running multiplexer panes (`rex`/`tmux`) after switching
 - `--mux <auto|rex|tmux>`: multiplexer backend for `--reload` (default `auto`)
 - `--session <name>`: restrict `--reload` to one multiplexer session
 - `--pane <id>` / `--block <id>`: restrict `--reload` to specific pane/block IDs (repeatable)
 - `--all`: with `--reload`, also interrupt and reload busy panes
-- `--include-self`: with `--reload`, include caller's own block/pane if running `agy`
+- `--include-self`: with `--reload`, include caller's own block/pane if running the target CLI
 - `--prompt <text>` / `--no-prompt`: customize or disable the post-resume continuation prompt
 - `--timeout <duration>`: per-pane reload timeout override
 - `--json`: structured JSON result
 
 ### `subhop best`
 
-Select and switch to the best healthy account for a provider using `internal/rank` (backed by `specs/BestSelection.tla`). Skips disabled, quarantined, unauthenticated/errored (when healthy candidates exist), and exhausted (`<= --min-pct`, default `5%`) accounts with deterministic tie-breaking (`headroom -> reset -> active -> email`).
+Select and switch to the best healthy account using `internal/rank` (backed by `specs/BestSelection.tla`). Skips disabled, quarantined, unauthenticated/errored (when healthy candidates exist), and exhausted (`<= --min-pct`, default `5%`) accounts with deterministic tie-breaking (`headroom -> reset -> active -> email`).
 
-If the top account is already active, `subhop best` exits `0` with `already_best: true` without touching live credentials. Quota reads strictly reuse `UsageCache` (never triggering extra Claude bursts or bypassing active HTTP 429 backoffs).
+When invoked bare (`subhop best`), if exactly one provider has multiple saved accounts, `subhop` targets that provider automatically. Pass `--all` to switch every multi-account provider to its best healthy slot in one command.
+
+If the top account is already active, `subhop best` exits `0` with `already_best: true` without touching live credentials. Quota reads strictly reuse `UsageCache` (never triggering extra bursts or bypassing active HTTP 429 backoffs).
 
 ```sh
-subhop best agy                                      # switch to highest-headroom healthy agy account
+subhop best                                          # smart bare switch (or hint if >1 multi-account providers)
+subhop best --all                                    # switch every multi-account provider to its best slot
+subhop best agy --strategy priority-weekly-first     # honor priority tier, then soonest weekly reset
 subhop best agy --strategy weekly-first --dry-run    # preview soonest expiring weekly quota above 5%
 subhop best claude --bucket fable --min-pct 10       # rank by Fable bucket headroom above 10%
-subhop best --dry-run                                # preview ranked best per provider
 subhop use agy --best --reload                       # equivalent flag on use, with live pane reload
 ```
 
 Flags:
 - `--provider <claude|agy|codex>`: target provider (or positional `[provider]`)
-- `--strategy <most-headroom|weekly-first|5h-first>`: ranking strategy (default `most-headroom`)
+- `--all`: switch every multi-account provider to its best healthy account (single-account providers skipped cleanly)
+- `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy (default from `config.json` `default_strategy`, or `most-headroom`)
 - `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: skip accounts at or below this remaining % (default `5`)
 - `--dry-run`: print ranked candidates per provider without switching
@@ -134,11 +126,12 @@ Flags:
 
 ### `subhop statusline`
 
-0ms strictly cache-only status bar output for shell prompts, `tmux`, and `rex`. Performs zero network calls and never mutates `UsageCache` leases (reads only `UsageCache.Peek` + local live identity).
+0ms strictly cache-only status bar output for shell prompts, `tmux`, `rex`, and Starship. Performs zero network calls and never mutates `UsageCache` leases (reads only `UsageCache.Peek` + local live identity). Uses compact smart labels (alias if set, else email local-part, adding a concise domain stem only when two active accounts share a local-part).
 
 ```sh
 subhop statusline                        # compact: agy:main 87% (46m) | claude:work 100%
 subhop statusline --format short         # ultra-compact: agy:87% | claude:100%
+subhop statusline --max-age 10m          # append ~ when cached quota is older than 10m
 subhop statusline --provider agy --warn-pct 20 --no-color
 subhop statusline --json
 ```
@@ -146,55 +139,61 @@ subhop statusline --json
 Flags:
 - `--provider <agy|claude|codex>`: filter to a single provider
 - `--format <compact|short|json>`: output format (default `compact`)
-- `--warn-pct <pct>`: warn threshold (default `15`; marks `<= warn-pct` in red with `!`)
+- `--warn-pct <pct>`: warn threshold (default from `config.json` `warn_pct`, or `15`; marks `<= warn-pct` in red with `!`)
+- `--max-age <duration>`: mark cached quotas older than this duration with a stale `~` indicator (default `10m`)
 - `--json`, `--no-color`, `--color`
 
 ### `subhop watch`
 
-Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`).
+Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`).
 
 ```sh
 subhop watch
 subhop watch --provider agy --interval 5s
 ```
 
-Keys:
+Keys (shared with the interactive `subhop` picker where applicable):
 - `↑` / `↓` (`j` / `k`): move selection
+- `/`: live fuzzy filter matching alias, email, provider, or plan (`Esc` clears filter first)
+- `s`: cycle sort order (`default` -> `headroom` -> `reset`)
 - `Enter`: switch to highlighted account in-place
-- `b`: switch active tab/highlighted provider to its `--best` account in-place
-- `r`: manual quota refresh (still honoring active HTTP 429 backoffs)
-- `R`: reload idle/stalled `agy` panes inline without leaving the TUI
-- `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter
+- `b`: switch active tab/highlighted provider to its `--best` account
+- `a`: set or edit alias inline without leaving the TUI
+- `d`: toggle `disabled` state on the highlighted account inline
+- `r`: manual quota refresh (strictly honoring active HTTP 429 backoffs)
+- `R`: reload idle/stalled `agy`/`codex` panes inline without leaving the TUI
+- `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex`)
 - `1`-`9`: jump to slot
 - `q` / `Esc` / `Ctrl+C`: quit cleanly and restore terminal state
 
 ### `subhop reload`
 
-Reload running `agy` TUI panes in `rex` or `tmux` so they pick up newly switched credentials without losing conversation context or startup flags (`--dangerously-skip-permissions`, `--mode`, `--model`, `--effort`, `--add-dir`, `--agent`, `--project`, `--sandbox`, `--remote-control`, `--settings`, etc.).
+Reload running `agy` or `codex` TUI panes in `rex` or `tmux` so they pick up newly switched credentials without losing conversation context or startup flags (`--dangerously-skip-permissions`, `--mode`, `--model`, `--effort`, `--add-dir`, `--agent`, `--project`, `--sandbox`, `--remote-control`, `--settings`, etc.).
 
 Before exiting each pane, `subhop reload`:
-1. Classifies panes as `idle` (including quota-stalled panes), `busy`, `self` (`REX_BLOCK` / `TMUX_PANE`), or `other` (non-`agy` shells, always ignored).
-2. Captures the live `agy` process argv (via `/proc/<pid>/cmdline` on Linux or `ps` on macOS) and strips only old resume/initial-prompt flags (`-c`, `--continue`, `-r`, `--resume`, `--conversation`, `-i`, `--prompt-interactive`, `-p`, `--print`, `--prompt`).
+1. Classifies panes as `idle` (including quota-stalled panes), `busy`, `self` (`REX_BLOCK` / `TMUX_PANE`), or `other` (non-target shells, always ignored).
+2. Captures the live process argv (via `/proc/<pid>/cmdline` on Linux or `ps` on macOS) and strips only old resume/initial-prompt flags (`-c`, `--continue`, `-r`, `--resume`, `--conversation`, `-i`, `--prompt-interactive`, `-p`, `--print`, `--prompt`).
 3. Dismisses open modals (`Escape`), sends `/exit`, waits for shell return, and extracts the exact conversation UUID using a strict canonical UUID regex (rejecting any non-UUID text to prevent shell injection).
-4. Relaunches `agy <preserved-flags> --conversation=<uuid>` in the same pane (preserving cwd and environment), waits for `agy`'s prompt, dismisses any startup toast, and sends the continuation prompt.
+4. Relaunches with preserved flags and conversation resume in the same pane (preserving cwd and environment), waits for the prompt, dismisses any startup toast, and sends the continuation prompt.
 
 Note: `claude` adopts credential switches natively without restart (`subhop reload --provider claude` exits `0` with an informational note).
 
 ```sh
 subhop reload --dry-run                   # preview detected agy panes and preserved flags
-subhop reload --session work              # reload idle & quota-stalled agy panes in session "work"
+subhop reload --provider codex --dry-run  # preview detected codex panes
+subhop reload --session work              # reload idle & quota-stalled panes in session "work"
 subhop reload --block 01a25828 --force    # interrupt and reload a specific busy block
 subhop reload --no-prompt                 # resume without sending a continuation prompt
 subhop reload --prompt "resume task"      # custom continuation prompt
 ```
 
 Flags:
-- `--provider <agy|claude>`: target provider (default `agy`)
+- `--provider <agy|codex|claude>`: target provider (default `agy`)
 - `--mux <auto|rex|tmux>`: terminal multiplexer backend (default `auto`)
 - `--session <name>`: restrict to one multiplexer session
 - `--pane <id>` / `--block <id>`: target specific pane/block IDs (repeatable)
 - `--all` / `--force`: also interrupt and reload busy panes
-- `--include-self`: include caller's own block/pane if running `agy`
+- `--include-self`: include caller's own block/pane if running the target CLI
 - `--prompt <text>`: continuation prompt (default `"this session was restarted, please continue where you left off"`)
 - `--no-prompt`: skip sending a continuation prompt after resume
 - `--dry-run`: discover, classify, and preview relaunch commands without sending input
@@ -203,14 +202,15 @@ Flags:
 
 ### `subhop add`
 
-Adopt the currently logged-in `claude` or `agy` CLI session into the encrypted vault without re-authenticating.
+Adopt the currently logged-in `claude`, `agy`, or `codex` CLI session into the encrypted vault without re-authenticating.
 
 ```sh
 subhop add --provider claude --alias work
 subhop add --provider agy --alias main --json
+subhop add --provider codex --alias personal
 ```
 
-Flags: `--provider <claude|agy>`, `--alias <name>`, `--json`.
+Flags: `--provider <claude|agy|codex>`, `--alias <name>`, `--json`.
 
 ### `subhop login`
 
@@ -220,10 +220,11 @@ Authenticate a new account in an isolated environment and store it in the vault.
 subhop login --provider claude --alias personal
 subhop login --provider agy --alias consumer --method native
 subhop login --provider agy --gcp --project my-gcp-proj --region us --alias paygo
+subhop login --provider codex --alias work --activate
 ```
 
 Flags:
-- `--provider <claude|agy>`
+- `--provider <claude|agy|codex>`
 - `--alias <name>`
 - `--method <native|oauth>`: `native` (default) or PKCE `oauth`
 - `--gcp`, `--project <id>`, `--region <global|us|eu>`: (`agy`) GCP PayGo profile options
@@ -240,35 +241,44 @@ subhop remove claude old-acct --yes
 subhop rm agy paygo -y --json
 ```
 
-Flags: `--provider <claude|agy>`, `-y`/`--yes` (required in non-TTY mode), `--json`.
+Flags: `--provider <claude|agy|codex>`, `-y`/`--yes` (required in non-TTY mode), `--json`.
 
-### `subhop alias`
+### `subhop alias`, `subhop disable`, `subhop enable`, `subhop priority`
 
-Assign or update a short alias for an existing account (alphanumeric, `-`, `_`; `-` alone is reserved for previous-account switching).
+Manage per-account metadata under `ToolLock`:
+- `alias`: assign or update a short alias (alphanumeric, `-`, `_`; `-` alone is reserved for previous-account switching).
+- `disable` / `enable`: exclude or re-include a saved account from automatic `best` / `rotate` selection without deleting it (disabled accounts remain manually switchable via explicit `subhop use`).
+- `priority`: set a priority tier (`0`-`1000`, default `0`) honored by `--strategy priority-weekly-first`.
 
 ```sh
 subhop alias claude work@example.com work
-subhop alias agy acct_1a2b3c4d5e main
+subhop disable agy backup
+subhop enable agy backup
+subhop priority agy main 100
 ```
 
-Flags: `--provider <claude|agy>`, `--json`.
+Flags: `--provider <claude|agy|codex>`, `--json`.
 
 ### `subhop run`
 
-Launch an isolated session for `claude` or `agy`, forwarding all arguments after `--` and returning the child exit code:
+Launch an isolated session for `claude`, `agy`, or `codex`, forwarding all arguments after `--` and returning the child exit code:
 
 - **Claude Code (`claude`)**: uses a dedicated `CLAUDE_CONFIG_DIR` under `<DataDir>/sessions/claude/<id>/` while preserving your global active login.
 - **Antigravity (`agy`)**: uses an isolated per-account profile home under `<DataDir>/sessions/agy-profiles/<id>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, syncing refreshed tokens back strictly to the owning account's vault slot so background refreshes never clobber another active account. Omitting `<target>` on `agy` follows the active account (`--follow-active` default) and supports generation-aware handoff on clean exit.
+- **OpenAI Codex (`codex`)**: uses an isolated `CODEX_HOME` per slot so parallel Codex runs never collide.
+- **`--best`**: resolves the healthiest eligible slot via `internal/rank` (reusing `UsageCache` with zero extra quota bursts) and launches directly on that account.
 
 ```sh
+subhop run agy --best -- --help
+subhop run claude --best --strategy weekly-first -- -p "Review this diff"
 subhop run claude personal -- -p "Summarize this module"
 subhop run claude work --share-history=false -- --version
-subhop run agy -- --help
 subhop run agy main --follow-active --cross-account-resume --resume conv-123 -- --help
 ```
 
 Flags:
-- `--provider <claude|agy>`
+- `--provider <claude|agy|codex>`
+- `--best`: pick the best healthy account automatically (supports `--strategy`, `--bucket`, `--min-pct`)
 - `--share-history`: share history/project dirs (default from `config.json`, `true`)
 - `--follow-active`: observe registry `ActivationGen` on clean exit and hand off to the newly active account (default when `<target>` is omitted on `agy`)
 - `--cross-account-resume`: explicit opt-in to pass `--resume <id>` across distinct accounts on handoff
@@ -280,7 +290,7 @@ Flags:
 
 ### `subhop usage`
 
-Display normalized remaining quota (`% left`, `0..100`) and reset countdowns. Reads from `usage-cache.json` by default; pass `--refresh` to fetch fresh readings under short-lived leases (`UsageCache`) with AIMD backoff and stale-on-error preservation.
+Display normalized remaining quota (`% left`, `0..100`), local reset times, and burn-rate pace cues. Reads from `usage-cache.json` by default; pass `--refresh` to fetch fresh readings under short-lived leases (`UsageCache`) with AIMD backoff and stale-on-error preservation.
 
 ```sh
 subhop usage
@@ -288,11 +298,11 @@ subhop usage --provider agy --refresh
 subhop usage --refresh --json
 ```
 
-Flags: `--provider <claude|agy>`, `--refresh`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex>`, `--refresh`, `--json`, `--no-color`, `--color`.
 
 ### `subhop rotate`
 
-Select the highest-headroom eligible backup account (skipping disabled, quarantined, stale, and below-minimum accounts) when the active account falls at or below `--threshold` (or unconditionally with `--force`).
+Delegate selection to the shared `internal/rank` engine (mapping `--family` to `--bucket`) to switch to the highest-headroom eligible backup account when the active account falls at or below `--threshold` (or unconditionally with `--force`).
 
 ```sh
 subhop rotate --provider claude --refresh
@@ -301,7 +311,7 @@ subhop rotate --provider agy --family 3p --force --json
 ```
 
 Flags:
-- `--provider <claude|agy>`
+- `--provider <claude|agy|codex>`
 - `--family <gemini|3p>`: filter `agy` quota buckets to Gemini models or 3rd-party (Claude/GPT) models
 - `--threshold <pct>`: rotate when active remaining % is `<=` threshold (default `10`)
 - `--min-remaining <pct>`: minimum remaining % required on backup target (default `25`)
@@ -316,7 +326,7 @@ Flags:
 
 ### `subhop init`
 
-One-step onboarding: creates `config.json` (if missing), detects and adopts live `claude` and `agy` sessions, and runs a read-only `doctor` summary.
+One-step onboarding: creates `config.json` (if missing), detects and adopts live `claude`, `agy`, and `codex` sessions, and runs a read-only `doctor` summary.
 
 ```sh
 subhop init
@@ -325,12 +335,18 @@ subhop init --dry-run --json
 
 ### `subhop doctor`
 
-Strictly read-only diagnostic audit covering vault permissions (`0700`/`0600`), symlink safety, pending crash journals, unresolved refresh intents, and provider-specific checks (keyring/file sync, bypass markers, token expiry, Desktop/Hub processes). Prints copy-paste remediation commands next to any `warn` or `fail` check. Exits `0` if no `fail` checks exist, `1` otherwise.
+Diagnostic audit covering vault permissions (`0700`/`0600`), symlink safety, pending crash journals, unresolved refresh intents, and provider-specific checks (keyring/file sync, bypass markers, token expiry, duplicate refresh lineage, Desktop/Hub processes). Prints copy-paste remediation commands next to any `warn` or `fail` check. Exits `0` if no `fail` checks exist, `1` otherwise.
+
+Pass `--fix` to safely repair deterministic local issues (tighten `0644`/`0755` vault permissions to `0600`/`0700`, clean verified stale locks, recover pending crash journals, adopt unregistered live CLI sessions, and clear provably false quarantine on healthy live credentials). `--fix` never deletes user accounts or makes destructive remote calls.
 
 ```sh
 subhop doctor
+subhop doctor --fix --dry-run
+subhop doctor --fix
 subhop doctor --provider agy --json
 ```
+
+Flags: `--provider <claude|agy|codex>`, `--fix`, `--dry-run`, `--json`.
 
 ### `subhop export` & `subhop import`
 
@@ -338,7 +354,7 @@ Create and restore portable, authenticated archives (`subhop-export:v1`, PBKDF2-
 
 ```sh
 # Export using a 0600 passphrase file or stdin
-subhop export -o accounts.subhop --passphrase-file ~/.subhop-pass
+subhop export --provider agy -o accounts.subhop --passphrase-file ~/.subhop-pass
 cat ~/.subhop-pass | subhop export -o accounts.subhop --passphrase-stdin
 
 # Import (merge by default, or --purge to replace all existing accounts)
@@ -358,27 +374,35 @@ subhop rebuild --recover-journal   # recover a pending crash journal then rebuil
 
 ### `subhop config`
 
+Inspect, initialize, get, or atomically set validated `config.json` settings under `ToolLock` (`auto_reload`, `default_strategy`, `agy_storage_mode`, `warn_pct`, `default_provider`, etc.).
+
 ```sh
 subhop config
 subhop config --init
 subhop config --path
-subhop config --json
+subhop config get default_strategy
+subhop config set auto_reload true
+subhop config set default_strategy priority-weekly-first
+subhop config set warn_pct 20 --json
 ```
 
-### `subhop completion`
+### `subhop shell-init` & `subhop completion`
 
-Generate shell completion scripts with dynamic completion of saved account aliases, emails, and provider names:
+`shell-init` emits eval-ready shell setup combining dynamic completions, optional ergonomic aliases (`--with-aliases`: `shb='subhop best'`, `shw='subhop watch'`, `shs='subhop status'`), and an optional 0ms cache-only prompt helper (`--with-prompt`: `_subhop_statusline` using `subhop statusline --format compact`):
 
 ```sh
-# Bash
-eval "$(subhop completion bash)"
+# Zsh (~/.zshrc)
+eval "$(subhop shell-init zsh)"
+eval "$(subhop shell-init zsh --with-aliases --with-prompt)"
 
-# Zsh
-eval "$(subhop completion zsh)"
+# Bash (~/.bashrc)
+eval "$(subhop shell-init bash --with-aliases --with-prompt)"
 
-# Fish
-subhop completion fish | source
+# Fish (~/.config/fish/config.fish)
+subhop shell-init fish --with-aliases --with-prompt | source
 ```
+
+Raw completion scripts are also available via `subhop completion <bash|zsh|fish>` (for `fpath` / vendor-completions packaging).
 
 ### `subhop version`, `subhop upgrade` (`update`), `subhop verify`
 
@@ -400,10 +424,12 @@ subhop verify
 | `SUBHOP_HOME` | Override vault directory (default: `~/.config/subhop` on Linux, `~/Library/Application Support/subhop` on macOS, `%APPDATA%\subhop` on Windows) |
 | `NO_COLOR` | Disable ANSI colors when set |
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
+| `SUBHOP_AUTO_RELOAD` | Auto-reload idle `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
 | `SUBHOP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
 | `SUBHOP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |
 | `SUBHOP_AGY_CLIENT_ID` / `SUBHOP_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |
 | `CLAUDE_CONFIG_DIR` / `CLAUDE_SECURESTORAGE_CONFIG_DIR` | Respected identically to Claude Code's native path resolution |
+| `CODEX_HOME` | Respected identically to OpenAI Codex CLI's native path resolution |
 
 ---
 
@@ -412,18 +438,20 @@ subhop verify
 ### Pending crash journal reported by `status` or `doctor`
 If power was lost or a process was `SIGKILL`ed mid-switch, `.journal.json` remains in `SUBHOP_HOME`. Run:
 ```sh
+subhop doctor --fix
+# or explicitly:
 subhop rebuild --recover-journal
 ```
 Recovery reconciles against the latest vault generation so it never reinstalls a spent refresh token.
 
 ### Quarantined account (`invalid_grant` or interrupted refresh)
-When a single-use refresh token fails or crashes mid-POST (leaving a `.refresh-intent-<id>.json` marker), `subhop` quarantines the slot so `rotate` skips it and never loops on a spent grant. Re-authenticate cleanly:
+When a single-use refresh token fails or crashes mid-POST (leaving a `.refresh-intent-<id>.json` marker), `subhop` quarantines the slot so `best` / `rotate` skips it and never loops on a spent grant. Re-authenticate cleanly:
 ```sh
 subhop login --provider claude --alias <alias> --activate
 ```
 
 ### Antigravity keyring/file drift or headless Linux without Secret Service
-On headless Linux servers without a D-Bus keyring daemon, `agy` uses file fallback (`~/.gemini/antigravity-cli/antigravity-oauth-token`). Set `SUBHOP_AGY_STORAGE=file` (or `"agy_storage_mode": "file"` in `config.json`) if your system has no active Secret Service.
+On headless Linux servers without a D-Bus keyring daemon, `agy` uses file fallback (`~/.gemini/antigravity-cli/antigravity-oauth-token`). Set `SUBHOP_AGY_STORAGE=file` (or `subhop config set agy_storage_mode file`) if your system has no active Secret Service.
 
 ### Antigravity Desktop running during `--sync-desktop`
 `subhop` refuses to mutate Desktop SQLite/LevelDB files while Antigravity Desktop or `agy --hub` is open. Either switch CLI-only (default) or pass `--sync-desktop --close-desktop --relaunch`.
