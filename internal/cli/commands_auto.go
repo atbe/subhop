@@ -198,7 +198,7 @@ Kill Switch:
 Examples:
   subhop auto status
   subhop auto tick --dry-run
-  subhop auto tick --provider agy --trigger-pct 0 --min-pct 5
+  subhop auto tick --provider agy --trigger-pct 1 --min-pct 5
   subhop auto run --interval 60s --provider agy,claude
   subhop auto install --interval 60s --provider agy
   subhop auto off

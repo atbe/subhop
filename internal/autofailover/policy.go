@@ -13,7 +13,7 @@ import (
 
 const (
 	CurrentStateSchema       = 1
-	DefaultTriggerPct        = 0.0
+	DefaultTriggerPct        = 1.0
 	DefaultMinPct            = 5.0
 	DefaultMinGainPct        = 5.0
 	DefaultCooldown          = 5 * time.Minute
