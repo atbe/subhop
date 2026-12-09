@@ -19,6 +19,8 @@ import (
 
 const (
 	CurrentRegistrySchema = 1
+	MinPriority           = 0
+	MaxPriority           = 1000
 	maxVaultFileBytes     = 4 << 20
 )
 

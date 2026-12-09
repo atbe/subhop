@@ -465,9 +465,6 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if !ok {
 		return provider.SwitchResult{}, fmt.Errorf("claude account %q not found", targetID)
 	}
-	if targetRec.Disabled && !opts.Force {
-		return provider.SwitchResult{}, fmt.Errorf("claude account %q is disabled", targetID)
-	}
 	if targetRec.Quarantined && !opts.Force {
 		// Self-heal false quarantine if live credentials currently hold a newer
 		// verified non-spent token belonging to targetID.
@@ -550,6 +547,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		Provider: ProviderName,
 		ToID:     targetRec.ID,
 		ToDesc:   accountDesc(targetRec),
+	}
+	if targetRec.Disabled {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("claude account %q is disabled (skipped by best/rotate; run 'subhop enable claude %s' to re-enable)", targetID, targetID))
 	}
 	if outgoingRec != nil {
 		res.FromID = outgoingRec.ID

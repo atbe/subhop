@@ -420,6 +420,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 
 	// Desktop safety guard.
 	var warnings []string
+	if targetRec.Disabled {
+		warnings = append(warnings, fmt.Sprintf("agy account %q is disabled (skipped by best/rotate; run 'subhop enable agy %s' to re-enable)", targetID, targetID))
+	}
 	ds := p.desktop.Detect(ctx)
 	wantsDesktop := opts.Target == "desktop" || opts.Target == "all" || p.settings.AgyDesktopSync
 	if wantsDesktop && (ds.DesktopRunning || ds.HubRunning) && !opts.CloseDesktop && !opts.Relaunch {

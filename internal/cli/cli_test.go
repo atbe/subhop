@@ -48,6 +48,7 @@ type fakeProvider struct {
 	quotaFn          func(store.AccountRecord) (provider.QuotaSnapshot, error)
 	doctorChecks     []provider.DoctorCheck
 	runExitCode      int
+	runAccountID     string
 	runArgs          []string
 	runShareHist     bool
 	recoveredJournal bool
@@ -223,7 +224,10 @@ func (f *fakeProvider) Doctor(_ context.Context, _ *store.Registry) []provider.D
 
 func (f *fakeProvider) SupportsRun() bool { return f.supportsRun }
 
-func (f *fakeProvider) RunIsolated(_ context.Context, _ store.AccountRecord, args []string, shareHistory bool) (int, error) {
+func (f *fakeProvider) RunIsolated(_ context.Context, rec store.AccountRecord, args []string, shareHistory bool) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runAccountID = rec.ID
 	f.runArgs = append([]string(nil), args...)
 	f.runShareHist = shareHistory
 	return f.runExitCode, nil

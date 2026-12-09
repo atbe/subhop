@@ -14,14 +14,31 @@ import (
 )
 
 type bestCommandOptions struct {
-	Provider   string
-	Strategy   string
-	Bucket     string
-	MinPct     float64
-	HasMinPct  bool
-	DryRun     bool
-	SwitchOpts provider.SwitchOptions
-	ReloadReq  *reloadRequest
+	Provider     string
+	AllProviders bool
+	Strategy     string
+	Bucket       string
+	MinPct       float64
+	HasMinPct    bool
+	DryRun       bool
+	SwitchOpts   provider.SwitchOptions
+	ReloadReq    *reloadRequest
+}
+
+type bestProviderOutcome struct {
+	Provider          string                 `json:"provider"`
+	SkippedSingleAcct bool                   `json:"skipped_single_account,omitempty"`
+	SkipReason        string                 `json:"skip_reason,omitempty"`
+	Found             bool                   `json:"found"`
+	AlreadyBest       bool                   `json:"already_best"`
+	Switched          bool                   `json:"switched"`
+	Best              *rank.Candidate        `json:"best,omitempty"`
+	Ranked            []rank.Candidate       `json:"ranked,omitempty"`
+	Result            *provider.SwitchResult `json:"result,omitempty"`
+	Reload            *reloadOutcome         `json:"reload,omitempty"`
+	Reason            string                 `json:"reason,omitempty"`
+	Error             string                 `json:"error,omitempty"`
+	ReloadError       string                 `json:"reload_error,omitempty"`
 }
 
 func (a *App) defaultRankStrategy() rank.Strategy {
@@ -36,7 +53,7 @@ func (a *App) defaultRankStrategy() rank.Strategy {
 func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("best")
 	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
-	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first)")
+	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "skip accounts at or below this remaining %%")
 	dryRun := fs.Bool("dry-run", false, "preview ranked best account without switching")
@@ -44,14 +61,14 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	syncDesktop := fs.Bool("sync-desktop", false, "sync Antigravity Desktop profile in addition to CLI")
 	closeDesktop := fs.Bool("close-desktop", false, "stop running Antigravity Desktop before switching")
 	relaunch := fs.Bool("relaunch", false, "relaunch Antigravity Desktop after switching")
-	reloadFlag := fs.Bool("reload", false, "after switching agy, reload live multiplexer panes with exact conversation resume")
+	reloadFlag := fs.Bool("reload", false, "after switching agy/codex, reload live multiplexer panes with exact conversation resume")
 	muxFlag := fs.String("mux", "auto", "multiplexer backend for --reload (auto|rex|tmux)")
 	sessionFlag := fs.String("session", "", "restrict --reload to a specific multiplexer session")
 	var paneFlags stringSliceFlag
 	fs.Var(&paneFlags, "pane", "restrict --reload to specific pane/block ID (repeatable)")
 	fs.Var(&paneFlags, "block", "alias for --pane when using --reload (repeatable)")
-	allFlag := fs.Bool("all", false, "with --reload, also interrupt and reload busy panes")
-	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy")
+	allFlag := fs.Bool("all", false, "switch every multi-account provider to its best healthy account (or with provider + --reload, also reload busy panes)")
+	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy/codex")
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after --reload resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending continuation prompt after --reload resume")
 	timeoutFlag := fs.Duration("timeout", 0, "per-pane timeout override for --reload")
@@ -92,7 +109,19 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 		}
 		provFilter = strings.ToLower(pos[0])
 	default:
-		return a.fail(g, 2, errors.New("usage: subhop best [provider] [--strategy ...] [--bucket ...] [--min-pct ...] [--dry-run] [--reload]"))
+		return a.fail(g, 2, errors.New("usage: subhop best [provider|--all] [--strategy ...] [--bucket ...] [--min-pct ...] [--dry-run] [--reload]"))
+	}
+
+	allProviders := false
+	reloadBusyAll := false
+	if *allFlag {
+		if provFilter == "" {
+			allProviders = true
+		} else if *reloadFlag {
+			reloadBusyAll = true
+		} else {
+			return a.fail(g, 2, errors.New("cannot combine --all with a specific provider"))
+		}
 	}
 
 	swOpts := provider.SwitchOptions{
@@ -111,7 +140,7 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 			MuxKind:     *muxFlag,
 			Session:     *sessionFlag,
 			PaneIDs:     paneFlags,
-			Force:       *force || *allFlag,
+			Force:       *force || reloadBusyAll,
 			IncludeSelf: *includeSelf,
 			Prompt:      *promptFlag,
 			NoPrompt:    *noPrompt,
@@ -121,14 +150,15 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	return a.executeBest(ctx, g, bestCommandOptions{
-		Provider:   provFilter,
-		Strategy:   *strategyFlag,
-		Bucket:     *bucketFlag,
-		MinPct:     *minPctFlag,
-		HasMinPct:  hasMin,
-		DryRun:     *dryRun,
-		SwitchOpts: swOpts,
-		ReloadReq:  reloadReq,
+		Provider:     provFilter,
+		AllProviders: allProviders,
+		Strategy:     *strategyFlag,
+		Bucket:       *bucketFlag,
+		MinPct:       *minPctFlag,
+		HasMinPct:    hasMin,
+		DryRun:       *dryRun,
+		SwitchOpts:   swOpts,
+		ReloadReq:    reloadReq,
 	})
 }
 
@@ -156,6 +186,17 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 		return a.fail(g, 1, err)
 	}
 
+	rankOpts := rank.Options{
+		Strategy: strategy,
+		Bucket:   strings.TrimSpace(opts.Bucket),
+		MinPct:   opts.MinPct,
+		HasMin:   opts.HasMinPct,
+	}
+
+	if opts.AllProviders {
+		return a.executeBestAll(ctx, g, reg, opts, rankOpts)
+	}
+
 	targetProviders, err := a.resolveBestProviders(reg, opts.Provider, opts.DryRun)
 	if err != nil {
 		return a.fail(g, 2, err)
@@ -167,13 +208,6 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 		ForceRefresh: false,
 		ShowProgress: !g.JSON && !g.Quiet,
 	})
-
-	rankOpts := rank.Options{
-		Strategy: strategy,
-		Bucket:   strings.TrimSpace(opts.Bucket),
-		MinPct:   opts.MinPct,
-		HasMin:   opts.HasMinPct,
-	}
 
 	results := make([]rank.Result, 0, len(targetProviders))
 	for _, p := range targetProviders {
@@ -189,38 +223,262 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 		return a.fail(g, 1, fmt.Errorf("%s: %s", res.Provider, res.Reason))
 	}
 
-	if res.AlreadyBest {
-		if g.JSON {
-			return writeJSON(a.Stdout, map[string]any{
-				"ok":           true,
-				"provider":     res.Provider,
-				"strategy":     res.Strategy,
-				"bucket":       res.Bucket,
-				"min_pct":      res.MinPct,
-				"already_best": true,
-				"switched":     false,
-				"best":         res.Best,
-				"ranked":       res.Ranked,
-				"reason":       res.Reason,
-				"warnings":     warnings,
+	outcome, ok := a.switchBestCandidate(ctx, g, res, opts, &warnings)
+	if g.JSON {
+		payload := map[string]any{
+			"ok":           ok,
+			"provider":     res.Provider,
+			"strategy":     res.Strategy,
+			"bucket":       res.Bucket,
+			"min_pct":      res.MinPct,
+			"already_best": outcome.AlreadyBest,
+			"switched":     outcome.Switched,
+			"best":         res.Best,
+			"ranked":       res.Ranked,
+			"reason":       res.Reason,
+			"warnings":     warnings,
+		}
+		if outcome.Result != nil {
+			payload["result"] = outcome.Result
+		}
+		if outcome.Reload != nil {
+			payload["reload"] = outcome.Reload
+		}
+		if outcome.Error != "" {
+			payload["error"] = outcome.Error
+		}
+		if outcome.ReloadError != "" {
+			payload["reload_error"] = outcome.ReloadError
+		}
+		code := writeJSON(a.Stdout, payload)
+		if code != 0 {
+			return code
+		}
+		if !ok {
+			return 1
+		}
+		return 0
+	}
+	if !ok {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) executeBestAll(
+	ctx context.Context,
+	g GlobalFlags,
+	reg *store.Registry,
+	opts bestCommandOptions,
+	rankOpts rank.Options,
+) int {
+	if a.Registry == nil {
+		return a.fail(g, 2, errors.New("no providers configured"))
+	}
+
+	var (
+		allWithAccts   []provider.Provider
+		multiProviders []provider.Provider
+		singleNames    = make(map[string]bool)
+	)
+	for _, p := range a.Registry.All() {
+		n := len(reg.AccountsForProvider(p.Name()))
+		if n == 0 {
+			continue
+		}
+		allWithAccts = append(allWithAccts, p)
+		if n > 1 {
+			multiProviders = append(multiProviders, p)
+		} else {
+			singleNames[p.Name()] = true
+		}
+	}
+	if len(allWithAccts) == 0 {
+		return a.fail(g, 2, errors.New("no saved accounts found (run 'subhop init' or 'subhop add')"))
+	}
+
+	var (
+		slots      []provider.Slot
+		liveByProv map[string]provider.LiveIdentity
+		warnings   []string
+	)
+	if len(multiProviders) > 0 {
+		// Strictly reuse UsageCache + stagger + 429 backoff (ForceRefresh is always false).
+		slots, liveByProv, warnings = a.buildSlotsWithOptions(ctx, reg, multiProviders, true, quotaFetchOptions{
+			AutoFetch:    true,
+			ForceRefresh: false,
+			ShowProgress: !g.JSON && !g.Quiet,
+		})
+	}
+
+	outcomes := make([]bestProviderOutcome, 0, len(allWithAccts))
+	if opts.DryRun {
+		var dryResults []rank.Result
+		for _, p := range allWithAccts {
+			if singleNames[p.Name()] {
+				outcomes = append(outcomes, bestProviderOutcome{
+					Provider:          p.Name(),
+					SkippedSingleAcct: true,
+					SkipReason:        "skipped_single_account",
+					Reason:            "only 1 saved account",
+				})
+				continue
+			}
+			r := a.rankProviderSlots(p.Name(), reg, slots, liveByProv, rankOpts)
+			dryResults = append(dryResults, r)
+			outcomes = append(outcomes, bestProviderOutcome{
+				Provider:    r.Provider,
+				Found:       r.Found,
+				AlreadyBest: r.AlreadyBest,
+				Best:        r.Best,
+				Ranked:      r.Ranked,
+				Reason:      r.Reason,
 			})
 		}
-		if !g.Quiet {
-			name := accountDisplayName(res.Best.Record.Alias, res.Best.Record.Email, res.Best.Record.ID)
-			_, _ = fmt.Fprintf(a.Stdout, "%s already on best account: %s (%.0f%% remaining)\n", res.Provider, name, *res.Best.RemainingPct)
+		if g.JSON {
+			return writeJSON(a.Stdout, map[string]any{
+				"ok":        true,
+				"dry_run":   true,
+				"all":       true,
+				"strategy":  rankOpts.Strategy,
+				"bucket":    rankOpts.Bucket,
+				"min_pct":   rankOpts.MinPct,
+				"providers": outcomes,
+				"warnings":  warnings,
+			})
+		}
+		printedAny := false
+		if len(dryResults) > 0 {
+			_ = a.outputBestDryRun(g, rankOpts, dryResults, warnings)
+			printedAny = true
+		}
+		for _, o := range outcomes {
+			if o.SkippedSingleAcct {
+				if printedAny {
+					_, _ = fmt.Fprintln(a.Stdout)
+				}
+				_, _ = fmt.Fprintf(a.Stdout, "[dry-run] %s: skipped (only 1 saved account)\n", o.Provider)
+				printedAny = true
+			}
 		}
 		return 0
 	}
 
+	allOK := true
+	switchedCount := 0
+	for idx, p := range allWithAccts {
+		if !g.JSON && !g.Quiet && idx > 0 {
+			_, _ = fmt.Fprintln(a.Stdout)
+		}
+		if singleNames[p.Name()] {
+			outcomes = append(outcomes, bestProviderOutcome{
+				Provider:          p.Name(),
+				SkippedSingleAcct: true,
+				SkipReason:        "skipped_single_account",
+				Reason:            "only 1 saved account",
+			})
+			if !g.JSON && !g.Quiet {
+				_, _ = fmt.Fprintf(a.Stdout, "%s: skipped (only 1 saved account)\n", p.Name())
+			}
+			continue
+		}
+
+		res := a.rankProviderSlots(p.Name(), reg, slots, liveByProv, rankOpts)
+		if !res.Found || res.Best == nil {
+			allOK = false
+			errMsg := fmt.Sprintf("%s: %s", res.Provider, res.Reason)
+			outcomes = append(outcomes, bestProviderOutcome{
+				Provider: res.Provider,
+				Found:    false,
+				Ranked:   res.Ranked,
+				Reason:   res.Reason,
+				Error:    errMsg,
+			})
+			if !g.JSON {
+				_, _ = fmt.Fprintf(a.Stderr, "error: %s\n", errMsg)
+			}
+			continue
+		}
+
+		outcome, ok := a.switchBestCandidate(ctx, g, res, opts, &warnings)
+		if outcome.Switched {
+			switchedCount++
+		}
+		if !ok {
+			allOK = false
+		}
+		outcomes = append(outcomes, outcome)
+	}
+
+	if g.JSON {
+		code := writeJSON(a.Stdout, map[string]any{
+			"ok":             allOK,
+			"all":            true,
+			"strategy":       rankOpts.Strategy,
+			"bucket":         rankOpts.Bucket,
+			"min_pct":        rankOpts.MinPct,
+			"switched_count": switchedCount,
+			"providers":      outcomes,
+			"warnings":       warnings,
+		})
+		if code != 0 {
+			return code
+		}
+		if !allOK {
+			return 1
+		}
+		return 0
+	}
+	if !allOK {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) switchBestCandidate(
+	ctx context.Context,
+	g GlobalFlags,
+	res rank.Result,
+	opts bestCommandOptions,
+	warnings *[]string,
+) (bestProviderOutcome, bool) {
+	out := bestProviderOutcome{
+		Provider:    res.Provider,
+		Found:       true,
+		AlreadyBest: res.AlreadyBest,
+		Best:        res.Best,
+		Ranked:      res.Ranked,
+		Reason:      res.Reason,
+	}
+
+	if res.AlreadyBest {
+		if !g.JSON && !g.Quiet && res.Best.RemainingPct != nil {
+			name := accountDisplayName(res.Best.Record.Alias, res.Best.Record.Email, res.Best.Record.ID)
+			_, _ = fmt.Fprintf(a.Stdout, "%s already on best account: %s (%.0f%% remaining)\n", res.Provider, name, *res.Best.RemainingPct)
+		}
+		return out, true
+	}
+
 	p, err := a.providerByName(res.Provider)
 	if err != nil {
-		return a.fail(g, 1, err)
+		out.Error = ScrubError(err)
+		if !g.JSON {
+			_, _ = fmt.Fprintf(a.Stderr, "error: %s\n", out.Error)
+		}
+		return out, false
 	}
 	swRes, err := p.Switch(ctx, res.Best.Record.ID, opts.SwitchOpts)
 	if err != nil {
-		return a.fail(g, 1, err)
+		out.Error = ScrubError(err)
+		if !g.JSON {
+			_, _ = fmt.Fprintf(a.Stderr, "error: %s\n", out.Error)
+		}
+		return out, false
 	}
-	warnings = append(warnings, swRes.Warnings...)
+	*warnings = append(*warnings, swRes.Warnings...)
+	out.Switched = swRes.Switched
+	swResCopy := swRes
+	out.Result = &swResCopy
 
 	reloadReq := opts.ReloadReq
 	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex") && a.Settings.AutoReload && (swRes.Switched || opts.SwitchOpts.Force) {
@@ -228,6 +486,31 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 			Provider: res.Provider,
 			MuxKind:  "auto",
 			Prompt:   mux.DefaultContinuationPrompt,
+		}
+	}
+
+	printedSwitch := false
+	// Mirror `subhop use`: on interactive TTY switches for agy/codex without explicit --reload
+	// or auto_reload, probe live idle/stalled panes and offer inline [Y/n] reload.
+	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex") && (swRes.Switched || opts.SwitchOpts.Force) &&
+		!g.JSON && !g.Quiet && a.IsTTY() {
+		if n := a.probeReloadablePanes(ctx, res.Provider); n > 0 {
+			a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, true)
+			if res.Best.RemainingPct != nil {
+				_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
+			}
+			printedSwitch = true
+			prompt := fmt.Sprintf("Reload %d idle/stalled %s session(s) now?", n, res.Provider)
+			ok, cerr := ConfirmDefaultYes(a.Stdin, a.Stdout, prompt, true)
+			if cerr == nil && ok {
+				reloadReq = &reloadRequest{
+					Provider: res.Provider,
+					MuxKind:  "auto",
+					Prompt:   mux.DefaultContinuationPrompt,
+				}
+			} else {
+				a.printSwitchAdoptionNote(swRes.Provider)
+			}
 		}
 	}
 
@@ -239,78 +522,42 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 		req := *reloadReq
 		req.Provider = res.Provider
 		req.DryRun = false
-		out, rerr := a.executeReload(ctx, req)
+		rOut, rerr := a.executeReload(ctx, req)
 		if rerr != nil {
-			if g.JSON {
-				_ = writeJSON(a.Stdout, map[string]any{
-					"ok":           false,
-					"provider":     res.Provider,
-					"strategy":     res.Strategy,
-					"bucket":       res.Bucket,
-					"min_pct":      res.MinPct,
-					"already_best": false,
-					"best":         res.Best,
-					"ranked":       res.Ranked,
-					"result":       swRes,
-					"reload_error": ScrubError(rerr),
-					"warnings":     warnings,
-				})
-				return 1
+			out.ReloadError = ScrubError(rerr)
+			if !g.JSON {
+				if !printedSwitch {
+					a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, true)
+				}
+				_, _ = fmt.Fprintf(a.Stderr, "error: reload failed after switch: %s\n", out.ReloadError)
 			}
-			a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, true)
-			_, _ = fmt.Fprintf(a.Stderr, "error: reload failed after switch: %s\n", ScrubError(rerr))
-			return 1
+			return out, false
 		}
-		reloadOut = &out
-		if out.Report != nil && out.Report.Summary.Failed > 0 {
+		reloadOut = &rOut
+		out.Reload = reloadOut
+		if rOut.Report != nil && rOut.Report.Summary.Failed > 0 {
 			reloadFailed = true
 		}
 	}
 
-	if g.JSON {
-		payload := map[string]any{
-			"ok":           !reloadFailed,
-			"provider":     res.Provider,
-			"strategy":     res.Strategy,
-			"bucket":       res.Bucket,
-			"min_pct":      res.MinPct,
-			"already_best": false,
-			"switched":     swRes.Switched,
-			"best":         res.Best,
-			"ranked":       res.Ranked,
-			"result":       swRes,
-			"warnings":     warnings,
+	if !g.JSON {
+		if !printedSwitch {
+			a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, reloadOut != nil)
+			if !g.Quiet && res.Best.RemainingPct != nil {
+				_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
+			}
 		}
 		if reloadOut != nil {
-			payload["reload"] = reloadOut
-		}
-		code := writeJSON(a.Stdout, payload)
-		if code != 0 {
-			return code
-		}
-		if reloadFailed {
-			return 1
-		}
-		return 0
-	}
-
-	a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, reloadOut != nil)
-	if !g.Quiet && res.Best.RemainingPct != nil {
-		_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
-	}
-	if reloadOut != nil {
-		if reloadOut.Skipped {
-			if !g.Quiet {
-				_, _ = fmt.Fprintln(a.Stdout, reloadOut.Note)
+			if reloadOut.Skipped {
+				if !g.Quiet {
+					_, _ = fmt.Fprintln(a.Stdout, reloadOut.Note)
+				}
+			} else {
+				a.printReloadReport(g, reloadOut.Report)
 			}
-		} else {
-			a.printReloadReport(g, reloadOut.Report)
 		}
 	}
-	if reloadFailed {
-		return 1
-	}
-	return 0
+	return out, !reloadFailed
 }
 
 func (a *App) resolveBestProviders(reg *store.Registry, provFilter string, dryRun bool) ([]provider.Provider, error) {
@@ -325,14 +572,26 @@ func (a *App) resolveBestProviders(reg *store.Registry, provFilter string, dryRu
 		return nil, errors.New("no providers configured")
 	}
 
-	var withAccounts []provider.Provider
+	var (
+		withAccounts []provider.Provider
+		multiAccount []provider.Provider
+	)
 	for _, p := range a.Registry.All() {
-		if len(reg.AccountsForProvider(p.Name())) > 0 {
+		n := len(reg.AccountsForProvider(p.Name()))
+		if n > 0 {
 			withAccounts = append(withAccounts, p)
+		}
+		if n > 1 {
+			multiAccount = append(multiAccount, p)
 		}
 	}
 	if len(withAccounts) == 0 {
 		return nil, errors.New("no saved accounts found (run 'subhop init' or 'subhop add')")
+	}
+	// Smart bare `subhop best`: when exactly one provider has >1 saved account,
+	// auto-target that provider directly.
+	if len(multiAccount) == 1 {
+		return multiAccount, nil
 	}
 	if dryRun {
 		return withAccounts, nil
@@ -348,11 +607,15 @@ func (a *App) resolveBestProviders(reg *store.Registry, provFilter string, dryRu
 		}
 	}
 
-	hints := make([]string, 0, len(withAccounts))
-	for _, p := range withAccounts {
+	hintProvs := multiAccount
+	if len(hintProvs) == 0 {
+		hintProvs = withAccounts
+	}
+	hints := make([]string, 0, len(hintProvs))
+	for _, p := range hintProvs {
 		hints = append(hints, fmt.Sprintf("subhop best %s", p.Name()))
 	}
-	return nil, fmt.Errorf("multiple providers have accounts; specify provider: %s", strings.Join(hints, " or "))
+	return nil, fmt.Errorf("multiple providers have accounts; use --all or specify provider: %s", strings.Join(hints, " or "))
 }
 
 func (a *App) rankProviderSlots(
@@ -435,6 +698,9 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 			if c.Active {
 				tags = append(tags, pal.cyan+"active"+pal.reset)
 			}
+			if c.Record.Priority > 0 {
+				tags = append(tags, fmt.Sprintf("%sp%d%s", pal.dim, c.Record.Priority, pal.reset))
+			}
 			if !c.Eligible {
 				tags = append(tags, pal.amber+"skip:"+c.SkipReason+pal.reset)
 			} else if !c.Healthy {
@@ -446,7 +712,7 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 			}
 			resetStr := ""
 			switch r.Strategy {
-			case rank.StrategyWeeklyFirst:
+			case rank.StrategyWeeklyFirst, rank.StrategyPriorityWeeklyFirst:
 				if c.WeeklyReset != nil {
 					resetStr = " weekly:" + FormatCountdown(c.WeeklyReset, now)
 				}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/rank"
 	"github.com/atbe/subhop/internal/store"
 )
 
@@ -430,41 +431,12 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 	return 0
 }
 
-func filterSnapshotByFamily(q provider.QuotaSnapshot, family string) provider.QuotaSnapshot {
-	fam := strings.ToLower(strings.TrimSpace(family))
-	if fam == "" {
-		return q
-	}
-	filtered := make([]provider.Bucket, 0, len(q.Buckets))
-	for _, b := range q.Buckets {
-		idLow := strings.ToLower(b.ID)
-		grpLow := strings.ToLower(b.Group)
-		switch fam {
-		case "gemini":
-			if strings.HasPrefix(idLow, "gemini") || strings.Contains(grpLow, "gemini") {
-				filtered = append(filtered, b)
-			}
-		case "3p":
-			if strings.HasPrefix(idLow, "3p") || strings.Contains(grpLow, "claude") || strings.Contains(grpLow, "gpt") {
-				filtered = append(filtered, b)
-			}
-		default:
-			if strings.Contains(idLow, fam) || strings.Contains(grpLow, fam) {
-				filtered = append(filtered, b)
-			}
-		}
-	}
-	q.Buckets = filtered
-	rem, grp := provider.ComputeBinding(filtered)
-	q.BindingRemPct = rem
-	q.LimitingGroup = grp
-	return q
-}
-
 func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("rotate")
 	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to rotate (claude|agy|codex)")
-	familyFlag := fs.String("family", "", "optional quota bucket family filter (gemini|3p)")
+	familyFlag := fs.String("family", "", "optional quota bucket family filter (gemini|3p|claude|fable|codex)")
+	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (alias for --family)")
+	strategyFlag := fs.String("strategy", string(rank.StrategyMostHeadroom), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	minRem := fs.Int("min-remaining", a.Settings.MinBackupQuota, "minimum remaining %% required on target account")
 	threshold := fs.Int("threshold", a.Settings.RotateThreshold, "rotate when active account is at or below this remaining %%")
 	force := fs.Bool("force", false, "rotate even if active account is above threshold")
@@ -472,11 +444,23 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	dryRun := fs.Bool("dry-run", false, "preview rotation without switching")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{
-		"provider": true, "family": true, "min-remaining": true, "threshold": true,
+		"provider": true, "family": true, "bucket": true, "strategy": true, "min-remaining": true, "threshold": true,
 	})); err != nil {
 		return 2
 	}
 	g.JSON = *jsonOut
+
+	strategy, err := rank.ParseStrategy(*strategyFlag)
+	if err != nil {
+		return a.fail(g, 2, err)
+	}
+	bucket := strings.TrimSpace(*bucketFlag)
+	if fam := strings.TrimSpace(*familyFlag); fam != "" {
+		if bucket != "" && !strings.EqualFold(bucket, fam) {
+			return a.fail(g, 2, fmt.Errorf("conflicting --family %q and --bucket %q", fam, bucket))
+		}
+		bucket = fam
+	}
 
 	provName := strings.ToLower(strings.TrimSpace(*provFlag))
 	if provName == "" && fs.NArg() > 0 && a.isProviderName(fs.Arg(0)) {
@@ -513,11 +497,14 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	for _, acct := range accts {
 		k := provider.CacheKey(p.Name(), acct.ID)
 		if q, ok := rawQuotas[k]; ok {
-			byAccountID[acct.ID] = filterSnapshotByFamily(q, *familyFlag)
+			byAccountID[acct.ID] = q
 		}
 	}
 
-	decision := provider.SelectRotationTarget(accts, byAccountID, activeID, *threshold, *minRem, *force)
+	decision := rank.SelectRotation(p.Name(), accts, byAccountID, activeID, *threshold, *minRem, *force, rank.Options{
+		Strategy: strategy,
+		Bucket:   bucket,
+	})
 	if !decision.ShouldSwitch {
 		if g.JSON {
 			return writeJSON(a.Stdout, map[string]any{

@@ -246,6 +246,9 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 		if s.Record.Quarantined {
 			badges = append(badges, pal.red+"[quarantined]"+pal.reset)
 		}
+		if s.Record.Priority > 0 {
+			badges = append(badges, fmt.Sprintf("%s[p%d]%s", pal.dim, s.Record.Priority, pal.reset))
+		}
 		if s.Record.Disabled {
 			badges = append(badges, pal.dim+"[disabled]"+pal.reset)
 		}
@@ -647,7 +650,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("use")
 	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
 	bestFlag := fs.Bool("best", false, "select and switch to the best healthy account")
-	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first)")
+	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
 	dryRun := fs.Bool("dry-run", false, "preview switch without mutating live credentials")
@@ -714,13 +717,24 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 		if *syncDesktop {
 			swOpts.Target = "all"
 		}
+		allProviders := false
+		reloadBusyAll := false
+		if *allFlag {
+			if provFilter == "" {
+				allProviders = true
+			} else if *reloadFlag {
+				reloadBusyAll = true
+			} else {
+				return a.fail(g, 2, errors.New("cannot combine --all with a specific provider"))
+			}
+		}
 		var reloadReq *reloadRequest
 		if *reloadFlag {
 			reloadReq = &reloadRequest{
 				MuxKind:     *muxFlag,
 				Session:     *sessionFlag,
 				PaneIDs:     paneFlags,
-				Force:       *force || *allFlag,
+				Force:       *force || reloadBusyAll,
 				IncludeSelf: *includeSelf,
 				Prompt:      *promptFlag,
 				NoPrompt:    *noPrompt,
@@ -729,14 +743,15 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 			}
 		}
 		return a.executeBest(ctx, g, bestCommandOptions{
-			Provider:   provFilter,
-			Strategy:   *strategyFlag,
-			Bucket:     *bucketFlag,
-			MinPct:     *minPctFlag,
-			HasMinPct:  flagWasSet(fs, "min-pct"),
-			DryRun:     *dryRun,
-			SwitchOpts: swOpts,
-			ReloadReq:  reloadReq,
+			Provider:     provFilter,
+			AllProviders: allProviders,
+			Strategy:     *strategyFlag,
+			Bucket:       *bucketFlag,
+			MinPct:       *minPctFlag,
+			HasMinPct:    flagWasSet(fs, "min-pct"),
+			DryRun:       *dryRun,
+			SwitchOpts:   swOpts,
+			ReloadReq:    reloadReq,
 		})
 	}
 
@@ -1128,11 +1143,21 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 
 	fs := a.newFlagSet("run")
 	provFlag := fs.String("provider", "", "provider supporting isolated sessions (claude|agy|codex)")
+	bestFlag := fs.Bool("best", false, "resolve and launch the best healthy account for the provider")
+	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
+	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
 	shareHist := fs.Bool("share-history", a.Settings.ShareHistoryOnRun, "share Claude history and project dirs")
 	followActive := fs.Bool("follow-active", false, "follow active account switches on clean exit (default when account omitted on agy)")
 	crossAccountResume := fs.Bool("cross-account-resume", false, "explicit opt-in to pass --resume <id> across distinct accounts on handoff")
 	resumeID := fs.String("resume", "", "explicit conversation ID to resume and track across managed handoffs")
-	if err := fs.Parse(reorderFlags(cliPart, map[string]bool{"provider": true, "resume": true})); err != nil {
+	if err := fs.Parse(reorderFlags(cliPart, map[string]bool{
+		"provider": true,
+		"strategy": true,
+		"bucket":   true,
+		"min-pct":  true,
+		"resume":   true,
+	})); err != nil {
 		return 2
 	}
 
@@ -1140,6 +1165,69 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 	pos := fs.Args()
 	var target string
 	follow := *followActive
+
+	if *bestFlag {
+		strategy, err := rank.ParseStrategy(*strategyFlag)
+		if err != nil {
+			return a.fail(g, 2, err)
+		}
+		if *minPctFlag < 0 || *minPctFlag > 100 {
+			return a.fail(g, 2, fmt.Errorf("--min-pct must be between 0 and 100 (got %v)", *minPctFlag))
+		}
+		switch len(pos) {
+		case 0:
+		case 1:
+			if provName != "" {
+				return a.fail(g, 2, errors.New("cannot specify an account target with --best"))
+			}
+			if !a.isProviderName(pos[0]) {
+				return a.fail(g, 2, fmt.Errorf("cannot specify target %q with --best (expected provider name)", pos[0]))
+			}
+			provName = strings.ToLower(pos[0])
+		default:
+			return a.fail(g, 2, errors.New("usage: subhop run [provider] --best [--strategy ...] [--bucket ...] [--min-pct ...] -- [args...]"))
+		}
+
+		reg, err := a.Vault.LoadRegistry()
+		if err != nil {
+			return a.fail(g, 1, err)
+		}
+		targetProviders, err := a.resolveBestProviders(reg, provName, false)
+		if err != nil {
+			return a.fail(g, 2, err)
+		}
+		p := targetProviders[0]
+		if !p.SupportsRun() {
+			return a.fail(g, 2, fmt.Errorf("provider %q does not support isolated parallel 'run' sessions", p.Name()))
+		}
+		// Strictly reuse UsageCache + stagger + 429 backoff (ForceRefresh is always false).
+		slots, liveByProv, _ := a.buildSlotsWithOptions(ctx, reg, []provider.Provider{p}, true, quotaFetchOptions{
+			AutoFetch:    true,
+			ForceRefresh: false,
+			ShowProgress: !g.JSON && !g.Quiet,
+		})
+		rankRes := a.rankProviderSlots(p.Name(), reg, slots, liveByProv, rank.Options{
+			Strategy: strategy,
+			Bucket:   strings.TrimSpace(*bucketFlag),
+			MinPct:   *minPctFlag,
+			HasMin:   flagWasSet(fs, "min-pct"),
+		})
+		if !rankRes.Found || rankRes.Best == nil {
+			return a.fail(g, 1, fmt.Errorf("%s: %s", p.Name(), rankRes.Reason))
+		}
+		rec := rankRes.Best.Record
+		if !g.Quiet && rankRes.Best.RemainingPct != nil {
+			_, _ = fmt.Fprintf(a.Stderr, "subhop run: selected %s %s (%.0f%% remaining via %s)\n",
+				p.Name(), accountDisplayName(rec.Alias, rec.Email, rec.ID), *rankRes.Best.RemainingPct, rankRes.Strategy)
+		}
+		return a.execIsolatedRun(ctx, g, p, rec, provider.RunOptions{
+			Args:               childArgs,
+			ShareHistory:       *shareHist,
+			FollowActive:       follow,
+			CrossAccountResume: *crossAccountResume,
+			ResumeID:           strings.TrimSpace(*resumeID),
+		})
+	}
 	switch len(pos) {
 	case 0:
 		if provName == "" {
@@ -1217,17 +1305,24 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 		}
 	}
 
-	var exitCode int
+	return a.execIsolatedRun(ctx, g, p, rec, provider.RunOptions{
+		Args:               childArgs,
+		ShareHistory:       *shareHist,
+		FollowActive:       follow,
+		CrossAccountResume: *crossAccountResume,
+		ResumeID:           strings.TrimSpace(*resumeID),
+	})
+}
+
+func (a *App) execIsolatedRun(ctx context.Context, g GlobalFlags, p provider.Provider, rec store.AccountRecord, opts provider.RunOptions) int {
+	var (
+		exitCode int
+		err      error
+	)
 	if mr, ok := p.(provider.ManagedRunner); ok {
-		exitCode, err = mr.Run(ctx, rec, provider.RunOptions{
-			Args:               childArgs,
-			ShareHistory:       *shareHist,
-			FollowActive:       follow,
-			CrossAccountResume: *crossAccountResume,
-			ResumeID:           strings.TrimSpace(*resumeID),
-		})
+		exitCode, err = mr.Run(ctx, rec, opts)
 	} else {
-		exitCode, err = p.RunIsolated(ctx, rec, childArgs, *shareHist)
+		exitCode, err = p.RunIsolated(ctx, rec, opts.Args, opts.ShareHistory)
 	}
 	if err != nil {
 		if exitCode == 0 {

@@ -180,6 +180,12 @@ func Run(ctx context.Context, app *App, args []string) int {
 		return app.cmdRemove(ctx, g, rest)
 	case "alias":
 		return app.cmdAlias(ctx, g, rest)
+	case "disable":
+		return app.cmdDisable(ctx, g, rest)
+	case "enable":
+		return app.cmdEnable(ctx, g, rest)
+	case "priority":
+		return app.cmdPriority(ctx, g, rest)
 	case "usage":
 		return app.cmdUsage(ctx, g, rest)
 	case "rotate":
@@ -271,14 +277,17 @@ Account Commands:
   whoami         Instant summary of currently active live account per provider (aliases: current, active)
   list, ls       List saved accounts across providers with quota and reset timers
   use, switch    Switch active account ([provider] <alias|email|id|->, --best, or interactive picker)
-  best           Select and switch to the best healthy account (--strategy, --bucket, --min-pct, --dry-run, --reload)
+  best           Select and switch to the best healthy account (--all, --strategy, --bucket, --min-pct, --dry-run, --reload)
   statusline     0ms strictly cache-only status bar snippet (--format compact|short|json, --warn-pct, --max-age)
   watch          Persistent alt-screen live quota dashboard (Enter switch, b best, / filter, s sort, a alias, d disable, r refresh, R reload)
   add            Adopt the currently logged-in CLI account into the vault
   login          Run an isolated login flow for a new account
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
   alias          Set or update a short alias for a saved account
-  run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR, Codex CODEX_HOME, or Agy profile)
+  disable        Exclude a saved account from best/rotate (explicit use still works)
+  enable         Re-enable a disabled account for automatic best/rotate selection
+  priority       Set account priority tier (0-1000) for priority-weekly-first ranking
+  run            Launch an isolated parallel CLI session (supports --best; Claude, Codex, or Agy)
   reload         Reload live agy/codex multiplexer panes (rex/tmux) with exact session & flag preservation
 
 Quota & Rotation Commands:

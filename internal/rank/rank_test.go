@@ -25,6 +25,8 @@ func TestParseStrategy(t *testing.T) {
 		{"MOST-HEADROOM", StrategyMostHeadroom, false},
 		{"weekly-first", StrategyWeeklyFirst, false},
 		{"5h-first", Strategy5hFirst, false},
+		{"priority-weekly-first", StrategyPriorityWeeklyFirst, false},
+		{"PRIORITY-WEEKLY-FIRST", StrategyPriorityWeeklyFirst, false},
 		{"random", "", true},
 	}
 	for _, tc := range cases {
@@ -331,4 +333,74 @@ func TestSelectBestHealthyPreferredOverStaleAndDeterministicTieBreak(t *testing.
 			t.Fatalf("expected c_usable when c_blocked has 0%% account-wide 5h, got %+v", res)
 		}
 	})
+}
+
+func TestSelectBestPriorityWeeklyFirstAndSelectRotation(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	accts := []store.AccountRecord{
+		{ID: "p_dis", Provider: "agy", Email: "dis@example.com", Priority: 1000, Disabled: true},
+		{ID: "p_quar", Provider: "agy", Email: "quar@example.com", Priority: 900, Quarantined: true},
+		{ID: "p_low_tier", Provider: "agy", Email: "low@example.com", Priority: 10},
+		{ID: "p_hi_late", Provider: "agy", Email: "hilate@example.com", Priority: 100},
+		{ID: "p_hi_soon", Provider: "agy", Email: "hisoon@example.com", Priority: 100},
+	}
+	quotas := map[string]provider.QuotaSnapshot{
+		"p_dis": {
+			Provider: "agy", AccountID: "p_dis",
+			Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 100, ResetsAt: ptrTime(now.Add(1 * time.Hour))}},
+		},
+		"p_quar": {
+			Provider: "agy", AccountID: "p_quar",
+			Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 100, ResetsAt: ptrTime(now.Add(1 * time.Hour))}},
+		},
+		"p_low_tier": {
+			Provider: "agy", AccountID: "p_low_tier",
+			Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 99, ResetsAt: ptrTime(now.Add(30 * time.Minute))}},
+		},
+		"p_hi_late": {
+			Provider: "agy", AccountID: "p_hi_late",
+			Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 95, ResetsAt: ptrTime(now.Add(5 * 24 * time.Hour))}},
+		},
+		"p_hi_soon": {
+			Provider: "agy", AccountID: "p_hi_soon",
+			Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 40, ResetsAt: ptrTime(now.Add(4 * time.Hour))}},
+		},
+	}
+
+	// Priority-weekly-first skips disabled/quarantined high-priority accounts, prefers tier 100 over tier 10
+	// despite tier 10 having more headroom and sooner reset, and breaks tier-100 ties by soonest weekly reset.
+	res := SelectBest("agy", accts, quotas, "p_low_tier", Options{Strategy: StrategyPriorityWeeklyFirst})
+	if !res.Found || res.Best == nil || res.Best.Record.ID != "p_hi_soon" {
+		t.Fatalf("expected p_hi_soon, got %+v", res)
+	}
+
+	// Equal priority + equal weekly reset breaks tie by highest headroom.
+	quotas["p_hi_late"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "p_hi_late",
+		Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 95, ResetsAt: ptrTime(now.Add(4 * time.Hour))}},
+	}
+	resTie := SelectBest("agy", accts, quotas, "", Options{Strategy: StrategyPriorityWeeklyFirst})
+	if !resTie.Found || resTie.Best.Record.ID != "p_hi_late" {
+		t.Fatalf("expected p_hi_late on equal priority+weekly reset headroom tie-break, got %+v", resTie)
+	}
+
+	// SelectRotation delegates cleanly to SelectBest (inclusive minBackupPct, threshold check, force, bucket filter).
+	rotHealthy := SelectRotation("agy", accts, quotas, "p_low_tier", 10, 25, false, Options{Strategy: StrategyPriorityWeeklyFirst})
+	if rotHealthy.ShouldSwitch {
+		t.Fatalf("expected healthy active (99%% > 10%%) not to rotate, got %+v", rotHealthy)
+	}
+	rotForced := SelectRotation("agy", accts, quotas, "p_low_tier", 10, 40, true, Options{Strategy: StrategyPriorityWeeklyFirst})
+	if !rotForced.ShouldSwitch || rotForced.TargetID != "p_hi_late" {
+		t.Fatalf("expected forced rotation to p_hi_late, got %+v", rotForced)
+	}
+	// Inclusive min-remaining: exact 40% backup qualifies when minBackupPct=40.
+	quotas["p_hi_late"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "p_hi_late",
+		Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 39, ResetsAt: ptrTime(now.Add(4 * time.Hour))}},
+	}
+	rotExact := SelectRotation("agy", accts, quotas, "p_low_tier", 10, 40, true, Options{Strategy: StrategyPriorityWeeklyFirst})
+	if !rotExact.ShouldSwitch || rotExact.TargetID != "p_hi_soon" || rotExact.TargetRem != 40 {
+		t.Fatalf("expected inclusive minBackupPct=40 to select p_hi_soon, got %+v", rotExact)
+	}
 }

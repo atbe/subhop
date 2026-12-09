@@ -2,25 +2,30 @@
 EXTENDS Integers, FiniteSets
 
 \* Formal model of subhop's best-account selection protocol (internal/rank + `subhop best`).
-\* Verifies hard safety filters (skip quarantined, skip exhausted <= MinPct, prefer healthy over
-\* errored/unauthenticated), strategy optimality (most-headroom, weekly-first, 5h-first),
-\* deterministic tie-breaking (headroom -> reset -> active -> account id), and zero-churn
-\* no-op behavior when the active account is already best.
+\* Verifies hard safety filters (skip disabled, skip quarantined, skip exhausted <= MinPct,
+\* prefer healthy over errored/unauthenticated), strategy optimality (most-headroom,
+\* weekly-first, 5h-first, priority-weekly-first), deterministic tie-breaking
+\* (headroom -> reset -> active -> account id), and zero-churn no-op behavior when
+\* the active account is already best.
 \*
 \* Verified WITHOUT -deadlock.
 
 CONSTANTS
+    SkipDisabled,            \* TRUE: hard-exclude disabled accounts
     SkipQuarantined,         \* TRUE: hard-exclude quarantined accounts
     SkipExhaustedAndErrored, \* TRUE: hard-exclude rem <= MinPct and errored accounts when healthy exist
+    RespectPriority,         \* TRUE: priority-weekly-first ranks higher priority tier first
     MinPct                   \* e.g. 5
 
 Accounts == {1, 2, 3}
 RemValues == {0, 5, 50, 80}
-Strategies == {"most-headroom", "weekly-first", "5h-first"}
+Strategies == {"most-headroom", "weekly-first", "5h-first", "priority-weekly-first"}
 
 VARIABLES
+    disabled,    \* [Accounts -> BOOLEAN]
     quarantined, \* [Accounts -> BOOLEAN]
     errored,     \* [Accounts -> BOOLEAN]
+    priority,    \* [Accounts -> 0..2] (higher = preferred tier)
     rem,         \* [Accounts -> RemValues]
     weeklyReset, \* [Accounts -> 1..3] (smaller = resets sooner)
     fiveHReset,  \* [Accounts -> 1..3] (smaller = resets sooner)
@@ -32,18 +37,20 @@ VARIABLES
     phase        \* "ready" | "done"
 
 vars == <<
-    quarantined, errored, rem, weeklyReset, fiveHReset,
+    disabled, quarantined, errored, priority, rem, weeklyReset, fiveHReset,
     active, strategy, selected, switched, alreadyBest, phase
 >>
 
-\* True when account a is healthy and strictly above MinPct.
+\* True when account a is enabled, healthy, and strictly above MinPct.
 IsHealthyUsable(a) ==
+    /\ ~disabled[a]
     /\ ~quarantined[a]
     /\ ~errored[a]
     /\ rem[a] > MinPct
 
 \* True when account a passes the configured (fixed or buggy) candidate filter.
 IsCandidate(a) ==
+    /\ (IF SkipDisabled THEN ~disabled[a] ELSE TRUE)
     /\ (IF SkipQuarantined THEN ~quarantined[a] ELSE TRUE)
     /\ (IF SkipExhaustedAndErrored
         THEN /\ rem[a] > MinPct
@@ -64,6 +71,12 @@ StrictlyBetter(a, b) ==
                ELSE IF strategy = "5h-first" THEN
                    IF fiveHReset[a] < fiveHReset[b] THEN 1
                    ELSE IF fiveHReset[a] > fiveHReset[b] THEN -1
+                   ELSE 0
+               ELSE IF strategy = "priority-weekly-first" THEN
+                   IF RespectPriority /\ priority[a] > priority[b] THEN 1
+                   ELSE IF RespectPriority /\ priority[a] < priority[b] THEN -1
+                   ELSE IF weeklyReset[a] < weeklyReset[b] THEN 1
+                   ELSE IF weeklyReset[a] > weeklyReset[b] THEN -1
                    ELSE 0
                ELSE 0
            \* Tie-breaker 1: higher remaining headroom.
@@ -91,8 +104,11 @@ StrictlyBetter(a, b) ==
            ELSE a < b
 
 \* Keep the initial state space compact while covering every interesting combination of
-\* quarantined, errored, exhausted, equal-headroom ties, and differing reset timers.
+\* disabled, quarantined, errored, exhausted, priority tiers, equal-headroom ties, and reset timers.
 Init ==
+    /\ disabled \in { [a \in Accounts |-> FALSE],
+                      [a \in Accounts |-> a = 1],
+                      [a \in Accounts |-> a = 2] }
     /\ quarantined \in { [a \in Accounts |-> FALSE],
                          [a \in Accounts |-> a = 1],
                          [a \in Accounts |-> a = 2],
@@ -100,6 +116,8 @@ Init ==
     /\ errored \in { [a \in Accounts |-> FALSE],
                      [a \in Accounts |-> a = 1],
                      [a \in Accounts |-> a = 3] }
+    /\ priority \in { [a \in Accounts |-> IF a = 1 THEN 0 ELSE IF a = 2 THEN 1 ELSE 2],
+                      [a \in Accounts |-> IF a = 1 THEN 2 ELSE IF a = 2 THEN 2 ELSE 0] }
     /\ rem \in { [a \in Accounts |-> IF a = 1 THEN 80 ELSE IF a = 2 THEN 50 ELSE 5],
                  [a \in Accounts |-> IF a = 1 THEN 50 ELSE IF a = 2 THEN 50 ELSE 0],
                  [a \in Accounts |-> IF a = 1 THEN 5 ELSE IF a = 2 THEN 0 ELSE 5] }
@@ -122,7 +140,7 @@ SelectAndSwitch ==
                /\ switched' = FALSE
                /\ alreadyBest' = FALSE
                /\ phase' = "done"
-               /\ UNCHANGED <<quarantined, errored, rem, weeklyReset, fiveHReset, active, strategy>>
+               /\ UNCHANGED <<disabled, quarantined, errored, priority, rem, weeklyReset, fiveHReset, active, strategy>>
           ELSE \E best \in eligible :
                /\ \A other \in eligible : other = best \/ StrictlyBetter(best, other)
                /\ selected' = best
@@ -134,7 +152,7 @@ SelectAndSwitch ==
                        /\ alreadyBest' = FALSE
                        /\ active' = best
                /\ phase' = "done"
-               /\ UNCHANGED <<quarantined, errored, rem, weeklyReset, fiveHReset, strategy>>
+               /\ UNCHANGED <<disabled, quarantined, errored, priority, rem, weeklyReset, fiveHReset, strategy>>
 
 DoneStutter ==
     /\ phase = "done"
@@ -147,6 +165,9 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* --- Safety Invariants ---
+
+NeverSelectDisabled ==
+    selected /= 0 => ~disabled[selected]
 
 NeverSelectQuarantined ==
     selected /= 0 => ~quarantined[selected]
@@ -177,6 +198,12 @@ OptimalSelectionForStrategy ==
                         ELSE IF strategy = "5h-first" THEN
                             IF fiveHReset[a] < fiveHReset[selected] THEN 1
                             ELSE IF fiveHReset[a] > fiveHReset[selected] THEN -1
+                            ELSE 0
+                        ELSE IF strategy = "priority-weekly-first" THEN
+                            IF priority[a] > priority[selected] THEN 1
+                            ELSE IF priority[a] < priority[selected] THEN -1
+                            ELSE IF weeklyReset[a] < weeklyReset[selected] THEN 1
+                            ELSE IF weeklyReset[a] > weeklyReset[selected] THEN -1
                             ELSE 0
                         ELSE 0
                     remCmp ==

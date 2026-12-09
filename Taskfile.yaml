@@ -72,7 +72,7 @@ tasks:
         awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
 
   model:
-    desc: Run everystate TLA+ verification across all 5 protocol specs (15 Buggy counterexamples + 5 Fixed passes)
+    desc: Run everystate TLA+ verification across all 5 protocol specs (17 Buggy counterexamples + 5 Fixed passes)
     cmds:
       - |
         if command -v everystate >/dev/null 2>&1; then
@@ -130,8 +130,10 @@ tasks:
         $EVERYSTATE -config specs/LiveTokenReconcile.cfg specs/LiveTokenReconcile.tla
 
         for cfg in \
+          specs/BestSelectionBuggyDisabled.cfg \
           specs/BestSelectionBuggyQuarantined.cfg \
-          specs/BestSelectionBuggyExhausted.cfg; do
+          specs/BestSelectionBuggyExhausted.cfg \
+          specs/BestSelectionBuggyPriority.cfg; do
           check_buggy specs/BestSelection.tla "$cfg"
         done
         $EVERYSTATE -config specs/BestSelection.cfg specs/BestSelection.tla
