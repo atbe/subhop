@@ -54,7 +54,7 @@ func DefaultSettings() Settings {
 		MinBackupQuota:         25,
 		BackupRetention:        5,
 		AutoFailover:           false,
-		AutoTriggerPct:         0,
+		AutoTriggerPct:         1,
 		AutoMinPct:             5,
 		AutoMinGainPct:         5,
 		AutoCooldownSec:        300,

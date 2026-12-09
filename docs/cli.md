@@ -145,7 +145,7 @@ Flags:
 
 ### `subhop auto`
 
-Automatic subscription limit detection and failover. Monitors active accounts (strictly obeying `UsageCache` freshness floors and HTTP 429 backoffs; never busting cache or holding locks across network I/O) and switches to the next best healthy account via `internal/rank` only when the active account hits the configured limit (`<= trigger_pct`, default `0%`).
+Automatic subscription limit detection and failover. Monitors active accounts (strictly obeying `UsageCache` freshness floors and HTTP 429 backoffs; never busting cache or holding locks across network I/O) and switches to the next best healthy account via `internal/rank` only when the active account hits the configured limit (`<= trigger_pct`, default `1%`).
 
 Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Fail-closed on quota errors**: never switches when the active account's quota is missing or transient-errored.
@@ -158,7 +158,7 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 ```sh
 subhop auto status                                   # show config, daemon state, preview, and recent history
 subhop auto tick --dry-run                           # preview one failover check without switching
-subhop auto tick --provider agy --trigger-pct 0      # run one immediate check for agy
+subhop auto tick --provider agy --trigger-pct 1      # run one immediate check for agy
 subhop auto run --interval 60s --provider agy,claude # run foreground loop until SIGINT/SIGTERM
 subhop auto install --interval 60s --provider agy    # install systemd --user timer (Linux) or launchd agent (macOS)
 subhop auto off                                      # disable auto-failover and pause installed scheduler
