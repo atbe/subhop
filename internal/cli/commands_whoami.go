@@ -27,7 +27,7 @@ type whoamiRow struct {
 
 func (a *App) cmdWhoami(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("whoami")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
 	withQuota := fs.Bool("quota", false, "include compact live/cached quota suffix")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")

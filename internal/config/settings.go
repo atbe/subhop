@@ -49,7 +49,7 @@ func (s Settings) Normalize() Settings {
 		s.SchemaVersion = d.SchemaVersion
 	}
 	switch strings.ToLower(strings.TrimSpace(s.DefaultProvider)) {
-	case "claude", "agy":
+	case "claude", "agy", "codex":
 		s.DefaultProvider = strings.ToLower(strings.TrimSpace(s.DefaultProvider))
 	default:
 		s.DefaultProvider = ""

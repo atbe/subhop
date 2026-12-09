@@ -53,6 +53,7 @@ var defaultTUIFilters = []tuiFilter{
 	{key: "", label: "All"},
 	{key: "claude", label: "Claude"},
 	{key: "agy", label: "Antigravity"},
+	{key: "codex", label: "Codex"},
 }
 
 type keyKind int

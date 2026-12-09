@@ -22,10 +22,14 @@ const (
 var claudeFetchStagger = 300 * time.Millisecond
 
 func freshnessForProvider(provName string) time.Duration {
-	if provName == "claude" {
+	switch provName {
+	case "claude":
 		return provider.DefaultClaudeFreshness
+	case "codex":
+		return provider.DefaultCodexFreshness
+	default:
+		return provider.DefaultAgyFreshness
 	}
-	return provider.DefaultAgyFreshness
 }
 
 type quotaFetchOptions struct {
@@ -301,7 +305,7 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 
 func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("usage")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
 	refresh := fs.Bool("refresh", false, "bypass cache freshness floor and fetch live quota")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -450,7 +454,7 @@ func filterSnapshotByFamily(q provider.QuotaSnapshot, family string) provider.Qu
 
 func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("rotate")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to rotate (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to rotate (claude|agy|codex)")
 	familyFlag := fs.String("family", "", "optional quota bucket family filter (gemini|3p)")
 	minRem := fs.Int("min-remaining", a.Settings.MinBackupQuota, "minimum remaining %% required on target account")
 	threshold := fs.Int("threshold", a.Settings.RotateThreshold, "rotate when active account is at or below this remaining %%")

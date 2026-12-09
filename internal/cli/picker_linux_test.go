@@ -252,12 +252,13 @@ func TestPickAccountInteractiveRawModeArrowKeysTabRefreshAndRestoreOnLinuxPTY(t 
 
 	waitForRawMode(t, slave)
 
-	// Drive Down, Up, Tab (Claude), r (refresh), Tab (Antigravity), Tab (All), Down (ag_main), Enter.
+	// Drive Down, Up, Tab (Claude), r (refresh), Tab (Antigravity), Tab (Codex), Tab (All), Down (ag_main), Enter.
 	steps := [][]byte{
 		[]byte("\x1b[B"),
 		[]byte("\x1b[A"),
 		[]byte("\t"),
 		[]byte("r"),
+		[]byte("\t"),
 		[]byte("\t"),
 		[]byte("\t"),
 		[]byte("\x1b[B"),
@@ -288,7 +289,7 @@ func TestPickAccountInteractiveRawModeArrowKeysTabRefreshAndRestoreOnLinuxPTY(t 
 	}
 
 	rendered := out.String()
-	for _, want := range []string{"subhop", "Claude", "Antigravity", "Gemini", "Claude/GPT", "█", "░", "resets", "95%", "Live quotas refreshed", "● active"} {
+	for _, want := range []string{"subhop", "Claude", "Antigravity", "Codex", "Gemini", "Claude/GPT", "█", "░", "resets", "95%", "Live quotas refreshed", "● active"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("rendered TUI missing %q:\n%s", want, rendered)
 		}

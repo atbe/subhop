@@ -64,10 +64,10 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 			Skipped:  true,
 			Note:     "claude reloads credentials natively without restarting sessions",
 		}, nil
-	case "agy":
+	case "agy", "codex":
 		// Supported below.
 	default:
-		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy or claude)", prov)
+		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy, codex, or claude)", prov)
 	}
 
 	m, err := a.openMux(ctx, req.MuxKind)
@@ -76,6 +76,7 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	}
 
 	opts := a.ReloadDefaults
+	opts.Provider = prov
 	opts.Session = strings.TrimSpace(req.Session)
 	opts.PaneIDs = req.PaneIDs
 	opts.Force = req.Force
@@ -102,18 +103,18 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 		return reloadOutcome{}, err
 	}
 	return reloadOutcome{
-		Provider: "agy",
+		Provider: prov,
 		Report:   &rep,
 	}, nil
 }
 
-// probeReloadableAgyPanes performs a fast read-only dry-run discovery to count
-// live idle/stalled agy panes that can be reloaded inline after an interactive switch.
-func (a *App) probeReloadableAgyPanes(ctx context.Context) int {
+// probeReloadablePanes performs a fast read-only dry-run discovery to count
+// live idle/stalled panes for prov that can be reloaded inline after an interactive switch.
+func (a *App) probeReloadablePanes(ctx context.Context, prov string) int {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out, err := a.executeReload(probeCtx, reloadRequest{
-		Provider: "agy",
+		Provider: prov,
 		MuxKind:  "auto",
 		DryRun:   true,
 	})
@@ -125,7 +126,7 @@ func (a *App) probeReloadableAgyPanes(ctx context.Context) int {
 
 func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("reload")
-	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|claude)")
+	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|codex|claude)")
 	muxFlag := fs.String("mux", "auto", "terminal multiplexer backend (auto|rex|tmux)")
 	sessionFlag := fs.String("session", "", "restrict reload to a specific multiplexer session")
 	var paneFlags stringSliceFlag
@@ -229,12 +230,21 @@ func (a *App) printReloadReport(g GlobalFlags, rep *mux.Report) {
 	if rep.DryRun {
 		prefix = "[dry-run] "
 	}
+	provLabel := rep.Provider
+	if provLabel == "" {
+		provLabel = "agy"
+	}
+	matchedCount := rep.Summary.MatchedPanes
+	if matchedCount == 0 && rep.Summary.AgyPanes > 0 {
+		matchedCount = rep.Summary.AgyPanes
+	}
 	_, _ = fmt.Fprintf(
 		a.Stdout,
-		"%sReload (%s): %d agy panes (%d reloaded, %d would reload, %d skipped, %d failed; %d total panes)\n",
+		"%sReload (%s): %d %s panes (%d reloaded, %d would reload, %d skipped, %d failed; %d total panes)\n",
 		prefix,
 		rep.Mux,
-		rep.Summary.AgyPanes,
+		matchedCount,
+		provLabel,
 		rep.Summary.Reloaded,
 		rep.Summary.WouldReload,
 		rep.Summary.Skipped,

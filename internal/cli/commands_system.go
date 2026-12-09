@@ -335,7 +335,7 @@ func (a *App) renderDoctorChecks(checks []provider.DoctorCheck, useColor bool) {
 
 func (a *App) cmdDoctor(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("doctor")
-	provFlag := fs.String("provider", "", "limit provider checks to claude or agy")
+	provFlag := fs.String("provider", "", "limit provider checks to claude, agy, or codex")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
@@ -440,8 +440,8 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("export")
 	outFlag := fs.String("out", "", "output path for encrypted archive")
 	outShort := fs.String("o", "", "output path for encrypted archive")
-	provFlag := fs.String("provider", "", "export only accounts for one provider (claude|agy)")
-	provShort := fs.String("p", "", "export only accounts for one provider (claude|agy)")
+	provFlag := fs.String("provider", "", "export only accounts for one provider (claude|agy|codex)")
+	provShort := fs.String("p", "", "export only accounts for one provider (claude|agy|codex)")
 	passFile := fs.String("passphrase-file", "", "read passphrase from regular file")
 	passStdin := fs.Bool("passphrase-stdin", false, "read passphrase from stdin")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
@@ -494,6 +494,9 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 	if res.Providers["claude"] > 0 {
 		warnings = append(warnings, fmt.Sprintf("archive includes %d Claude account(s): Anthropic refresh tokens are single-use and must not be active on multiple machines simultaneously (use --provider agy for cross-machine sync)", res.Providers["claude"]))
 	}
+	if res.Providers["codex"] > 0 {
+		warnings = append(warnings, fmt.Sprintf("archive includes %d Codex account(s): OpenAI OAuth refresh tokens are single-use and must not be active on multiple machines simultaneously", res.Providers["codex"]))
+	}
 	if g.JSON {
 		out := map[string]any{
 			"ok":        true,
@@ -523,8 +526,8 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("import")
 	inFlag := fs.String("in", "", "input path of encrypted archive")
 	inShort := fs.String("i", "", "input path of encrypted archive")
-	provFlag := fs.String("provider", "", "import only accounts for one provider (claude|agy)")
-	provShort := fs.String("p", "", "import only accounts for one provider (claude|agy)")
+	provFlag := fs.String("provider", "", "import only accounts for one provider (claude|agy|codex)")
+	provShort := fs.String("p", "", "import only accounts for one provider (claude|agy|codex)")
 	purge := fs.Bool("purge", false, "replace existing vault accounts (scoped to --provider when set) with imported archive")
 	yes := fs.Bool("yes", false, "confirm destructive --purge without prompting")
 	yesShort := fs.Bool("y", false, "confirm destructive --purge without prompting")
