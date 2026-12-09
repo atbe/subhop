@@ -214,9 +214,9 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 	warnings = append(warnings, swRes.Warnings...)
 
 	reloadReq := opts.ReloadReq
-	if reloadReq == nil && res.Provider == "agy" && a.Settings.AutoReload && (swRes.Switched || opts.SwitchOpts.Force) {
+	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex") && a.Settings.AutoReload && (swRes.Switched || opts.SwitchOpts.Force) {
 		reloadReq = &reloadRequest{
-			Provider: "agy",
+			Provider: res.Provider,
 			MuxKind:  "auto",
 			Prompt:   mux.DefaultContinuationPrompt,
 		}

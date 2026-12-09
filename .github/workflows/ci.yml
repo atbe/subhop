@@ -65,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      - name: Verify all 4 TLA+ protocol specs with everystate
+      - name: Verify all 5 TLA+ protocol specs with everystate
         run: |
           check_buggy() {
             spec="$1"
@@ -112,3 +112,10 @@ jobs:
             check_buggy specs/LiveTokenReconcile.tla "$cfg"
           done
           bunx everystate -config specs/LiveTokenReconcile.cfg specs/LiveTokenReconcile.tla
+
+          for cfg in \
+            specs/BestSelectionBuggyQuarantined.cfg \
+            specs/BestSelectionBuggyExhausted.cfg; do
+            check_buggy specs/BestSelection.tla "$cfg"
+          done
+          bunx everystate -config specs/BestSelection.cfg specs/BestSelection.tla
