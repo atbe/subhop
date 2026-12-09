@@ -17,6 +17,10 @@ const (
 	maxQuotaFetchWorkers = 4
 )
 
+// claudeFetchStagger spaces consecutive live Claude usage requests from the same
+// IP to avoid burst-triggered HTTP 429s when multiple Claude accounts are saved.
+var claudeFetchStagger = 300 * time.Millisecond
+
 func freshnessForProvider(provName string) time.Duration {
 	if provName == "claude" {
 		return provider.DefaultClaudeFreshness
@@ -133,23 +137,56 @@ func (a *App) loadQuotas(
 		sem = make(chan struct{}, maxQuotaFetchWorkers)
 	)
 
-	for _, task := range tasks {
+	launchTask := func(t quotaFetchTask) {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(t quotaFetchTask) {
+		go func(task quotaFetchTask) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			snap, warn := a.fetchSingleQuota(fetchCtx, t, opts.ForceRefresh)
+			snap, warn := a.fetchSingleQuota(fetchCtx, task, opts.ForceRefresh)
 			mu.Lock()
 			if snap != nil {
-				quotas[t.key] = *snap
+				quotas[task.key] = *snap
 			}
 			if warn != "" {
 				warnings = append(warnings, warn)
 			}
 			mu.Unlock()
-		}(task)
+		}(t)
+	}
+
+	var claudeTasks []quotaFetchTask
+	for _, task := range tasks {
+		if task.prov.Name() == "claude" {
+			claudeTasks = append(claudeTasks, task)
+			continue
+		}
+		launchTask(task)
+	}
+
+	// Stagger consecutive Claude usage requests so multi-account setups never
+	// burst /api/oauth/usage from one IP in the same millisecond.
+	staggeredLive := 0
+	for _, task := range claudeTasks {
+		willFetch := true
+		if a.Cache != nil {
+			if nf, err := a.Cache.NeedsFetch(fetchCtx, []string{task.key}, task.floor, opts.ForceRefresh); err == nil {
+				willFetch = nf
+			}
+		}
+		if willFetch && staggeredLive > 0 && claudeFetchStagger > 0 {
+			timer := time.NewTimer(claudeFetchStagger)
+			select {
+			case <-fetchCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if willFetch {
+			staggeredLive++
+		}
+		launchTask(task)
 	}
 	wg.Wait()
 	return quotas, warnings

@@ -43,6 +43,7 @@ type fakeProvider struct {
 	loginSnap        []byte
 	quotas           map[string]provider.QuotaSnapshot
 	quotaErr         map[string]error
+	quotaFn          func(store.AccountRecord) (provider.QuotaSnapshot, error)
 	doctorChecks     []provider.DoctorCheck
 	runExitCode      int
 	runArgs          []string
@@ -172,6 +173,9 @@ func (f *fakeProvider) Login(_ context.Context, opts provider.LoginOptions) (sto
 }
 
 func (f *fakeProvider) FetchQuota(_ context.Context, acct store.AccountRecord, _ bool) (provider.QuotaSnapshot, error) {
+	if f.quotaFn != nil {
+		return f.quotaFn(acct)
+	}
 	if err, ok := f.quotaErr[acct.ID]; ok {
 		return provider.QuotaSnapshot{}, err
 	}

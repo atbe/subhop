@@ -23,26 +23,44 @@ import (
 )
 
 const (
-	DefaultTokenURL         = "https://platform.claude.com/v1/oauth/token"
-	DefaultUsageURL         = "https://api.anthropic.com/api/oauth/usage"
-	DefaultProfileURL       = "https://api.anthropic.com/api/oauth/profile"
-	DefaultMessagesURL      = "https://api.anthropic.com/v1/messages"
-	DefaultOAuthClientID    = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-	AnthropicOAuthBeta      = "oauth-2025-04-20"
-	AnthropicAPIVersion     = "2023-06-01"
-	DefaultClaudeUserAgent  = "claude-code/2.1.0"
-	DefaultHaikuProbeModel  = "claude-haiku-4-5-20251001"
-	RefreshHTTPTimeout      = 30 * time.Second
-	UsageHTTPTimeout        = 15 * time.Second
-	ProfileHTTPTimeout      = 5 * time.Second
-	RefreshExpiryWarnWindow = 7 * 24 * time.Hour
-	maxAPIResponseBytes     = 1 << 20
+	DefaultTokenURL          = "https://platform.claude.com/v1/oauth/token"
+	DefaultUsageURL          = "https://api.anthropic.com/api/oauth/usage"
+	DefaultProfileURL        = "https://api.anthropic.com/api/oauth/profile"
+	DefaultMessagesURL       = "https://api.anthropic.com/v1/messages"
+	DefaultOAuthClientID     = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+	DefaultClaudeOAuthScopes = "user:file_upload user:inference user:mcp_servers user:profile user:sessions:claude_code"
+	AnthropicOAuthBeta       = "oauth-2025-04-20"
+	AnthropicAPIVersion      = "2023-06-01"
+	DefaultClaudeUserAgent   = "subhop/dev"
+	DefaultHaikuProbeModel   = "claude-haiku-4-5"
+	HaikuProbeSystemPrompt   = "You are Claude Code, Anthropic's official CLI for Claude."
+	RefreshHTTPTimeout       = 30 * time.Second
+	UsageHTTPTimeout         = 15 * time.Second
+	ProfileHTTPTimeout       = 5 * time.Second
+	RefreshExpiryWarnWindow  = 7 * 24 * time.Hour
+	maxAPIResponseBytes      = 1 << 20
 )
+
+// RateLimitError carries a parsed Retry-After duration from an HTTP 429 response
+// (e.g. token refresh) so callers can record UsageCache backoff without quarantining.
+type RateLimitError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("rate limited (HTTP %d)", e.StatusCode)
+}
 
 type tokenRefreshRequest struct {
 	GrantType    string `json:"grant_type"`
 	RefreshToken string `json:"refresh_token"`
 	ClientID     string `json:"client_id"`
+	Scope        string `json:"scope,omitempty"`
 }
 
 type tokenRefreshResponse struct {
@@ -176,7 +194,7 @@ func (p *Provider) FetchProfile(ctx context.Context, accessToken, rawCredHash st
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("anthropic-beta", AnthropicOAuthBeta)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", DefaultClaudeUserAgent)
+	req.Header.Set("User-Agent", p.userAgentHeader())
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -300,7 +318,7 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	// (e.g. quitting the TUI) once committed to send, bounded by RefreshHTTPTimeout,
 	// so an already-consumed rotation is not dropped mid-flight.
 	postCtx := context.WithoutCancel(ctx)
-	refreshed, statusCode, bodyText, sentOnWire, postErr := p.postTokenRefresh(postCtx, oauth.RefreshToken)
+	refreshed, statusCode, retryAfter, bodyText, sentOnWire, postErr := p.postTokenRefresh(postCtx, oauth.RefreshToken, oauth.Scopes)
 
 	// Test hook to simulate crash immediately after server POST before persisting successor.
 	if postErr == nil && p.afterRefreshPOST != nil {
@@ -341,7 +359,15 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 			p.quarantineSlot(postCtx, acctID, fmt.Sprintf("uncertain refresh outcome (HTTP %d); reconcile or re-login", statusCode))
 			return nil, fmt.Errorf("token refresh failed with HTTP %d; slot quarantined", statusCode)
 		}
-		// 4xx other than invalid_grant (e.g. 429 rate limit): grant not consumed.
+		if statusCode == http.StatusTooManyRequests {
+			_ = p.vault.ClearRefreshIntent(ProviderName, acctID)
+			return nil, &RateLimitError{
+				StatusCode: statusCode,
+				RetryAfter: retryAfter,
+				Message:    fmt.Sprintf("token refresh rate limited (HTTP %d)", statusCode),
+			}
+		}
+		// 4xx other than invalid_grant: grant not consumed.
 		_ = p.vault.ClearRefreshIntent(ProviderName, acctID)
 		return nil, redactSecrets(fmt.Errorf("token refresh failed with HTTP %d", statusCode), secrets...)
 	}
@@ -395,7 +421,7 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	return snap, nil
 }
 
-func (p *Provider) postTokenRefresh(ctx context.Context, refreshToken string) (tokenRefreshResponse, int, string, bool, error) {
+func (p *Provider) postTokenRefresh(ctx context.Context, refreshToken string, scopes []string) (tokenRefreshResponse, int, time.Duration, string, bool, error) {
 	tctx, cancel := context.WithTimeout(ctx, RefreshHTTPTimeout)
 	defer cancel()
 
@@ -412,34 +438,45 @@ func (p *Provider) postTokenRefresh(ctx context.Context, refreshToken string) (t
 	}
 	tctx = httptrace.WithClientTrace(tctx, trace)
 
+	scopeStr := strings.TrimSpace(strings.Join(scopes, " "))
+	if scopeStr == "" {
+		scopeStr = DefaultClaudeOAuthScopes
+	}
 	payload, err := json.Marshal(tokenRefreshRequest{
 		GrantType:    "refresh_token",
 		RefreshToken: refreshToken,
 		ClientID:     p.oauthClientID,
+		Scope:        scopeStr,
 	})
 	if err != nil {
-		return tokenRefreshResponse{}, 0, "", false, err
+		return tokenRefreshResponse{}, 0, 0, "", false, err
 	}
 	req, err := http.NewRequestWithContext(tctx, http.MethodPost, p.tokenURL, bytes.NewReader(payload))
 	if err != nil {
-		return tokenRefreshResponse{}, 0, "", false, err
+		return tokenRefreshResponse{}, 0, 0, "", false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", p.userAgentHeader())
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return tokenRefreshResponse{}, 0, "", wroteHeaders.Load(), err
+		return tokenRefreshResponse{}, 0, 0, "", wroteHeaders.Load(), err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	var retryAfter time.Duration
+	if resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), p.clock())
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
-		return tokenRefreshResponse{}, resp.StatusCode, "", true, err
+		return tokenRefreshResponse{}, resp.StatusCode, retryAfter, "", true, err
 	}
 	var parsed tokenRefreshResponse
 	_ = json.Unmarshal(body, &parsed)
-	return parsed, resp.StatusCode, string(body), true, nil
+	return parsed, resp.StatusCode, retryAfter, string(body), true, nil
 }
 
 func (p *Provider) persistRefreshedSnapshot(ctx context.Context, snap *Snapshot) error {
@@ -605,6 +642,11 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		updated, refErr := p.RefreshAccount(ctx, acct.ID, isActive)
 		if refErr != nil {
 			redacted := redactSecrets(refErr, collectOAuthSecrets(oauth)...)
+			var rle *RateLimitError
+			if errors.As(refErr, &rle) {
+				_ = p.usageCache.RecordFailure(ctx, key, lease, redacted.Error(), true, rle.RetryAfter)
+				return p.staleWithBackoff(ctx, key, cached[key], acct, redacted), redacted
+			}
 			_ = p.usageCache.RecordFailure(ctx, key, lease, redacted.Error(), false, 0)
 			return fallbackOrError(cached[key], acct, redacted), redacted
 		}
@@ -681,7 +723,7 @@ func (p *Provider) fetchUsageAPI(
 	req.Header.Set("Authorization", "Bearer "+oauth.AccessToken)
 	req.Header.Set("anthropic-beta", AnthropicOAuthBeta)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", DefaultClaudeUserAgent)
+	req.Header.Set("User-Agent", p.userAgentHeader())
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -830,7 +872,17 @@ func (p *Provider) fetchHaikuHeaderProbe(
 	tctx, cancel := context.WithTimeout(ctx, UsageHTTPTimeout)
 	defer cancel()
 
-	bodyBytes := []byte(`{"model":"` + DefaultHaikuProbeModel + `","max_tokens":1,"messages":[{"role":"user","content":"."}]}`)
+	bodyBytes, err := json.Marshal(map[string]any{
+		"model":      DefaultHaikuProbeModel,
+		"max_tokens": 1,
+		"system":     HaikuProbeSystemPrompt,
+		"messages": []map[string]string{
+			{"role": "user", "content": "."},
+		},
+	})
+	if err != nil {
+		return provider.QuotaSnapshot{}, false, 0, err
+	}
 	req, err := http.NewRequestWithContext(tctx, http.MethodPost, p.messagesURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return provider.QuotaSnapshot{}, false, 0, err
@@ -839,6 +891,7 @@ func (p *Provider) fetchHaikuHeaderProbe(
 	req.Header.Set("anthropic-version", AnthropicAPIVersion)
 	req.Header.Set("anthropic-beta", AnthropicOAuthBeta)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", p.userAgentHeader())
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -976,8 +1029,8 @@ func fallbackOrError(cached provider.QuotaSnapshot, acct store.AccountRecord, er
 
 func (p *Provider) staleWithBackoff(ctx context.Context, key string, cached provider.QuotaSnapshot, acct store.AccountRecord, err error) provider.QuotaSnapshot {
 	snap := fallbackOrError(cached, acct, err)
-	if fresh, ok, getErr := p.usageCache.Get(ctx, key); getErr == nil && ok && fresh != nil {
-		snap.BackoffUntil = fresh.BackoffUntil
+	if entry, ok, peekErr := p.usageCache.Peek(ctx, key); peekErr == nil && ok && entry.BackoffUntil != nil && p.clock().Before(*entry.BackoffUntil) {
+		snap.BackoffUntil = entry.BackoffUntil
 	}
 	return snap
 }

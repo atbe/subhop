@@ -21,6 +21,7 @@ const (
 	DefaultClaudeFreshness = 180 * time.Second
 	DefaultAgyFreshness    = 60 * time.Second
 	Edge429Backoff         = 5 * time.Minute
+	Post429MinInterval     = 6 * time.Minute
 	RetryAfterSafetyMargin = 15 * time.Second
 	MaxRetryAfterClamp     = 60 * time.Minute
 	Non429BackoffBase      = 30 * time.Second
@@ -28,6 +29,7 @@ const (
 	Recent429Window        = 60 * time.Minute
 	AIMDBackoffMultiplier  = 1.5
 	AIMDMaxInterval        = 30 * time.Minute
+	pollJitterMaxFrac      = 0.10
 	cacheLockTimeout       = 5 * time.Second
 )
 
@@ -37,6 +39,7 @@ type CacheEntry struct {
 	ClaimUntil        *time.Time     `json:"claim_until,omitempty"`
 	ClaimOwner        string         `json:"claim_owner,omitempty"`
 	BackoffUntil      *time.Time     `json:"backoff_until,omitempty"`
+	BackoffIs429      bool           `json:"backoff_is_429,omitempty"`
 	ConsecutiveErrors int            `json:"consecutive_errors,omitempty"`
 	PollIntervalSec   float64        `json:"poll_interval_sec,omitempty"`
 	Last429At         *time.Time     `json:"last_429_at,omitempty"`
@@ -115,6 +118,33 @@ func newLeaseToken() string {
 	return hex.EncodeToString(b[:])
 }
 
+// is429BackoffActive reports whether entry is currently inside a server HTTP 429
+// backoff window. Even explicit force refreshes must respect active 429 backoffs
+// so callers never hammer a rate-limited endpoint.
+func is429BackoffActive(entry CacheEntry, now time.Time) bool {
+	if entry.BackoffUntil == nil || !now.Before(*entry.BackoffUntil) {
+		return false
+	}
+	if entry.BackoffIs429 {
+		return true
+	}
+	return entry.Last429At != nil && !entry.UpdatedAt.After(entry.Last429At.Add(time.Second))
+}
+
+// applyPositiveJitter adds a small random [0%, +10%] jitter so multi-host pollers
+// never stay in lockstep while strictly preserving the minimum floor.
+func applyPositiveJitter(sec float64) float64 {
+	if sec <= 0 {
+		return sec
+	}
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return sec
+	}
+	u := float64(uint16(b[0])<<8|uint16(b[1])) / 65535.0
+	return sec * (1.0 + u*pollJitterMaxFrac)
+}
+
 // Reserve acquires the short-lived cache lock, determines which keys are eligible
 // to fetch (respecting freshness, active leases, and backoff windows), stamps a
 // 90s claimUntil lease on those keys, and releases the lock before any network I/O.
@@ -150,11 +180,15 @@ func (c *UsageCache) Reserve(ctx context.Context, keys []string, freshnessFloor 
 			cached[key] = snap
 		}
 
+		// Active server HTTP 429 backoff: NEVER bypass, even on explicit force refresh.
+		if is429BackoffActive(entry, now) {
+			continue
+		}
 		// Active lease held by another collector: never double-fetch unless explicitly forced.
 		if !force && entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
 			continue
 		}
-		// Active backoff window: honor Retry-After / AIMD unless explicitly forced.
+		// Active non-429 backoff window: honor backoff unless explicitly forced.
 		if !force && entry.BackoffUntil != nil && now.Before(*entry.BackoffUntil) {
 			continue
 		}
@@ -213,21 +247,27 @@ func (c *UsageCache) RecordSuccess(ctx context.Context, key, lease string, snap 
 	entry.ConsecutiveErrors = 0
 	entry.LastError = ""
 	entry.BackoffUntil = nil
+	entry.BackoffIs429 = false
 
 	// AIMD cadence: if a 429 occurred within the trailing hour, grow interval
-	// multiplicatively up to AIMDMaxInterval; otherwise decay back to baseInterval.
+	// multiplicatively with a Post429MinInterval (6m) floor up to AIMDMaxInterval;
+	// otherwise decay back to baseInterval with small positive jitter.
 	curSec := entry.PollIntervalSec
 	if curSec < baseInterval.Seconds() {
 		curSec = baseInterval.Seconds()
 	}
 	if entry.Last429At != nil && now.Sub(*entry.Last429At) < Recent429Window {
 		nextSec := curSec * AIMDBackoffMultiplier
+		if nextSec < Post429MinInterval.Seconds() {
+			nextSec = Post429MinInterval.Seconds()
+		}
+		nextSec = applyPositiveJitter(nextSec)
 		if nextSec > AIMDMaxInterval.Seconds() {
 			nextSec = AIMDMaxInterval.Seconds()
 		}
 		entry.PollIntervalSec = nextSec
 	} else {
-		entry.PollIntervalSec = baseInterval.Seconds()
+		entry.PollIntervalSec = applyPositiveJitter(baseInterval.Seconds())
 	}
 	entry.UpdatedAt = now
 	doc.Entries[key] = entry
@@ -285,6 +325,7 @@ func (c *UsageCache) RecordFailure(ctx context.Context, key, lease, errMsg strin
 	}
 	until := now.Add(wait)
 	entry.BackoffUntil = &until
+	entry.BackoffIs429 = is429
 	entry.UpdatedAt = now
 	doc.Entries[key] = entry
 	return c.saveUnlocked(doc)
@@ -352,7 +393,10 @@ func (c *UsageCache) NeedsFetch(ctx context.Context, keys []string, freshnessFlo
 	now := c.clock()
 	for _, key := range keys {
 		entry := doc.Entries[key]
-		if entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
+		if is429BackoffActive(entry, now) {
+			continue
+		}
+		if !force && entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
 			continue
 		}
 		if !force && entry.BackoffUntil != nil && now.Before(*entry.BackoffUntil) {

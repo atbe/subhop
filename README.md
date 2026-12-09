@@ -88,6 +88,18 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 
 ---
 
+## Claude Account Safety
+
+`subhop` follows conservative OAuth and rate-limit hygiene for Claude Code accounts:
+
+- **Honest User-Agent**: Identifies itself transparently as `subhop/<version>` on `/api/oauth/usage`, `/v1/oauth/token`, `/api/oauth/profile`, and opt-in probes (never spoofing `claude-code/...`).
+- **Rate-limit & freshness discipline**: Enforces a 180s freshness floor with positive jitter, AIMD backoff with a 6m post-429 floor, and strict server `Retry-After` honoring that even `--refresh` / TUI `r` will never bypass during an active HTTP 429 backoff window.
+- **Staggered multi-account fetches**: Spaces consecutive Claude usage requests by 300ms so multi-account setups never burst `/api/oauth/usage` from one IP in the same millisecond.
+- **Single-use refresh tokens (never share across machines)**: Anthropic refresh tokens are single-use and rotate on refresh; cloning a Claude slot onto another machine revokes the original host. Authenticate each machine natively with `claude auth login` or `subhop login --provider claude`, and use `subhop export --provider agy` when syncing Antigravity accounts across machines. `subhop doctor` flags duplicate Claude refresh token lineage (`claude.duplicate_lineage`).
+- **Never run `/logout` to add another account**: Running `/logout` inside Claude Code revokes the active refresh token server-side. Use `subhop login --provider claude --alias <name>` to add additional accounts cleanly.
+
+---
+
 ## Commands
 
 | Command | What it does |

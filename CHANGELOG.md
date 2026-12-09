@@ -4,6 +4,15 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.2.3
+
+- Replaced spoofed `claude-code/2.1.0` `User-Agent` with honest `subhop/<version>` (`subhop/dev` fallback) across all Claude OAuth, profile, usage, and opt-in probe requests.
+- Enforced active HTTP 429 server backoff windows in `UsageCache` even when `force=true` (`subhop usage --refresh` or TUI `r`), added a 6-minute `Post429MinInterval` floor after recent 429s, and added positive `[0%, +10%]` jitter to poll intervals to avoid lockstep polling.
+- Staggered multi-account Claude usage fetches by `300ms` between consecutive live Claude requests (avoiding simultaneous IP bursts on `/api/oauth/usage`) while keeping Antigravity fetches concurrent.
+- Added explicit `scope` to Claude `POST /v1/oauth/token` refresh requests (using the stored token scopes or Claude Code's 5 default scopes) and handled HTTP 429 `Retry-After` on token refresh cleanly without quarantining the slot.
+- Hardened the strictly opt-in `fetchHaikuHeaderProbe` with honest `User-Agent`, Claude Code system prompt, and undated `claude-haiku-4-5` model ID.
+- Added `claude.duplicate_lineage` check to `subhop doctor` (warning when two saved Claude slots share a refresh token fingerprint or `CLAUDE_CODE_OAUTH_TOKEN` is set in env) and documented Claude account safety practices in `README.md`.
+
 ## v0.2.2
 
 - Fixed active Claude Code (and Antigravity) live-vs-vault token reconciliation: `subhop status`, `list`, `usage`, `doctor`, and `use` now reconcile verified fresher tokens rotated by native CLIs before refreshing, preventing false `invalid_grant` quarantine on healthy active accounts and automatically healing existing false quarantines.

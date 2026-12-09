@@ -48,8 +48,10 @@ func run(args []string) int {
 	}
 	defer func() { _ = vault.Close() }()
 
+	claudeProv := claude.New(paths, vault, settings)
+	claudeProv.SetVersion(build.Version)
 	reg := provider.NewRegistry(
-		claude.New(paths, vault, settings),
+		claudeProv,
 		agy.New(paths, vault, settings),
 	)
 

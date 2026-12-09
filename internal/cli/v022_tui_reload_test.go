@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,5 +203,80 @@ func TestExportAndImportProviderFilterAndClaudeWarning(t *testing.T) {
 	}
 	if claudeCount != 2 || agyCount != 2 {
 		t.Fatalf("provider-scoped purge must preserve claude (2) and replace agy (2), got claude=%d agy=%d", claudeCount, agyCount)
+	}
+}
+
+func TestLoadQuotasStaggersMultiAccountClaudeFetches(t *testing.T) {
+	origStagger := claudeFetchStagger
+	claudeFetchStagger = 120 * time.Millisecond
+	t.Cleanup(func() { claudeFetchStagger = origStagger })
+
+	h := newHarness(t)
+	h.app.Cache = nil // isolate scheduler stagger from file-lock fsync jitter under -race
+	var (
+		mu          sync.Mutex
+		claudeTimes []time.Time
+		agyTimes    []time.Time
+	)
+	h.claude.quotaFn = func(acct store.AccountRecord) (provider.QuotaSnapshot, error) {
+		mu.Lock()
+		claudeTimes = append(claudeTimes, time.Now())
+		mu.Unlock()
+		return h.claude.quotas[acct.ID], nil
+	}
+	h.agy.quotaFn = func(acct store.AccountRecord) (provider.QuotaSnapshot, error) {
+		mu.Lock()
+		agyTimes = append(agyTimes, time.Now())
+		mu.Unlock()
+		return h.agy.quotas[acct.ID], nil
+	}
+
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Add a 3rd Claude account so we verify 3 consecutive staggered launches.
+	reg.UpsertAccount(store.AccountRecord{
+		ID:       "cl_third",
+		Provider: "claude",
+		Alias:    "third",
+		Email:    "third@example.com",
+	})
+	rem := 88.0
+	h.claude.quotas["cl_third"] = provider.QuotaSnapshot{
+		Provider:      "claude",
+		AccountID:     "cl_third",
+		Source:        "api",
+		BindingRemPct: &rem,
+		FetchedAt:     time.Now(),
+	}
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, _ = h.app.loadQuotas(context.Background(), []provider.Provider{h.claude, h.agy}, reg, map[string]provider.LiveIdentity{}, quotaFetchOptions{
+		AutoFetch:    true,
+		ForceRefresh: true,
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(claudeTimes) != 3 {
+		t.Fatalf("expected 3 claude fetches, got %d", len(claudeTimes))
+	}
+	if len(agyTimes) != 2 {
+		t.Fatalf("expected 2 agy fetches, got %d", len(agyTimes))
+	}
+	// 3 staggered Claude fetches with 120ms spacing must span at least ~200ms (2 intervals).
+	claudeSpan := claudeTimes[len(claudeTimes)-1].Sub(claudeTimes[0])
+	if claudeSpan < 200*time.Millisecond {
+		t.Fatalf("expected 3 Claude fetches to be staggered (>=200ms span), got %s", claudeSpan)
+	}
+	// Agy fetches run concurrently right at start without waiting for Claude stagger.
+	for i, ts := range agyTimes {
+		if ts.Sub(start) > 100*time.Millisecond {
+			t.Fatalf("expected agy fetch[%d] to start immediately without Claude stagger, started after %s", i, ts.Sub(start))
+		}
 	}
 }

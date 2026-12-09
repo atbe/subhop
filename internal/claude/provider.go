@@ -3,6 +3,8 @@ package claude
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +45,7 @@ type Provider struct {
 	profileURL        string
 	messagesURL       string
 	oauthClientID     string
+	userAgent         string
 	enableHeaderProbe bool
 	envLookup         func(string) (string, bool)
 	envList           func() []string
@@ -73,6 +76,7 @@ func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Prov
 		profileURL:      DefaultProfileURL,
 		messagesURL:     DefaultMessagesURL,
 		oauthClientID:   DefaultOAuthClientID,
+		userAgent:       DefaultClaudeUserAgent,
 		envLookup:       os.LookupEnv,
 		envList:         os.Environ,
 		now:             time.Now,
@@ -86,6 +90,23 @@ func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Prov
 
 // Name returns the canonical provider name ("claude").
 func (p *Provider) Name() string { return ProviderName }
+
+// SetVersion configures an honest User-Agent header ("subhop/<version>") for
+// all Claude OAuth and quota HTTP requests.
+func (p *Provider) SetVersion(ver string) {
+	v := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ver), "v"))
+	if v == "" {
+		v = "dev"
+	}
+	p.userAgent = "subhop/" + v
+}
+
+func (p *Provider) userAgentHeader() string {
+	if p != nil && strings.TrimSpace(p.userAgent) != "" {
+		return p.userAgent
+	}
+	return DefaultClaudeUserAgent
+}
 
 // SupportsRun reports that Claude Code supports isolated parallel `subhop run` sessions.
 func (p *Provider) SupportsRun() bool { return true }
@@ -1387,8 +1408,57 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 		}
 	}
 	checks = append(checks, p.checkRefreshIntentsAndExpiry(accounts)...)
+	checks = append(checks, p.checkDuplicateLineage(accounts))
 
 	return checks
+}
+
+func (p *Provider) checkDuplicateLineage(accounts []store.AccountRecord) provider.DoctorCheck {
+	byRT := make(map[string][]string)
+	for _, acct := range accounts {
+		snap, err := p.readSnapshot(acct.ID)
+		if err != nil {
+			continue
+		}
+		oauth, err := snap.ParseOAuth()
+		if err != nil {
+			continue
+		}
+		rt := strings.TrimSpace(oauth.RefreshToken)
+		if rt == "" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(rt))
+		fp := hex.EncodeToString(sum[:8])
+		byRT[fp] = append(byRT[fp], accountDesc(acct))
+	}
+
+	var issues []string
+	for _, labels := range byRT {
+		if len(labels) > 1 {
+			issues = append(issues, fmt.Sprintf("saved slots share the same single-use refresh token: %s", strings.Join(labels, ", ")))
+		}
+	}
+	lookup := p.envLookup
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	if v, ok := lookup("CLAUDE_CODE_OAUTH_TOKEN"); ok && strings.TrimSpace(v) != "" {
+		issues = append(issues, "CLAUDE_CODE_OAUTH_TOKEN is set in env (avoid automated/cross-machine OAuth token sharing)")
+	}
+	if len(issues) > 0 {
+		return provider.DoctorCheck{
+			Name:        "claude.duplicate_lineage",
+			Status:      "warn",
+			Detail:      strings.Join(issues, "; "),
+			Remediation: "Remove duplicate Claude slots (`subhop remove --provider claude <id>`), re-authenticate each account independently (`subhop login --provider claude`), unset CLAUDE_CODE_OAUTH_TOKEN, and use `subhop export --provider agy` for cross-machine sync",
+		}
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.duplicate_lineage",
+		Status: "ok",
+		Detail: "all saved Claude accounts have distinct refresh token lineage and no CLAUDE_CODE_OAUTH_TOKEN override",
+	}
 }
 
 func (p *Provider) checkHotSwapEnv() provider.DoctorCheck {
