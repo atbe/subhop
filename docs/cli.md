@@ -143,13 +143,37 @@ Flags:
 - `--max-age <duration>`: mark cached quotas older than this duration with a stale `~` indicator (default `10m`)
 - `--json`, `--no-color`, `--color`
 
+### `subhop auto`
+
+Automatic subscription limit detection and failover. Monitors active accounts (strictly obeying `UsageCache` freshness floors and HTTP 429 backoffs; never busting cache or holding locks across network I/O) and switches to the next best healthy account via `internal/rank` only when the active account hits the configured limit (`<= trigger_pct`, default `0%`).
+
+Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
+- **Fail-closed on quota errors**: never switches when the active account's quota is missing or transient-errored.
+- **Hysteresis**: candidate must have remaining headroom `>= min_pct` (default `5%`) AND `>= active_pct + min_gain_pct` (default `+5%`).
+- **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
+- **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
+- **Safe reload**: after switching `agy` or `codex`, reloads only idle/stalled `rex`/`tmux` panes by default (never interrupting busy panes or self; cleanly skips if no multiplexer is running). `claude` hot-swaps natively.
+- **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
+
+```sh
+subhop auto status                                   # show config, daemon state, preview, and recent history
+subhop auto tick --dry-run                           # preview one failover check without switching
+subhop auto tick --provider agy --trigger-pct 0      # run one immediate check for agy
+subhop auto run --interval 60s --provider agy,claude # run foreground loop until SIGINT/SIGTERM
+subhop auto install --interval 60s --provider agy    # install systemd --user timer (Linux) or launchd agent (macOS)
+subhop auto off                                      # disable auto-failover and pause installed scheduler
+subhop auto on                                       # re-enable auto-failover and resume installed scheduler
+subhop auto uninstall                                # remove background scheduler and disable auto-failover
+```
+
 ### `subhop watch`
 
-Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`).
+Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`). Pass `--auto` to run automatic limit failover on each refresh cycle.
 
 ```sh
 subhop watch
 subhop watch --provider agy --interval 5s
+subhop watch --auto
 ```
 
 Keys (shared with the interactive `subhop` picker where applicable):

@@ -16,8 +16,10 @@ type Paths struct {
 	EncryptionKey string
 	RegistryFile  string
 	UsageCache    string
+	AutoState     string
 	ToolLock      string
 	UsageLock     string
+	AutoLock      string
 	JournalFile   string
 	AccountsDir   string
 	BackupsDir    string
@@ -50,8 +52,10 @@ func ResolvePathsFor(home, dataDir string) Paths {
 		EncryptionKey: filepath.Join(dataDir, "encryption.key"),
 		RegistryFile:  filepath.Join(dataDir, "registry.json"),
 		UsageCache:    filepath.Join(dataDir, "usage-cache.json"),
+		AutoState:     filepath.Join(dataDir, "auto-state.json"),
 		ToolLock:      filepath.Join(dataDir, ".subhop.lock"),
 		UsageLock:     filepath.Join(dataDir, ".usage-cache.lock"),
+		AutoLock:      filepath.Join(dataDir, ".auto.lock"),
 		JournalFile:   filepath.Join(dataDir, ".journal.json"),
 		AccountsDir:   filepath.Join(dataDir, "accounts"),
 		BackupsDir:    filepath.Join(dataDir, "backups"),

@@ -1,0 +1,395 @@
+package autofailover
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/rank"
+	"github.com/atbe/subhop/internal/store"
+)
+
+func fptr(v float64) *float64 { return &v }
+
+func makeSnap(prov, id string, rem float64, errMsg string) provider.QuotaSnapshot {
+	return provider.QuotaSnapshot{
+		Provider:      prov,
+		AccountID:     id,
+		Buckets:       []provider.Bucket{{ID: "5h", Group: "5h", Window: "5h", RemainingPct: rem}},
+		BindingRemPct: fptr(rem),
+		LimitingGroup: "5h",
+		Error:         errMsg,
+	}
+}
+
+func TestEvaluateFailoverInvariants(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	accts := []store.AccountRecord{
+		{ID: "a1", Provider: "agy", Alias: "main", Email: "one@example.com"},
+		{ID: "a2", Provider: "agy", Alias: "backup", Email: "two@example.com"},
+		{ID: "a3", Provider: "agy", Alias: "disabled", Email: "three@example.com", Disabled: true},
+	}
+
+	t.Run("disabled holds", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 0, ""),
+			"a2": makeSnap("agy", "a2", 80, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, Policy{Enabled: false})
+		if dec.ShouldSwitch || dec.Action != ActionHoldDisabled {
+			t.Fatalf("got %+v, want ActionHoldDisabled", dec)
+		}
+	})
+
+	t.Run("single account holds", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{"a1": makeSnap("agy", "a1", 0, "")}
+		dec := Evaluate(now, "agy", accts[:1], q, "a1", ProviderState{}, Policy{Enabled: true})
+		if dec.ShouldSwitch || dec.Action != ActionHoldSingleAccount {
+			t.Fatalf("got %+v, want ActionHoldSingleAccount", dec)
+		}
+	})
+
+	t.Run("missing active holds", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{"a1": makeSnap("agy", "a1", 0, ""), "a2": makeSnap("agy", "a2", 80, "")}
+		dec := Evaluate(now, "agy", accts, q, "", ProviderState{}, Policy{Enabled: true})
+		if dec.ShouldSwitch || dec.Action != ActionHoldNoActive {
+			t.Fatalf("got %+v, want ActionHoldNoActive", dec)
+		}
+		dec2 := Evaluate(now, "agy", accts, q, "missing", ProviderState{}, Policy{Enabled: true})
+		if dec2.ShouldSwitch || dec2.Action != ActionHoldNoActive {
+			t.Fatalf("got %+v, want ActionHoldNoActive", dec2)
+		}
+	})
+
+	t.Run("fail closed on active quota error or missing", func(t *testing.T) {
+		qErr := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 0, "429 rate limited"),
+			"a2": makeSnap("agy", "a2", 80, ""),
+		}
+		dec := Evaluate(now, "agy", accts, qErr, "a1", ProviderState{}, Policy{Enabled: true})
+		if dec.ShouldSwitch || dec.Action != ActionHoldActiveUnavailable {
+			t.Fatalf("got %+v, want ActionHoldActiveUnavailable", dec)
+		}
+		qMiss := map[string]provider.QuotaSnapshot{
+			"a2": makeSnap("agy", "a2", 80, ""),
+		}
+		dec2 := Evaluate(now, "agy", accts, qMiss, "a1", ProviderState{}, Policy{Enabled: true})
+		if dec2.ShouldSwitch || dec2.Action != ActionHoldActiveUnavailable {
+			t.Fatalf("got %+v, want ActionHoldActiveUnavailable", dec2)
+		}
+	})
+
+	t.Run("healthy active holds even when backup is higher", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 15, ""),
+			"a2": makeSnap("agy", "a2", 100, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, Policy{Enabled: true, TriggerPct: 0})
+		if dec.ShouldSwitch || dec.Action != ActionHoldHealthy {
+			t.Fatalf("got %+v, want ActionHoldHealthy", dec)
+		}
+	})
+
+	t.Run("active hits limit switches to best healthy backup", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 0, ""),
+			"a2": makeSnap("agy", "a2", 55, ""),
+			"a3": makeSnap("agy", "a3", 100, ""), // disabled
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, Policy{
+			Enabled:    true,
+			Strategy:   rank.StrategyMostHeadroom,
+			TriggerPct: 0,
+			MinPct:     5,
+			MinGainPct: 5,
+		})
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "a2" {
+			t.Fatalf("got %+v, want switch to a2", dec)
+		}
+		if dec.ActivePct == nil || *dec.ActivePct != 0 || dec.TargetPct == nil || *dec.TargetPct != 55 {
+			t.Fatalf("unexpected pcts: %+v", dec)
+		}
+	})
+
+	t.Run("cooldown blocks rapid re-switch", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 0, ""),
+			"a2": makeSnap("agy", "a2", 80, ""),
+		}
+		last := now.Add(-2 * time.Minute)
+		ps := ProviderState{LastSwitchAt: &last}
+		dec := Evaluate(now, "agy", accts, q, "a1", ps, Policy{
+			Enabled:  true,
+			Cooldown: 5 * time.Minute,
+		})
+		if dec.ShouldSwitch || dec.Action != ActionHoldCooldown || dec.CooldownSec != 180 {
+			t.Fatalf("got %+v, want cooldown 180s", dec)
+		}
+	})
+
+	t.Run("sliding window rate cap blocks runaway churn", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 0, ""),
+			"a2": makeSnap("agy", "a2", 80, ""),
+		}
+		last := now.Add(-10 * time.Minute)
+		ps := ProviderState{
+			LastSwitchAt: &last,
+			RecentSwitchAt: []time.Time{
+				now.Add(-50 * time.Minute),
+				now.Add(-30 * time.Minute),
+				now.Add(-10 * time.Minute),
+			},
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ps, Policy{
+			Enabled:              true,
+			Cooldown:             5 * time.Minute,
+			RateWindow:           time.Hour,
+			MaxSwitchesPerWindow: 3,
+		})
+		if dec.ShouldSwitch || dec.Action != ActionHoldRateCapped || dec.SwitchesInWindow != 3 {
+			t.Fatalf("got %+v, want rate capped (3)", dec)
+		}
+		// Aging out oldest event re-allows switch.
+		ps.RecentSwitchAt[0] = now.Add(-65 * time.Minute)
+		dec2 := Evaluate(now, "agy", accts, q, "a1", ps, Policy{
+			Enabled:              true,
+			Cooldown:             5 * time.Minute,
+			RateWindow:           time.Hour,
+			MaxSwitchesPerWindow: 3,
+		})
+		if !dec2.ShouldSwitch || dec2.TargetID != "a2" {
+			t.Fatalf("expected switch after old event aged out, got %+v", dec2)
+		}
+	})
+
+	t.Run("hysteresis blocks ping-pong between two low accounts", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeSnap("agy", "a1", 4, ""),
+			"a2": makeSnap("agy", "a2", 7, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, Policy{
+			Enabled:    true,
+			TriggerPct: 5,
+			MinPct:     5,
+			MinGainPct: 5, // needs >= 9%
+		})
+		if dec.ShouldSwitch || dec.Action != ActionHoldNoCandidate {
+			t.Fatalf("got %+v, want ActionHoldNoCandidate due to hysteresis", dec)
+		}
+	})
+
+	t.Run("claude account-wide 5h gate triggers even with bucket filter", func(t *testing.T) {
+		claudeAccts := []store.AccountRecord{
+			{ID: "c1", Provider: "claude", Alias: "one"},
+			{ID: "c2", Provider: "claude", Alias: "two"},
+		}
+		q := map[string]provider.QuotaSnapshot{
+			"c1": {
+				Provider: "claude", AccountID: "c1",
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "5h", Window: "5h", RemainingPct: 0},
+					{ID: "fable", Group: "Fable", Window: "weekly", RemainingPct: 80},
+				},
+			},
+			"c2": {
+				Provider: "claude", AccountID: "c2",
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "5h", Window: "5h", RemainingPct: 90},
+					{ID: "fable", Group: "Fable", Window: "weekly", RemainingPct: 75},
+				},
+			},
+		}
+		dec := Evaluate(now, "claude", claudeAccts, q, "c1", ProviderState{}, Policy{
+			Enabled:    true,
+			Bucket:     "fable",
+			TriggerPct: 0,
+			MinPct:     5,
+			MinGainPct: 5,
+		})
+		if !dec.ShouldSwitch || dec.TargetID != "c2" {
+			t.Fatalf("expected claude failover on account-wide 5h=0, got %+v", dec)
+		}
+	})
+}
+
+func TestStatePersistenceAndHistoryCap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auto-state.json")
+
+	// Missing returns empty initialized state.
+	st, err := LoadState(path)
+	if err != nil {
+		t.Fatalf("LoadState missing: %v", err)
+	}
+	if st.SchemaVersion != CurrentStateSchema || st.Providers == nil {
+		t.Fatalf("unexpected empty state: %+v", st)
+	}
+
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < MaxHistoryEntries+10; i++ {
+		ts := now.Add(time.Duration(i) * time.Minute)
+		RecordSwitch(&st, ts, Decision{
+			Provider:     "agy",
+			Action:       ActionSwitch,
+			ShouldSwitch: true,
+			ActiveID:     "a1",
+			ActiveDesc:   "main",
+			ActivePct:    fptr(0),
+			TargetID:     "a2",
+			TargetDesc:   "backup",
+			TargetPct:    fptr(80),
+			Strategy:     rank.StrategyMostHeadroom,
+			Reason:       "limit hit",
+		}, 1)
+	}
+	if len(st.History) != MaxHistoryEntries {
+		t.Fatalf("history len = %d, want %d", len(st.History), MaxHistoryEntries)
+	}
+
+	if err := SaveState(path, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("perm = %o, want 0600", fi.Mode().Perm())
+		}
+	}
+
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatalf("LoadState round-trip: %v", err)
+	}
+	if len(loaded.History) != MaxHistoryEntries {
+		t.Fatalf("loaded history = %d, want %d", len(loaded.History), MaxHistoryEntries)
+	}
+	if loaded.Providers["agy"].LastToID != "a2" {
+		t.Fatalf("loaded provider state mismatch: %+v", loaded.Providers["agy"])
+	}
+
+	// Corrupt JSON returns error.
+	bad := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(bad, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadState(bad); err == nil {
+		t.Fatal("expected error loading corrupt state")
+	}
+
+	// Symlink target refused on SaveState.
+	if runtime.GOOS != "windows" {
+		target := filepath.Join(dir, "real.json")
+		if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.json")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveState(link, st); err == nil {
+			t.Fatal("expected SaveState to reject symlink")
+		}
+	}
+}
+
+func TestRenderUnitsAndServiceLifecycle(t *testing.T) {
+	cfg := ServiceConfig{
+		BinaryPath: `/usr/local/bin/subhop`,
+		SubhopHome: `/tmp/my "home"/subhop`,
+		HomeDir:    t.TempDir(),
+		DataDir:    `/tmp/subhop & data`,
+		PathEnv:    `/usr/local/bin:/usr/bin`,
+		Interval:   45 * time.Second,
+		UID:        1000,
+	}
+
+	svc := RenderSystemdService(cfg)
+	if !strings.Contains(svc, `ExecStart="/usr/local/bin/subhop" auto tick --daemon`) {
+		t.Fatalf("unexpected systemd service:\n%s", svc)
+	}
+	if !strings.Contains(svc, `SUBHOP_HOME=/tmp/my \"home\"/subhop`) {
+		t.Fatalf("expected escaped SUBHOP_HOME in systemd service:\n%s", svc)
+	}
+	tmr := RenderSystemdTimer(cfg)
+	if !strings.Contains(tmr, "OnUnitActiveSec=45s") {
+		t.Fatalf("unexpected systemd timer:\n%s", tmr)
+	}
+	plist := RenderLaunchdPlist(cfg)
+	if !strings.Contains(plist, "<integer>45</integer>") || !strings.Contains(plist, "&amp; data") {
+		t.Fatalf("unexpected launchd plist:\n%s", plist)
+	}
+
+	var calls []string
+	active := false
+	cfg.RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		calls = append(calls, line)
+		if name == "systemctl" && len(args) >= 2 && args[1] == "is-active" {
+			if active {
+				return []byte("active\n"), nil
+			}
+			return []byte("inactive\n"), errors.New("exit 3")
+		}
+		if name == "launchctl" && len(args) >= 1 && args[0] == "print" {
+			if active {
+				return []byte("state = running\n"), nil
+			}
+			return []byte("not found"), errors.New("exit 113")
+		}
+		if (name == "systemctl" && len(args) >= 2 && args[1] == "enable") ||
+			(name == "launchctl" && len(args) >= 1 && args[0] == "bootstrap") {
+			active = true
+		}
+		if (name == "systemctl" && len(args) >= 2 && args[1] == "disable") ||
+			(name == "launchctl" && len(args) >= 1 && args[0] == "bootout") {
+			active = false
+		}
+		return []byte("ok"), nil
+	}
+
+	ctx := context.Background()
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		st0, err := QueryService(ctx, cfg)
+		if err != nil || st0.Installed || !st0.Supported {
+			t.Fatalf("initial QueryService = %+v, err=%v", st0, err)
+		}
+		st1, err := InstallService(ctx, cfg)
+		if err != nil || !st1.Installed || !st1.Active {
+			t.Fatalf("InstallService = %+v, err=%v", st1, err)
+		}
+		st2, err := QueryService(ctx, cfg)
+		if err != nil || !st2.Installed || !st2.Active {
+			t.Fatalf("QueryService active = %+v, err=%v", st2, err)
+		}
+		st3, err := PauseService(ctx, cfg)
+		if err != nil || !st3.Installed || st3.Active {
+			t.Fatalf("PauseService = %+v, err=%v", st3, err)
+		}
+		st4, err := ResumeService(ctx, cfg)
+		if err != nil || !st4.Installed || !st4.Active {
+			t.Fatalf("ResumeService = %+v, err=%v", st4, err)
+		}
+		st5, err := UninstallService(ctx, cfg)
+		if err != nil || st5.Installed || st5.Active {
+			t.Fatalf("UninstallService = %+v, err=%v", st5, err)
+		}
+		if len(calls) == 0 {
+			t.Fatal("expected service manager invocations")
+		}
+	} else {
+		st, err := InstallService(ctx, cfg)
+		if err == nil || st.Supported {
+			t.Fatalf("expected unsupported error on %s, got %+v, err=%v", runtime.GOOS, st, err)
+		}
+	}
+}

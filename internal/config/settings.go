@@ -14,34 +14,53 @@ const CurrentSettingsSchema = 1
 
 // Settings holds persisted user preferences in config.json.
 type Settings struct {
-	SchemaVersion     int    `json:"schema_version"`
-	DefaultProvider   string `json:"default_provider,omitempty"`
-	DefaultStrategy   string `json:"default_strategy,omitempty"`
-	WarnPct           int    `json:"warn_pct,omitempty"`
-	UsageFreshnessSec int    `json:"usage_freshness_sec,omitempty"`
-	EncryptSnapshots  bool   `json:"encrypt_snapshots"`
-	NoColor           bool   `json:"no_color,omitempty"`
-	NoUpdateCheck     bool   `json:"no_update_check,omitempty"`
-	AgyStorageMode    string `json:"agy_storage_mode,omitempty"`
-	AgyDesktopSync    bool   `json:"agy_desktop_sync,omitempty"`
-	AutoReload        bool   `json:"auto_reload,omitempty"`
-	ShareHistoryOnRun bool   `json:"share_history_on_run"`
-	RotateThreshold   int    `json:"rotate_threshold_pct"`
-	MinBackupQuota    int    `json:"min_backup_quota_pct"`
-	BackupRetention   int    `json:"backup_retention"`
+	SchemaVersion          int    `json:"schema_version"`
+	DefaultProvider        string `json:"default_provider,omitempty"`
+	DefaultStrategy        string `json:"default_strategy,omitempty"`
+	WarnPct                int    `json:"warn_pct,omitempty"`
+	UsageFreshnessSec      int    `json:"usage_freshness_sec,omitempty"`
+	EncryptSnapshots       bool   `json:"encrypt_snapshots"`
+	NoColor                bool   `json:"no_color,omitempty"`
+	NoUpdateCheck          bool   `json:"no_update_check,omitempty"`
+	AgyStorageMode         string `json:"agy_storage_mode,omitempty"`
+	AgyDesktopSync         bool   `json:"agy_desktop_sync,omitempty"`
+	AutoReload             bool   `json:"auto_reload,omitempty"`
+	ShareHistoryOnRun      bool   `json:"share_history_on_run"`
+	RotateThreshold        int    `json:"rotate_threshold_pct"`
+	MinBackupQuota         int    `json:"min_backup_quota_pct"`
+	BackupRetention        int    `json:"backup_retention"`
+	AutoFailover           bool   `json:"auto_failover,omitempty"`
+	AutoProviders          string `json:"auto_providers,omitempty"`
+	AutoStrategy           string `json:"auto_strategy,omitempty"`
+	AutoBucket             string `json:"auto_bucket,omitempty"`
+	AutoTriggerPct         int    `json:"auto_trigger_pct"`
+	AutoMinPct             int    `json:"auto_min_pct"`
+	AutoMinGainPct         int    `json:"auto_min_gain_pct"`
+	AutoCooldownSec        int    `json:"auto_cooldown_sec"`
+	AutoMaxSwitchesPerHour int    `json:"auto_max_switches_per_hour"`
+	AutoIntervalSec        int    `json:"auto_interval_sec"`
+	AutoFailoverReload     bool   `json:"auto_failover_reload"`
 }
 
 // DefaultSettings returns safe baseline settings.
 func DefaultSettings() Settings {
 	return Settings{
-		SchemaVersion:     CurrentSettingsSchema,
-		EncryptSnapshots:  true,
-		AgyStorageMode:    "auto",
-		AgyDesktopSync:    false,
-		ShareHistoryOnRun: true,
-		RotateThreshold:   10,
-		MinBackupQuota:    25,
-		BackupRetention:   5,
+		SchemaVersion:          CurrentSettingsSchema,
+		EncryptSnapshots:       true,
+		AgyStorageMode:         "auto",
+		AgyDesktopSync:         false,
+		ShareHistoryOnRun:      true,
+		RotateThreshold:        10,
+		MinBackupQuota:         25,
+		BackupRetention:        5,
+		AutoFailover:           false,
+		AutoTriggerPct:         0,
+		AutoMinPct:             5,
+		AutoMinGainPct:         5,
+		AutoCooldownSec:        300,
+		AutoMaxSwitchesPerHour: 6,
+		AutoIntervalSec:        60,
+		AutoFailoverReload:     true,
 	}
 }
 
@@ -84,7 +103,52 @@ func (s Settings) NormalizeStored() Settings {
 	if s.BackupRetention <= 0 {
 		s.BackupRetention = d.BackupRetention
 	}
+	s.AutoProviders = normalizeProviderList(s.AutoProviders)
+	switch strings.ToLower(strings.TrimSpace(s.AutoStrategy)) {
+	case "most-headroom", "weekly-first", "5h-first", "priority-weekly-first":
+		s.AutoStrategy = strings.ToLower(strings.TrimSpace(s.AutoStrategy))
+	default:
+		s.AutoStrategy = ""
+	}
+	s.AutoBucket = strings.ToLower(strings.TrimSpace(s.AutoBucket))
+	if s.AutoTriggerPct < 0 || s.AutoTriggerPct > 99 {
+		s.AutoTriggerPct = d.AutoTriggerPct
+	}
+	if s.AutoMinPct <= 0 || s.AutoMinPct > 100 {
+		s.AutoMinPct = d.AutoMinPct
+	}
+	if s.AutoMinGainPct <= 0 || s.AutoMinGainPct > 100 {
+		s.AutoMinGainPct = d.AutoMinGainPct
+	}
+	if s.AutoCooldownSec < 30 || s.AutoCooldownSec > 86400 {
+		s.AutoCooldownSec = d.AutoCooldownSec
+	}
+	if s.AutoMaxSwitchesPerHour < 1 || s.AutoMaxSwitchesPerHour > 60 {
+		s.AutoMaxSwitchesPerHour = d.AutoMaxSwitchesPerHour
+	}
+	if s.AutoIntervalSec < 15 || s.AutoIntervalSec > 3600 {
+		s.AutoIntervalSec = d.AutoIntervalSec
+	}
 	return s
+}
+
+func normalizeProviderList(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	seen := make(map[string]bool, 3)
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		switch p {
+		case "claude", "agy", "codex":
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 // Normalize applies defaults to zero/invalid fields and applies env overrides.
@@ -101,6 +165,9 @@ func (s Settings) Normalize() Settings {
 	}
 	if envTruthy(os.Getenv("SUBHOP_AUTO_RELOAD")) {
 		s.AutoReload = true
+	}
+	if envTruthy(os.Getenv("SUBHOP_AUTO_DISABLE")) {
+		s.AutoFailover = false
 	}
 	return s
 }

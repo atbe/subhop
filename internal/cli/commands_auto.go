@@ -1,0 +1,1058 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/atbe/subhop/internal/autofailover"
+	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/mux"
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/rank"
+	"github.com/atbe/subhop/internal/store"
+)
+
+const autoTickLockTimeout = 100 * time.Millisecond
+
+type autoTickOptions struct {
+	Providers    []string
+	Strategy     rank.Strategy
+	Bucket       string
+	TriggerPct   float64
+	MinPct       float64
+	MinGainPct   float64
+	Cooldown     time.Duration
+	MaxPerHour   int
+	Reload       bool
+	MuxKind      string
+	Prompt       string
+	NoPrompt     bool
+	DryRun       bool
+	Daemon       bool
+	RespectCfgOn bool
+}
+
+type autoProviderTickResult struct {
+	Provider    string                 `json:"provider"`
+	Decision    autofailover.Decision  `json:"decision"`
+	Switched    bool                   `json:"switched"`
+	Result      *provider.SwitchResult `json:"result,omitempty"`
+	Reload      *reloadOutcome         `json:"reload,omitempty"`
+	ReloadNote  string                 `json:"reload_note,omitempty"`
+	ReloadError string                 `json:"reload_error,omitempty"`
+	Error       string                 `json:"error,omitempty"`
+}
+
+type autoTickReport struct {
+	OK            bool                     `json:"ok"`
+	At            time.Time                `json:"at"`
+	DryRun        bool                     `json:"dry_run"`
+	Daemon        bool                     `json:"daemon,omitempty"`
+	KillSwitched  bool                     `json:"kill_switched,omitempty"`
+	LockedSkipped bool                     `json:"locked_skipped,omitempty"`
+	ConfigEnabled bool                     `json:"config_enabled"`
+	SwitchedCount int                      `json:"switched_count"`
+	Providers     []autoProviderTickResult `json:"providers"`
+	Warnings      []string                 `json:"warnings,omitempty"`
+	Note          string                   `json:"note,omitempty"`
+}
+
+func (a *App) autoKillSwitched() bool {
+	if a == nil || a.Getenv == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Getenv("SUBHOP_AUTO_DISABLE"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) autoStrategyFromSettings(s config.Settings) rank.Strategy {
+	if st, err := rank.ParseStrategy(s.AutoStrategy); err == nil && strings.TrimSpace(s.AutoStrategy) != "" {
+		return st
+	}
+	if st, err := rank.ParseStrategy(s.DefaultStrategy); err == nil && strings.TrimSpace(s.DefaultStrategy) != "" {
+		return st
+	}
+	return rank.StrategyMostHeadroom
+}
+
+func (a *App) defaultAutoTickOptions(s config.Settings) autoTickOptions {
+	var provs []string
+	if strings.TrimSpace(s.AutoProviders) != "" {
+		for _, part := range strings.Split(s.AutoProviders, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				provs = append(provs, p)
+			}
+		}
+	}
+	return autoTickOptions{
+		Providers:  provs,
+		Strategy:   a.autoStrategyFromSettings(s),
+		Bucket:     strings.TrimSpace(s.AutoBucket),
+		TriggerPct: float64(s.AutoTriggerPct),
+		MinPct:     float64(s.AutoMinPct),
+		MinGainPct: float64(s.AutoMinGainPct),
+		Cooldown:   time.Duration(s.AutoCooldownSec) * time.Second,
+		MaxPerHour: s.AutoMaxSwitchesPerHour,
+		Reload:     s.AutoFailoverReload,
+		MuxKind:    "auto",
+		Prompt:     mux.DefaultContinuationPrompt,
+	}
+}
+
+func (a *App) serviceConfig(interval time.Duration) autofailover.ServiceConfig {
+	binPath := ""
+	if a.ExecutablePath != nil {
+		p, err := a.ExecutablePath()
+		if err == nil && strings.TrimSpace(p) != "" {
+			if abs, aerr := filepath.Abs(p); aerr == nil {
+				binPath = abs
+			} else {
+				binPath = p
+			}
+		}
+	}
+	if interval < autofailover.MinInterval {
+		interval = time.Duration(a.Settings.AutoIntervalSec) * time.Second
+	}
+	if interval < autofailover.MinInterval {
+		interval = autofailover.DefaultInterval
+	}
+	return autofailover.ServiceConfig{
+		BinaryPath: binPath,
+		SubhopHome: strings.TrimSpace(a.Getenv("SUBHOP_HOME")),
+		HomeDir:    a.Paths.Home,
+		DataDir:    a.Paths.DataDir,
+		PathEnv:    a.Getenv("PATH"),
+		Interval:   interval,
+		RunCmd:     a.ServiceRunner,
+	}
+}
+
+func (a *App) cmdAuto(ctx context.Context, g GlobalFlags, args []string) int {
+	if len(args) == 0 {
+		return a.cmdAutoStatus(ctx, g, nil)
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		printAutoHelp(a.Stdout)
+		return 0
+	}
+	if strings.HasPrefix(sub, "-") {
+		return a.cmdAutoStatus(ctx, g, args)
+	}
+	switch sub {
+	case "status":
+		return a.cmdAutoStatus(ctx, g, args[1:])
+	case "tick":
+		return a.cmdAutoTick(ctx, g, args[1:])
+	case "run":
+		return a.cmdAutoRun(ctx, g, args[1:])
+	case "on", "enable":
+		return a.cmdAutoToggle(ctx, g, true, args[1:])
+	case "off", "disable":
+		return a.cmdAutoToggle(ctx, g, false, args[1:])
+	case "install":
+		return a.cmdAutoInstall(ctx, g, args[1:])
+	case "uninstall":
+		return a.cmdAutoUninstall(ctx, g, args[1:])
+	default:
+		return a.fail(g, 2, fmt.Errorf("unknown auto subcommand %q (expected status, tick, run, on, off, install, or uninstall)", args[0]))
+	}
+}
+
+func printAutoHelp(w interface{ Write([]byte) (int, error) }) {
+	_, _ = fmt.Fprint(w, `subhop auto - automatic subscription limit detection and failover
+
+Usage:
+  subhop auto [status|tick|run|on|off|install|uninstall] [flags]
+
+Subcommands:
+  status     Show auto-failover config, daemon state, per-provider preview, and recent switches
+  tick       Run one non-blocking limit check and failover pass (--dry-run, --daemon, --json)
+  run        Run a foreground polling loop until SIGINT/SIGTERM (--interval 60s)
+  on         Enable auto-failover in config.json (alias: enable; resumes installed daemon)
+  off        Disable auto-failover in config.json (alias: disable; pauses installed daemon)
+  install    Install user background scheduler (systemd --user on Linux, launchd on macOS)
+  uninstall  Remove installed background scheduler
+
+Kill Switch:
+  SUBHOP_AUTO_DISABLE=1 immediately disables all auto-failover ticks without editing config.json.
+
+Examples:
+  subhop auto status
+  subhop auto tick --dry-run
+  subhop auto tick --provider agy --trigger-pct 0 --min-pct 5
+  subhop auto run --interval 60s --provider agy,claude
+  subhop auto install --interval 60s --provider agy
+  subhop auto off
+`)
+}
+
+type autoCommonFlags struct {
+	providers  stringSliceFlag
+	strategy   *string
+	bucket     *string
+	triggerPct *float64
+	minPct     *float64
+	minGainPct *float64
+	cooldown   *time.Duration
+	maxPerHour *int
+	reload     *bool
+	noReload   *bool
+	muxKind    *string
+	prompt     *string
+	noPrompt   *bool
+	dryRun     *bool
+	daemon     *bool
+	jsonOut    *bool
+	noColor    *bool
+	forceColor *bool
+}
+
+func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickOptions, includeDaemon bool) (*autoCommonFlags, map[string]bool) {
+	cf := &autoCommonFlags{}
+	fs.Var(&cf.providers, "provider", "target provider(s), comma-separated or repeatable (claude|agy|codex|all)")
+	cf.strategy = fs.String("strategy", string(defaults.Strategy), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
+	cf.bucket = fs.String("bucket", defaults.Bucket, "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	cf.triggerPct = fs.Float64("trigger-pct", defaults.TriggerPct, "switch when active account remaining %% is at or below this value")
+	cf.minPct = fs.Float64("min-pct", defaults.MinPct, "minimum remaining %% required on candidate account")
+	cf.minGainPct = fs.Float64("min-gain-pct", defaults.MinGainPct, "minimum %% headroom gain over active account required to switch")
+	cf.cooldown = fs.Duration("cooldown", defaults.Cooldown, "minimum time between automatic switches per provider")
+	cf.maxPerHour = fs.Int("max-per-hour", defaults.MaxPerHour, "maximum automatic switches per provider in a rolling 1h window")
+	cf.reload = fs.Bool("reload", defaults.Reload, "reload idle/stalled agy/codex multiplexer panes after switching")
+	cf.noReload = fs.Bool("no-reload", false, "skip reloading multiplexer panes after switching")
+	cf.muxKind = fs.String("mux", defaults.MuxKind, "multiplexer backend for reload (auto|rex|tmux)")
+	cf.prompt = fs.String("prompt", defaults.Prompt, "continuation prompt sent after reload resume")
+	cf.noPrompt = fs.Bool("no-prompt", false, "skip sending continuation prompt after reload resume")
+	cf.dryRun = fs.Bool("dry-run", false, "evaluate failover decisions without switching or mutating state")
+	if includeDaemon {
+		cf.daemon = fs.Bool("daemon", false, "daemon mode: honor config auto_failover flag and stay quiet on no-ops")
+	}
+	cf.jsonOut = fs.Bool("json", g.JSON, "output JSON")
+	cf.noColor = fs.Bool("no-color", g.NoColor, "disable ANSI colors")
+	cf.forceColor = fs.Bool("color", g.Color, "force ANSI colors")
+
+	vf := map[string]bool{
+		"provider":     true,
+		"strategy":     true,
+		"bucket":       true,
+		"trigger-pct":  true,
+		"min-pct":      true,
+		"min-gain-pct": true,
+		"cooldown":     true,
+		"max-per-hour": true,
+		"mux":          true,
+		"prompt":       true,
+	}
+	return cf, vf
+}
+
+func (a *App) buildAutoTickOptions(fs *flag.FlagSet, cf *autoCommonFlags, base autoTickOptions) (autoTickOptions, error) {
+	opts := base
+	if len(cf.providers) > 0 {
+		var provs []string
+		for _, p := range cf.providers {
+			low := strings.ToLower(strings.TrimSpace(p))
+			if low == "" || low == "all" {
+				provs = nil
+				break
+			}
+			if _, err := a.providerByName(low); err != nil {
+				return autoTickOptions{}, err
+			}
+			provs = append(provs, low)
+		}
+		opts.Providers = provs
+	}
+	st, err := rank.ParseStrategy(*cf.strategy)
+	if err != nil {
+		return autoTickOptions{}, err
+	}
+	opts.Strategy = st
+	opts.Bucket = strings.ToLower(strings.TrimSpace(*cf.bucket))
+	if *cf.triggerPct < 0 || *cf.triggerPct > 99 {
+		return autoTickOptions{}, fmt.Errorf("--trigger-pct must be between 0 and 99 (got %v)", *cf.triggerPct)
+	}
+	if *cf.minPct <= 0 || *cf.minPct > 100 {
+		return autoTickOptions{}, fmt.Errorf("--min-pct must be between 1 and 100 (got %v)", *cf.minPct)
+	}
+	if *cf.minGainPct <= 0 || *cf.minGainPct > 100 {
+		return autoTickOptions{}, fmt.Errorf("--min-gain-pct must be between 1 and 100 (got %v)", *cf.minGainPct)
+	}
+	if *cf.cooldown < 30*time.Second || *cf.cooldown > 24*time.Hour {
+		return autoTickOptions{}, fmt.Errorf("--cooldown must be between 30s and 24h (got %s)", *cf.cooldown)
+	}
+	if *cf.maxPerHour < 1 || *cf.maxPerHour > 60 {
+		return autoTickOptions{}, fmt.Errorf("--max-per-hour must be between 1 and 60 (got %d)", *cf.maxPerHour)
+	}
+	opts.TriggerPct = *cf.triggerPct
+	opts.MinPct = *cf.minPct
+	opts.MinGainPct = *cf.minGainPct
+	opts.Cooldown = *cf.cooldown
+	opts.MaxPerHour = *cf.maxPerHour
+	if *cf.noReload {
+		opts.Reload = false
+	} else if flagWasSet(fs, "reload") {
+		opts.Reload = *cf.reload
+	}
+	opts.MuxKind = strings.TrimSpace(*cf.muxKind)
+	opts.Prompt = *cf.prompt
+	opts.NoPrompt = *cf.noPrompt
+	opts.DryRun = *cf.dryRun
+	if cf.daemon != nil && *cf.daemon {
+		opts.Daemon = true
+		opts.RespectCfgOn = true
+	}
+	return opts, nil
+}
+
+func (a *App) resolveAutoProviders(reg *store.Registry, filter []string) ([]provider.Provider, error) {
+	if a.Registry == nil {
+		return nil, errors.New("no providers configured")
+	}
+	if len(filter) > 0 {
+		out := make([]provider.Provider, 0, len(filter))
+		seen := make(map[string]bool, len(filter))
+		for _, name := range filter {
+			p, err := a.providerByName(name)
+			if err != nil {
+				return nil, err
+			}
+			if !seen[p.Name()] {
+				seen[p.Name()] = true
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	}
+	var out []provider.Provider
+	for _, p := range a.Registry.All() {
+		if len(reg.AccountsForProvider(p.Name())) > 0 {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTickReport, error) {
+	now := a.now()
+	latestCfg := a.Settings
+	if a.Paths.ConfigFile != "" {
+		if loaded, err := config.LoadSettings(a.Paths.ConfigFile); err == nil {
+			latestCfg = loaded
+		}
+	}
+	rep := autoTickReport{
+		OK:            true,
+		At:            now,
+		DryRun:        opts.DryRun,
+		Daemon:        opts.Daemon,
+		ConfigEnabled: latestCfg.AutoFailover,
+	}
+
+	if a.autoKillSwitched() {
+		rep.KillSwitched = true
+		rep.Note = "SUBHOP_AUTO_DISABLE is set; skipping auto-failover tick"
+		return rep, nil
+	}
+	if opts.RespectCfgOn && !latestCfg.AutoFailover {
+		rep.Note = "auto_failover is disabled in config.json (run 'subhop auto on')"
+		return rep, nil
+	}
+
+	if a.Paths.AutoLock != "" {
+		h, err := lock.AcquireFile(ctx, a.Paths.AutoLock, autoTickLockTimeout)
+		if err != nil {
+			if errors.Is(err, lock.ErrLockTimeout) {
+				rep.LockedSkipped = true
+				rep.Note = "another auto-failover tick is already running"
+				return rep, nil
+			}
+			return rep, fmt.Errorf("acquire auto lock: %w", err)
+		}
+		defer func() { _ = h.Unlock() }()
+	}
+
+	reg, err := a.Vault.LoadRegistry()
+	if err != nil {
+		return rep, err
+	}
+	ps, err := a.resolveAutoProviders(reg, opts.Providers)
+	if err != nil {
+		return rep, err
+	}
+	if len(ps) == 0 {
+		rep.Note = "no saved accounts found"
+		return rep, nil
+	}
+
+	st := autofailover.NewState()
+	if a.Paths.AutoState != "" {
+		loadedState, serr := autofailover.LoadState(a.Paths.AutoState)
+		if serr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("auto state unreadable (%s); starting fresh", ScrubError(serr)))
+		} else {
+			st = loadedState
+		}
+	}
+
+	// Strictly obey UsageCache freshness floors and 429 backoff (ForceRefresh=false, no ToolLock held).
+	slots, liveByProv, fetchWarnings := a.buildSlotsWithOptions(ctx, reg, ps, true, quotaFetchOptions{
+		AutoFetch:    true,
+		ForceRefresh: false,
+		ShowProgress: false,
+	})
+	rep.Warnings = append(rep.Warnings, fetchWarnings...)
+
+	pol := autofailover.Policy{
+		Enabled:              true,
+		Strategy:             opts.Strategy,
+		Bucket:               opts.Bucket,
+		TriggerPct:           opts.TriggerPct,
+		MinPct:               opts.MinPct,
+		MinGainPct:           opts.MinGainPct,
+		Cooldown:             opts.Cooldown,
+		RateWindow:           autofailover.DefaultRateWindow,
+		MaxSwitchesPerWindow: opts.MaxPerHour,
+	}
+
+	stateDirty := false
+	for _, p := range ps {
+		accts := reg.AccountsForProvider(p.Name())
+		live := liveByProv[p.Name()]
+		activeID := ""
+		if live.Found && !live.Wiped && !live.KeyringFileDrift && live.MatchedID != "" {
+			activeID = live.MatchedID
+		}
+		quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
+		for _, s := range slots {
+			if s.Record.Provider == p.Name() && s.Quota != nil {
+				quotasByID[s.Record.ID] = *s.Quota
+			}
+		}
+
+		dec := autofailover.Evaluate(now, p.Name(), accts, quotasByID, activeID, st.Providers[p.Name()], pol)
+		out := autoProviderTickResult{
+			Provider: p.Name(),
+			Decision: dec,
+		}
+
+		if dec.ShouldSwitch && !opts.DryRun {
+			swRes, serr := p.Switch(ctx, dec.TargetID, provider.SwitchOptions{
+				Target:       a.defaultSwitchTarget(),
+				SkipDisabled: true,
+			})
+			if serr != nil {
+				out.Error = ScrubError(serr)
+				rep.OK = false
+				rep.Providers = append(rep.Providers, out)
+				continue
+			}
+			rep.Warnings = append(rep.Warnings, swRes.Warnings...)
+			swCopy := swRes
+			out.Result = &swCopy
+			out.Switched = swRes.Switched
+
+			reloadedCount := 0
+			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
+				rOut, rerr := a.executeReload(ctx, reloadRequest{
+					Provider:    p.Name(),
+					MuxKind:     opts.MuxKind,
+					Force:       false,
+					IncludeSelf: false,
+					Prompt:      opts.Prompt,
+					NoPrompt:    opts.NoPrompt,
+					DryRun:      false,
+				})
+				if rerr != nil {
+					if isNoMuxAvailableError(rerr) {
+						out.ReloadNote = "reload skipped (no terminal multiplexer active)"
+					} else {
+						out.ReloadError = ScrubError(rerr)
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s reload: %s", p.Name(), out.ReloadError))
+					}
+				} else {
+					out.Reload = &rOut
+					if rOut.Report != nil {
+						reloadedCount = rOut.Report.Summary.Reloaded
+					}
+				}
+			}
+			if swRes.Switched {
+				rep.SwitchedCount++
+				autofailover.RecordSwitch(&st, now, dec, reloadedCount)
+				stateDirty = true
+			}
+		}
+		rep.Providers = append(rep.Providers, out)
+	}
+
+	if stateDirty && !opts.DryRun && a.Paths.AutoState != "" {
+		if serr := autofailover.SaveState(a.Paths.AutoState, st); serr != nil {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("persist auto state: %s", ScrubError(serr)))
+		}
+	}
+	return rep, nil
+}
+
+func isNoMuxAvailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "no supported terminal multiplexer") ||
+		strings.Contains(low, "not found in path") ||
+		strings.Contains(low, "no server running") ||
+		strings.Contains(low, "failed to connect to server")
+}
+
+func (a *App) cmdAutoTick(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("auto tick")
+	defaults := a.defaultAutoTickOptions(a.Settings)
+	cf, vf := registerAutoPolicyFlags(fs, g, defaults, true)
+	if err := fs.Parse(reorderFlags(args, vf)); err != nil {
+		return 2
+	}
+	g.JSON = *cf.jsonOut
+	g.NoColor = *cf.noColor
+	g.Color = *cf.forceColor
+	if fs.NArg() > 0 {
+		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+
+	opts, err := a.buildAutoTickOptions(fs, cf, defaults)
+	if err != nil {
+		return a.fail(g, 2, err)
+	}
+	rep, err := a.executeAutoTick(ctx, opts)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	if g.JSON {
+		code := writeJSON(a.Stdout, rep)
+		if code != 0 {
+			return code
+		}
+		if !rep.OK {
+			return 1
+		}
+		return 0
+	}
+	if !g.Quiet && (!opts.Daemon || rep.SwitchedCount > 0 || !rep.OK) {
+		a.printAutoTickReport(g, rep)
+	}
+	if !rep.OK {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) cmdAutoRun(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("auto run")
+	defaults := a.defaultAutoTickOptions(a.Settings)
+	intervalFlag := fs.Duration("interval", time.Duration(a.Settings.AutoIntervalSec)*time.Second, "polling interval between failover checks (min 15s)")
+	maxTicks := fs.Int("max-ticks", 0, "optional maximum number of ticks before exiting (0 = run until interrupted)")
+	cf, vf := registerAutoPolicyFlags(fs, g, defaults, false)
+	vf["interval"] = true
+	vf["max-ticks"] = true
+	if err := fs.Parse(reorderFlags(args, vf)); err != nil {
+		return 2
+	}
+	g.JSON = *cf.jsonOut
+	g.NoColor = *cf.noColor
+	g.Color = *cf.forceColor
+	if fs.NArg() > 0 {
+		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+	if *intervalFlag < autofailover.MinInterval {
+		return a.fail(g, 2, fmt.Errorf("--interval must be at least %s (got %s)", autofailover.MinInterval, *intervalFlag))
+	}
+	opts, err := a.buildAutoTickOptions(fs, cf, defaults)
+	if err != nil {
+		return a.fail(g, 2, err)
+	}
+
+	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if !g.JSON && !g.Quiet {
+		_, _ = fmt.Fprintf(a.Stdout, "subhop auto run started (interval=%s, trigger<=%.0f%%, min>=%.0f%%, gain>=%.0f%%, cooldown=%s, reload=%v)\n",
+			*intervalFlag, opts.TriggerPct, opts.MinPct, opts.MinGainPct, opts.Cooldown, opts.Reload)
+	}
+
+	ticker := time.NewTicker(*intervalFlag)
+	defer ticker.Stop()
+
+	ticks := 0
+	for {
+		rep, terr := a.executeAutoTick(runCtx, opts)
+		if terr != nil {
+			if runCtx.Err() != nil {
+				return 0
+			}
+			if g.JSON {
+				_ = writeJSON(a.Stdout, map[string]any{"ok": false, "at": a.now(), "error": ScrubError(terr)})
+			} else {
+				_, _ = fmt.Fprintf(a.Stderr, "[%s] auto tick error: %s\n", a.now().Format(time.RFC3339), ScrubError(terr))
+			}
+		} else {
+			if g.JSON {
+				_ = writeJSON(a.Stdout, rep)
+			} else if !g.Quiet && (ticks == 0 || rep.SwitchedCount > 0 || !rep.OK || rep.KillSwitched) {
+				a.printAutoTickReport(g, rep)
+			}
+		}
+		ticks++
+		if *maxTicks > 0 && ticks >= *maxTicks {
+			return 0
+		}
+		select {
+		case <-runCtx.Done():
+			if !g.JSON && !g.Quiet {
+				_, _ = fmt.Fprintln(a.Stdout, "subhop auto run stopped")
+			}
+			return 0
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("auto status")
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
+	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	g.NoColor = *noColor
+	g.Color = *forceColor
+
+	settings := a.Settings
+	if a.Paths.ConfigFile != "" {
+		if loaded, err := config.LoadSettings(a.Paths.ConfigFile); err == nil {
+			settings = loaded
+		}
+	}
+	svcCfg := a.serviceConfig(time.Duration(settings.AutoIntervalSec) * time.Second)
+	svcStatus, svcErr := autofailover.QueryService(ctx, svcCfg)
+	if svcErr != nil {
+		svcStatus.Detail = ScrubError(svcErr)
+	}
+
+	st := autofailover.NewState()
+	if a.Paths.AutoState != "" {
+		if loaded, err := autofailover.LoadState(a.Paths.AutoState); err == nil {
+			st = loaded
+		}
+	}
+
+	// Read-only cache-backed preview (zero network calls, instant status).
+	var previews []autofailover.Decision
+	if a.Vault != nil {
+		if reg, err := a.Vault.LoadRegistry(); err == nil {
+			opts := a.defaultAutoTickOptions(settings)
+			if ps, perr := a.resolveAutoProviders(reg, opts.Providers); perr == nil && len(ps) > 0 {
+				slots, liveByProv, _ := a.buildSlotsWithOptions(ctx, reg, ps, true, quotaFetchOptions{
+					AutoFetch:    false,
+					ForceRefresh: false,
+					ShowProgress: false,
+				})
+				now := a.now()
+				pol := autofailover.Policy{
+					Enabled:              settings.AutoFailover && !a.autoKillSwitched(),
+					Strategy:             opts.Strategy,
+					Bucket:               opts.Bucket,
+					TriggerPct:           opts.TriggerPct,
+					MinPct:               opts.MinPct,
+					MinGainPct:           opts.MinGainPct,
+					Cooldown:             opts.Cooldown,
+					RateWindow:           autofailover.DefaultRateWindow,
+					MaxSwitchesPerWindow: opts.MaxPerHour,
+				}
+				for _, p := range ps {
+					accts := reg.AccountsForProvider(p.Name())
+					live := liveByProv[p.Name()]
+					activeID := ""
+					if live.Found && !live.Wiped && !live.KeyringFileDrift && live.MatchedID != "" {
+						activeID = live.MatchedID
+					}
+					quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
+					for _, s := range slots {
+						if s.Record.Provider == p.Name() && s.Quota != nil {
+							quotasByID[s.Record.ID] = *s.Quota
+						}
+					}
+					previews = append(previews, autofailover.Evaluate(now, p.Name(), accts, quotasByID, activeID, st.Providers[p.Name()], pol))
+				}
+			}
+		}
+	}
+
+	recent := st.History
+	if len(recent) > 5 {
+		recent = recent[len(recent)-5:]
+	}
+
+	killSwitched := a.autoKillSwitched()
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":            true,
+			"enabled":       settings.AutoFailover && !killSwitched,
+			"config_on":     settings.AutoFailover,
+			"kill_switched": killSwitched,
+			"policy": map[string]any{
+				"providers":            settings.AutoProviders,
+				"strategy":             string(a.autoStrategyFromSettings(settings)),
+				"bucket":               settings.AutoBucket,
+				"trigger_pct":          settings.AutoTriggerPct,
+				"min_pct":              settings.AutoMinPct,
+				"min_gain_pct":         settings.AutoMinGainPct,
+				"cooldown_sec":         settings.AutoCooldownSec,
+				"max_switches_per_hr":  settings.AutoMaxSwitchesPerHour,
+				"interval_sec":         settings.AutoIntervalSec,
+				"auto_failover_reload": settings.AutoFailoverReload,
+			},
+			"service":        svcStatus,
+			"providers":      previews,
+			"recent_history": recent,
+		})
+	}
+
+	pal := makePalette(a.useColor(g))
+	stateLabel := pal.amber + "disabled" + pal.reset
+	if killSwitched {
+		stateLabel = pal.red + "disabled (SUBHOP_AUTO_DISABLE=1)" + pal.reset
+	} else if settings.AutoFailover {
+		stateLabel = pal.green + "enabled" + pal.reset
+	}
+	provLabel := settings.AutoProviders
+	if provLabel == "" {
+		provLabel = "all multi-account providers"
+	}
+	svcLabel := fmt.Sprintf("%s (%s)", svcStatus.Manager, svcStatus.Detail)
+	if svcStatus.Installed && svcStatus.Active {
+		svcLabel = pal.green + svcLabel + pal.reset
+	} else if svcStatus.Installed {
+		svcLabel = pal.amber + svcLabel + pal.reset
+	}
+
+	_, _ = fmt.Fprintf(a.Stdout, "%sAUTO-FAILOVER%s\n", pal.bold, pal.reset)
+	_, _ = fmt.Fprintf(a.Stdout, "  Status:     %s\n", stateLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "  Service:    %s\n", svcLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "  Providers:  %s\n", provLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "  Strategy:   %s", a.autoStrategyFromSettings(settings))
+	if settings.AutoBucket != "" {
+		_, _ = fmt.Fprintf(a.Stdout, " (bucket=%s)", settings.AutoBucket)
+	}
+	_, _ = fmt.Fprintln(a.Stdout)
+	_, _ = fmt.Fprintf(a.Stdout, "  Thresholds: trigger<=%d%%, min>=%d%%, gain>=%d%%\n",
+		settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoMinGainPct)
+	_, _ = fmt.Fprintf(a.Stdout, "  Guards:     cooldown=%ds, max=%d/hr, interval=%ds, reload=%v\n",
+		settings.AutoCooldownSec, settings.AutoMaxSwitchesPerHour, settings.AutoIntervalSec, settings.AutoFailoverReload)
+
+	if len(previews) > 0 {
+		_, _ = fmt.Fprintln(a.Stdout)
+		_, _ = fmt.Fprintf(a.Stdout, "%sPROVIDERS%s\n", pal.bold, pal.reset)
+		for _, d := range previews {
+			pctStr := "?"
+			if d.ActivePct != nil {
+				pctStr = fmt.Sprintf("%.0f%%", *d.ActivePct)
+			}
+			activeStr := d.ActiveDesc
+			if activeStr == "" {
+				activeStr = "(none)"
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "  %-7s active=%-22s rem=%-4s action=%s (%s)\n",
+				d.Provider, activeStr, pctStr, d.Action, d.Reason)
+		}
+	}
+
+	if len(recent) > 0 {
+		_, _ = fmt.Fprintln(a.Stdout)
+		_, _ = fmt.Fprintf(a.Stdout, "%sRECENT SWITCHES%s\n", pal.bold, pal.reset)
+		for i := len(recent) - 1; i >= 0; i-- {
+			ev := recent[i]
+			_, _ = fmt.Fprintf(a.Stdout, "  %s  %-6s %s (%.0f%%) -> %s (%.0f%%)",
+				ev.At.Local().Format("2006-01-02 15:04:05"), ev.Provider, ev.FromDesc, ev.FromPct, ev.ToDesc, ev.ToPct)
+			if ev.Reloaded > 0 {
+				_, _ = fmt.Fprintf(a.Stdout, " [reloaded %d]", ev.Reloaded)
+			}
+			_, _ = fmt.Fprintln(a.Stdout)
+		}
+	}
+	return 0
+}
+
+func (a *App) cmdAutoToggle(ctx context.Context, g GlobalFlags, enable bool, args []string) int {
+	name := "auto off"
+	if enable {
+		name = "auto on"
+	}
+	fs := a.newFlagSet(name)
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	if fs.NArg() > 0 {
+		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+
+	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	stored, lerr := config.LoadSettingsStored(a.Paths.ConfigFile)
+	if lerr != nil {
+		_ = h.Unlock()
+		return a.fail(g, 1, lerr)
+	}
+	stored.AutoFailover = enable
+	serr := config.SaveSettings(a.Paths.ConfigFile, stored)
+	_ = h.Unlock()
+	if serr != nil {
+		return a.fail(g, 1, serr)
+	}
+	if reloaded, rerr := config.LoadSettings(a.Paths.ConfigFile); rerr == nil {
+		a.Settings = reloaded
+	} else {
+		a.Settings = stored.Normalize()
+	}
+
+	svcCfg := a.serviceConfig(time.Duration(stored.AutoIntervalSec) * time.Second)
+	var (
+		svcStatus autofailover.ServiceStatus
+		svcWarn   string
+	)
+	if enable {
+		svcStatus, err = autofailover.ResumeService(ctx, svcCfg)
+	} else {
+		svcStatus, err = autofailover.PauseService(ctx, svcCfg)
+	}
+	if err != nil {
+		svcWarn = ScrubError(err)
+	}
+
+	if g.JSON {
+		payload := map[string]any{
+			"ok":            true,
+			"auto_failover": enable,
+			"service":       svcStatus,
+		}
+		if svcWarn != "" {
+			payload["warning"] = svcWarn
+		}
+		return writeJSON(a.Stdout, payload)
+	}
+	if !g.Quiet {
+		verb := "disabled"
+		if enable {
+			verb = "enabled"
+		}
+		_, _ = fmt.Fprintf(a.Stdout, "Auto-failover %s\n", verb)
+		if svcStatus.Installed {
+			_, _ = fmt.Fprintf(a.Stdout, "Background service (%s): %s\n", svcStatus.Manager, svcStatus.Detail)
+		} else if enable {
+			_, _ = fmt.Fprintln(a.Stdout, "Tip: run 'subhop auto install' for a background timer, or 'subhop auto run' in the foreground.")
+		}
+	}
+	if svcWarn != "" {
+		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", svcWarn)
+	}
+	return 0
+}
+
+func (a *App) cmdAutoInstall(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("auto install")
+	defaults := a.defaultAutoTickOptions(a.Settings)
+	intervalFlag := fs.Duration("interval", time.Duration(a.Settings.AutoIntervalSec)*time.Second, "timer polling interval (min 15s)")
+	cf, vf := registerAutoPolicyFlags(fs, g, defaults, false)
+	vf["interval"] = true
+	if err := fs.Parse(reorderFlags(args, vf)); err != nil {
+		return 2
+	}
+	g.JSON = *cf.jsonOut
+	if fs.NArg() > 0 {
+		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+	if *intervalFlag < autofailover.MinInterval || *intervalFlag > time.Hour {
+		return a.fail(g, 2, fmt.Errorf("--interval must be between %s and 1h (got %s)", autofailover.MinInterval, *intervalFlag))
+	}
+	opts, err := a.buildAutoTickOptions(fs, cf, defaults)
+	if err != nil {
+		return a.fail(g, 2, err)
+	}
+
+	// Persist configured policy + enable auto_failover atomically so the timer reads config.json.
+	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	stored, lerr := config.LoadSettingsStored(a.Paths.ConfigFile)
+	if lerr != nil {
+		_ = h.Unlock()
+		return a.fail(g, 1, lerr)
+	}
+	stored.AutoFailover = true
+	if len(cf.providers) > 0 {
+		stored.AutoProviders = strings.Join(opts.Providers, ",")
+	}
+	if flagWasSet(fs, "strategy") {
+		stored.AutoStrategy = string(opts.Strategy)
+	}
+	if flagWasSet(fs, "bucket") {
+		stored.AutoBucket = opts.Bucket
+	}
+	if flagWasSet(fs, "trigger-pct") {
+		stored.AutoTriggerPct = int(opts.TriggerPct)
+	}
+	if flagWasSet(fs, "min-pct") {
+		stored.AutoMinPct = int(opts.MinPct)
+	}
+	if flagWasSet(fs, "min-gain-pct") {
+		stored.AutoMinGainPct = int(opts.MinGainPct)
+	}
+	if flagWasSet(fs, "cooldown") {
+		stored.AutoCooldownSec = int(opts.Cooldown.Seconds())
+	}
+	if flagWasSet(fs, "max-per-hour") {
+		stored.AutoMaxSwitchesPerHour = opts.MaxPerHour
+	}
+	if flagWasSet(fs, "reload") || *cf.noReload {
+		stored.AutoFailoverReload = opts.Reload
+	}
+	stored.AutoIntervalSec = int(intervalFlag.Seconds())
+	serr := config.SaveSettings(a.Paths.ConfigFile, stored)
+	_ = h.Unlock()
+	if serr != nil {
+		return a.fail(g, 1, serr)
+	}
+	a.Settings = stored.Normalize()
+
+	svcCfg := a.serviceConfig(*intervalFlag)
+	svcStatus, err := autofailover.InstallService(ctx, svcCfg)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":            true,
+			"auto_failover": true,
+			"service":       svcStatus,
+		})
+	}
+	if !g.Quiet {
+		_, _ = fmt.Fprintf(a.Stdout, "Installed and started %s auto-failover scheduler (interval=%ds)\n", svcStatus.Manager, svcStatus.IntervalSec)
+		for _, p := range svcStatus.UnitPaths {
+			_, _ = fmt.Fprintf(a.Stdout, "  unit: %s\n", p)
+		}
+	}
+	return 0
+}
+
+func (a *App) cmdAutoUninstall(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("auto uninstall")
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	if fs.NArg() > 0 {
+		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+
+	svcCfg := a.serviceConfig(time.Duration(a.Settings.AutoIntervalSec) * time.Second)
+	svcStatus, err := autofailover.UninstallService(ctx, svcCfg)
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+
+	h, lerr := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+	if lerr == nil {
+		if stored, rerr := config.LoadSettingsStored(a.Paths.ConfigFile); rerr == nil {
+			stored.AutoFailover = false
+			_ = config.SaveSettings(a.Paths.ConfigFile, stored)
+			a.Settings = stored.Normalize()
+		}
+		_ = h.Unlock()
+	}
+
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":            true,
+			"auto_failover": false,
+			"service":       svcStatus,
+		})
+	}
+	if !g.Quiet {
+		_, _ = fmt.Fprintf(a.Stdout, "Uninstalled %s auto-failover scheduler and disabled auto_failover\n", svcStatus.Manager)
+	}
+	return 0
+}
+
+func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
+	pal := makePalette(a.useColor(g))
+	prefix := ""
+	if rep.DryRun {
+		prefix = "[dry-run] "
+	}
+	if rep.Note != "" && len(rep.Providers) == 0 {
+		_, _ = fmt.Fprintf(a.Stdout, "%s%s\n", prefix, rep.Note)
+		return
+	}
+	for _, p := range rep.Providers {
+		d := p.Decision
+		switch {
+		case p.Error != "":
+			_, _ = fmt.Fprintf(a.Stderr, "%serror: %s: %s\n", prefix, p.Provider, p.Error)
+		case p.Switched:
+			_, _ = fmt.Fprintf(a.Stdout, "%s%sAuto-switched %s:%s %s (%.0f%%) -> %s (%.0f%%)\n",
+				prefix, pal.green, p.Provider, pal.reset, d.ActiveDesc, derefFloat(d.ActivePct), d.TargetDesc, derefFloat(d.TargetPct))
+			if p.Reload != nil && p.Reload.Report != nil {
+				_, _ = fmt.Fprintf(a.Stdout, "  reloaded %d %s pane(s) (%d skipped, %d failed)\n",
+					p.Reload.Report.Summary.Reloaded, p.Provider, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
+			} else if p.ReloadNote != "" {
+				_, _ = fmt.Fprintf(a.Stdout, "  %s\n", p.ReloadNote)
+			}
+		case d.ShouldSwitch && rep.DryRun:
+			_, _ = fmt.Fprintf(a.Stdout, "%s%swould switch %s:%s %s (%.0f%%) -> %s (%.0f%%)\n",
+				prefix, pal.cyan, p.Provider, pal.reset, d.ActiveDesc, derefFloat(d.ActivePct), d.TargetDesc, derefFloat(d.TargetPct))
+		default:
+			_, _ = fmt.Fprintf(a.Stdout, "%s%s: %s (%s)\n", prefix, p.Provider, d.Action, d.Reason)
+		}
+	}
+	for _, w := range rep.Warnings {
+		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
+	}
+}
+
+func derefFloat(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func parseConfigIntRange(raw, name string, minVal, maxVal int) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("invalid %s %q (expected integer %d..%d)", name, raw, minVal, maxVal)
+	}
+	return n, nil
+}

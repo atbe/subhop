@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atbe/subhop/internal/autofailover"
 	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
@@ -39,6 +40,7 @@ type App struct {
 	ExecutablePath func() (string, error)
 	OpenMux        func(ctx context.Context, kind string) (mux.Multiplexer, error)
 	ReloadDefaults mux.ReloadOptions
+	ServiceRunner  autofailover.CmdRunner
 }
 
 // GlobalFlags captures cross-command output and formatting toggles.
@@ -168,6 +170,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 		return app.cmdUse(ctx, g, rest)
 	case "best":
 		return app.cmdBest(ctx, g, rest)
+	case "auto":
+		return app.cmdAuto(ctx, g, rest)
 	case "statusline":
 		return app.cmdStatusline(ctx, g, rest)
 	case "watch":
@@ -280,6 +284,7 @@ Account Commands:
   list, ls       List saved accounts across providers with quota and reset timers
   use, switch    Switch active account ([provider] <alias|email|id|->, --best, or interactive picker)
   best           Select and switch to the best healthy account (--all, --strategy, --bucket, --min-pct, --dry-run, --reload)
+  auto           Automatic limit detection and failover (status, tick, run, on, off, install, uninstall)
   statusline     0ms strictly cache-only status bar snippet (--format compact|short|json, --warn-pct, --max-age)
   watch          Persistent alt-screen live quota dashboard (Enter switch, b best, / filter, s sort, a alias, d disable, r refresh, R reload)
   add            Adopt the currently logged-in CLI account into the vault
@@ -319,6 +324,8 @@ Examples:
   subhop use claude work
   subhop use agy main --reload
   subhop best agy --strategy weekly-first --dry-run
+  subhop auto tick --dry-run
+  subhop auto install --interval 60s --provider agy
   subhop use agy --best --reload
   subhop statusline --format compact
   subhop watch
