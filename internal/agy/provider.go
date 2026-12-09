@@ -96,6 +96,46 @@ func (p *Provider) clock() time.Time {
 // Name returns the canonical provider name "agy".
 func (p *Provider) Name() string { return "agy" }
 
+// AgyPaths returns the resolved Antigravity live file paths.
+func (p *Provider) AgyPaths() AgyPaths { return p.agyPaths }
+
+// SetKeyring overrides the platform OS keyring implementation.
+func (p *Provider) SetKeyring(kr Keyring) { p.keyring = kr }
+
+// SetDesktopDetector overrides desktop/hub process detection.
+func (p *Provider) SetDesktopDetector(d DesktopDetector) { p.desktop = d }
+
+// SetClock overrides the clock used by Provider and its UsageCache.
+func (p *Provider) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	p.now = now
+	if p.cache != nil {
+		p.cache.SetClock(now)
+	}
+}
+
+// SetAgyBin overrides the local agy CLI binary path.
+func (p *Provider) SetAgyBin(bin string) { p.agyBin = bin }
+
+// SetQuotaEndpoint overrides remote quota API base URLs and HTTP client.
+func (p *Provider) SetQuotaEndpoint(baseURL string, client *http.Client) {
+	if baseURL != "" {
+		p.quota.dailyBase = baseURL
+		p.quota.prodBase = baseURL
+	}
+	if client != nil {
+		p.quota.baseClient = client
+	}
+}
+
+// SetStorageMode overrides the configured Antigravity credential storage mode.
+func (p *Provider) SetStorageMode(mode string) { p.settings.AgyStorageMode = mode }
+
+// UsageCache returns the provider's UsageCache handle.
+func (p *Provider) UsageCache() *provider.UsageCache { return p.cache }
+
 func (p *Provider) storageMode() string {
 	mode := strings.ToLower(strings.TrimSpace(p.settings.AgyStorageMode))
 	if env := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_AGY_STORAGE"))); env != "" {

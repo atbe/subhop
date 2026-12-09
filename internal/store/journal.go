@@ -95,6 +95,9 @@ func (v *Vault) CommitJournalFor(provider string) error {
 	if err != nil {
 		return err
 	}
+	if err := v.runBeforeCommitJournalHook(provider); err != nil {
+		return err
+	}
 	if err := v.root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

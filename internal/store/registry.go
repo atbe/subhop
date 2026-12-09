@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/atbe/subhop/internal/config"
@@ -179,11 +180,14 @@ func (r *Registry) Activate(provider, newActiveID string) uint64 {
 // Vault provides directory-anchored, encrypted, atomic storage for snapshots,
 // sidecars, backups, journals, and registry metadata.
 type Vault struct {
-	paths          config.Paths
-	settings       config.Settings
-	root           *os.Root
-	key            []byte
-	allowPlaintext bool
+	paths               config.Paths
+	settings            config.Settings
+	root                *os.Root
+	key                 []byte
+	allowPlaintext      bool
+	hookMu              sync.RWMutex
+	beforeSaveRegistry  func() error
+	beforeCommitJournal func(provider string) error
 }
 
 // OpenVault initializes the vault directories, anchors an os.Root handle on
@@ -233,6 +237,40 @@ func (v *Vault) Settings() config.Settings { return v.settings }
 
 // SetAllowPlaintext enables explicit migration mode for reading legacy plaintext snapshots.
 func (v *Vault) SetAllowPlaintext(allow bool) { v.allowPlaintext = allow }
+
+// SetBeforeSaveRegistryHook installs an optional hook invoked before registry.json is written.
+func (v *Vault) SetBeforeSaveRegistryHook(fn func() error) {
+	v.hookMu.Lock()
+	v.beforeSaveRegistry = fn
+	v.hookMu.Unlock()
+}
+
+// SetBeforeCommitJournalHook installs an optional hook invoked before a pending journal is deleted.
+func (v *Vault) SetBeforeCommitJournalHook(fn func(provider string) error) {
+	v.hookMu.Lock()
+	v.beforeCommitJournal = fn
+	v.hookMu.Unlock()
+}
+
+func (v *Vault) runBeforeSaveRegistryHook() error {
+	v.hookMu.RLock()
+	fn := v.beforeSaveRegistry
+	v.hookMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func (v *Vault) runBeforeCommitJournalHook(provider string) error {
+	v.hookMu.RLock()
+	fn := v.beforeCommitJournal
+	v.hookMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(provider)
+}
 
 // ValidateID checks that an account ID is safe for path construction.
 func (v *Vault) ValidateID(id string) error {
@@ -502,6 +540,9 @@ func (v *Vault) LoadRegistry() (*Registry, error) {
 func (v *Vault) SaveRegistry(reg *Registry) error {
 	if reg == nil {
 		return errors.New("cannot save nil registry")
+	}
+	if err := v.runBeforeSaveRegistryHook(); err != nil {
+		return err
 	}
 	if reg.SchemaVersion == 0 {
 		reg.SchemaVersion = CurrentRegistrySchema

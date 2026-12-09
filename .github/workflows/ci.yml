@@ -42,6 +42,10 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: go test -race -count=1 -cover -v ./...
+      - name: Chaos conformance suite (TLA+ trace-driven)
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -v ./internal/chaos/...
       - name: Cross-compile matrix and cross-OS vet/test compilation
         run: |
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
