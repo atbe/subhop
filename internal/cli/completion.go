@@ -204,7 +204,7 @@ _subhop_completions() {
       fi
       ;;
     reload)
-      COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-self --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-self --resume-exited --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
       ;;
     status|list|ls)
       COMPREPLY=( $(compgen -W "--provider --no-usage --json" -- "${cur}") )
@@ -461,7 +461,7 @@ _subhop() {
       _arguments '--provider[Provider (claude|agy|codex)]:provider:(claude agy codex)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
       ;;
     reload)
-      _arguments '--provider[Provider (agy|codex|claude)]:provider:(agy codex claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Also reload busy panes]' '--force[Also reload busy panes]' '--include-self[Include caller pane]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
+      _arguments '--provider[Provider (agy|codex|claude)]:provider:(agy codex claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Also reload busy panes]' '--force[Also reload busy panes]' '--include-self[Include caller pane]' '--resume-exited[Recover exited agy/codex panes]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
       ;;
     upgrade|update)
       _arguments '--check[Check without modifying binary]' '--version[Install specific tag]:tag:' '--json[Output JSON]'

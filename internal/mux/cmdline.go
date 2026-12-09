@@ -176,6 +176,117 @@ func PreserveAgyArgs(origArgv []string) (bin string, preserved []string) {
 	return bin, preserved
 }
 
+// ExtractArgvConversationID extracts the authoritative strict UUID conversation ID
+// from an interactive agy process argv (--conversation, --resume, -r), returning the
+// last valid UUID present before `--`.
+func ExtractArgvConversationID(origArgv []string) (string, bool) {
+	if len(origArgv) == 0 {
+		return "", false
+	}
+	effective := origArgv
+	if unwrapped, ok := unwrapAgyArgv(origArgv); ok {
+		effective = unwrapped
+	}
+	args := effective[1:]
+	var found string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if eqIdx := strings.IndexByte(arg, '='); eqIdx > 0 && strings.HasPrefix(arg, "-") {
+			flagName := arg[:eqIdx]
+			if isAgyConversationFlag(flagName) {
+				val := strings.TrimSpace(arg[eqIdx+1:])
+				if IsValidUUID(val) {
+					found = val
+				}
+			}
+			continue
+		}
+		if isAgyConversationFlag(arg) && i+1 < len(args) {
+			i++
+			val := strings.TrimSpace(args[i])
+			if IsValidUUID(val) {
+				found = val
+			}
+		}
+	}
+	if found == "" {
+		return "", false
+	}
+	return found, true
+}
+
+func isAgyConversationFlag(flag string) bool {
+	switch flag {
+	case "--conversation", "-conversation", "--resume", "-resume", "-r":
+		return true
+	default:
+		return false
+	}
+}
+
+var (
+	agyPersistSafeBoolFlags = map[string]bool{
+		"--dangerously-skip-permissions": true,
+		"--yolo":                         true,
+		"--worktree":                     true,
+		"--no-alt-screen":                true,
+		"--verbose":                      true,
+		"-v":                             true,
+	}
+	agyPersistSafeValueFlags = map[string]bool{
+		"--model":   true,
+		"-m":        true,
+		"--mode":    true,
+		"--effort":  true,
+		"--add-dir": true,
+		"--project": true,
+		"--agent":   true,
+		"--cd":      true,
+		"-C":        true,
+	}
+)
+
+// SanitizePersistedFlags filters startup flags down to a strict non-secret allowlist
+// before persisting recovery hints to disk (auto-state.json).
+func SanitizePersistedFlags(prov string, flags []string) []string {
+	if len(flags) == 0 {
+		return nil
+	}
+	if normalizeMuxProvider(prov) == "codex" {
+		_, preserved := PreserveCodexArgs(append([]string{"codex"}, flags...))
+		return preserved
+	}
+	var out []string
+	for i := 0; i < len(flags); i++ {
+		arg := sanitizeArgControlChars(strings.TrimSpace(flags[i]))
+		if arg == "" || arg == "--" {
+			break
+		}
+		if eqIdx := strings.IndexByte(arg, '='); eqIdx > 0 && strings.HasPrefix(arg, "-") {
+			flagName := arg[:eqIdx]
+			if agyPersistSafeValueFlags[flagName] {
+				out = append(out, arg)
+			}
+			continue
+		}
+		if agyPersistSafeBoolFlags[arg] {
+			out = append(out, arg)
+			continue
+		}
+		if agyPersistSafeValueFlags[arg] {
+			out = append(out, arg)
+			if i+1 < len(flags) {
+				i++
+				out = append(out, sanitizeArgControlChars(flags[i]))
+			}
+		}
+	}
+	return out
+}
+
 // BuildRelaunchCommand builds a POSIX-safe shell command preserving all non-resume flags
 // from origArgv and appending --conversation=<conversationID>.
 // conversationID MUST be a strict canonical UUID.
