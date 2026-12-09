@@ -212,6 +212,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 		return app.cmdConfig(ctx, g, rest)
 	case "completion":
 		return app.cmdCompletion(g, rest)
+	case "shell-init":
+		return app.cmdShellInit(g, rest)
 	case "__complete", "__complete-accounts":
 		return app.cmdDynamicComplete(rest)
 	case "upgrade", "update":
@@ -304,6 +306,7 @@ Vault & System Commands:
   rebuild        Reconstruct registry.json from authoritative vault snapshots
   config         Inspect, initialize, get, or set config.json (config get/set <key> [value], --init, --path, --json)
   completion     Generate dynamic shell completions (bash, zsh, fish)
+  shell-init     Emit eval-ready shell setup (completions, optional aliases & 0ms prompt helper)
   upgrade        Self-update subhop from GitHub Releases with SHA-256 verification (alias: update)
   verify         Verify the running binary SHA-256 against official GitHub Release checksums
   version        Print version, VCS metadata, and binary SHA-256 (--verbose, --json)
@@ -326,6 +329,7 @@ Examples:
   subhop export -o accounts.subhop --passphrase-file ~/.secret
   subhop doctor --json
   subhop completion zsh
+  eval "$(subhop shell-init zsh --with-aliases --with-prompt)"
 `, ver)
 }
 

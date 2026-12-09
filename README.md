@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-    <img alt="subhop: live-quota, crash-safe account switching for Claude Code and Antigravity" src="docs/assets/banner-dark.svg" width="840" />
+    <img alt="subhop: live-quota, crash-safe account switching for Claude Code, Antigravity, and Codex" src="docs/assets/banner-dark.svg" width="840" />
   </picture>
 </p>
 
@@ -15,11 +15,11 @@
 
 <p align="center">
   <strong>Hop between Claude Code, Antigravity, and OpenAI Codex accounts in one keypress.</strong><br/>
-  Live remaining-quota bars, exact local reset times, TLA+ verified crash recovery, and zero Go dependencies.
+  Live remaining-quota bars, burn-rate pace cues, 0ms prompt statusline, TLA+ verified crash recovery, and zero Go dependencies.
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" width="840" alt="Interactive subhop terminal demo showing live quota bars, provider tabs, and instant atomic account switching" />
+  <img src="docs/assets/demo.gif" width="840" alt="Interactive subhop terminal demo showing 3-provider live quota bars, fuzzy filter, live pane badges, and instant atomic switching" />
 </p>
 
 ---
@@ -27,55 +27,65 @@
 ## Install
 
 ```sh
-# macOS / Linux (SHA-256 verified release binary)
+# Homebrew (macOS / Linux)
+brew install atbe/tap/subhop
+
+# SHA-256 verified release binary (macOS / Linux)
 curl -fsSL https://raw.githubusercontent.com/atbe/subhop/main/install.sh | sh
+
+# Or Go 1.24+
+go install github.com/atbe/subhop@latest
 ```
 
-Or install via Homebrew or Go 1.24+:
+Wire completions, short aliases (`shb`, `shw`, `shs`), and the 0ms cache-only prompt helper in one line:
 
 ```sh
-brew install atbe/tap/subhop
-# or
-go install github.com/atbe/subhop@latest
+eval "$(subhop shell-init zsh)"                               # completions only
+eval "$(subhop shell-init zsh --with-aliases --with-prompt)"  # + shb/shw/shs + _subhop_statusline
+eval "$(subhop shell-init bash --with-aliases --with-prompt)" # Bash
+subhop shell-init fish --with-aliases --with-prompt | source  # Fish
 ```
 
 Every tagged release publishes SHA-256 checksums, an SPDX 2.3 SBOM, and GitHub SLSA build provenance attestations (`gh attestation verify subhop_<ver>_<os>_<arch>.tar.gz --repo atbe/subhop`).
 
 ---
 
-## Start in 15 seconds
+## Quickstart
 
 ```sh
-# 1. Adopt your active Claude Code and Antigravity logins, warm live quotas, and run doctor
+# 1. Adopt active Claude Code, Antigravity, and Codex logins, warm quotas, and audit health
 subhop init
+subhop doctor --fix
 
-# 2. Open the interactive switcher (arrow keys, Tab filter, r refresh, Enter switch)
+# 2. Open the interactive 3-provider TUI (arrows, / filter, s sort, b best, Enter switch)
 subhop
 
-# 3. Or hop directly by alias, email, ID, or "-" (toggle previous)
-subhop use claude personal
-subhop use agy main --reload
-subhop use claude -
+# 3. Switch to the healthiest account in one command (or across every multi-account provider)
+subhop best
+subhop best --all --dry-run
+subhop best agy --strategy priority-weekly-first --reload
 
-# 4. Auto-rotate to the highest-headroom account when a bucket runs low
-subhop rotate --provider agy --family gemini --dry-run
-
-# 5. Run isolated sessions in parallel (Claude CLAUDE_CONFIG_DIR or Agy anti-clobber profile + handoff)
+# 4. Run an isolated parallel session directly on the best healthy slot
+subhop run agy --best -- --help
 subhop run claude work -- -p "Review this diff"
-subhop run agy -- --help
 
-# 6. Log in to a new account and activate it immediately via commit-barrier switch
-subhop login --provider claude --alias personal --activate
+# 5. Monitor live quotas and panes in alt-screen, or embed a 0ms cache-only statusline
+subhop watch
+subhop statusline --format compact
+
+# 6. Reload running agy/codex multiplexer panes (rex/tmux) with conversation-ID preservation
+subhop reload --session work --dry-run
 ```
 
 Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
-- `↑` / `↓` (or `j` / `k`) moves between accounts
-- `Tab` (or `←` / `→`) filters `All` / `Claude` / `Antigravity` (plus any additional configured provider)
-- `r` refreshes live quotas asynchronously in place (strictly honoring active HTTP 429 backoffs)
-- `R` reloads idle/stalled `rex`/`tmux` panes inline while showing live session badges in the footer
-- `b` (in `subhop watch`) switches the active provider to its `--best` healthy account in place
-- `1`-`9` jumps straight to a slot
-- `Enter` switches atomically (and for Antigravity, offers to reload idle/stalled `rex`/`tmux` panes inline, or reloads automatically with `auto_reload: true` / `SUBHOP_AUTO_RELOAD=1`), `q` / `Esc` exits cleanly
+- `↑` / `↓` (`j` / `k`): move selection
+- `/` : live fuzzy filter by alias, email, provider, or plan (`Esc` clears filter first)
+- `s` : cycle sort order (`default` -> `headroom` -> `reset`)
+- `b` : switch the active tab/provider to its `--best` healthy account
+- `a` / `d` : set an alias or toggle `disabled` inline without leaving the TUI
+- `r` : refresh live quotas asynchronously (strictly honoring active HTTP 429 backoffs)
+- `R` : reload idle/stalled `rex`/`tmux` panes inline while showing live session badges in the footer
+- `Tab` (`←` / `→`): filter `All` / `Claude` / `Antigravity` / `Codex`; `1`-`9` jumps to a slot; `Enter` switches; `q` / `Esc` exits
 
 ---
 
@@ -85,22 +95,20 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 
 `subhop` treats account switching like a crash-recoverable transaction:
 - **Lock-ordered atomic swaps**: Cooperates with Claude Code's native `proper-lockfile` lock triad, classifies outgoing credentials before saving (never overwriting a healthy backup with a wiped or foreign session), writes via `temp + fsync + rename`, and journals every live surface for automatic rollback.
-- **Live quota across both providers**: Reports **% remaining** uniformly (inverting Claude's `% used` at the boundary), shows both **Gemini** and **Claude/GPT (3p)** `5h` + `7d` buckets for Antigravity and `5h` + `7d` + model-scoped buckets for Claude, and prints both relative countdowns and exact local reset timestamps (`resets in 2h 41m (Dec 8 18:10 PST)`).
+- **Unified 3-provider quotas & pace**: Reports **% remaining** uniformly across Claude Code, Antigravity (Gemini + Claude/GPT `5h`/`7d`), and OpenAI Codex (`5h`/`7d`), with exact local reset times (`resets in 2h 41m (Dec 8 18:10 PST)`) and burn-rate pace cues (`fast ~1h40m left`, `surplus`).
 - **Single-use refresh protection**: Records a durable refresh intent before consuming a single-use grant and reconciles rollback generations (`max(backupGen, journalGen)`) so recovery never reinstalls a spent token.
-- **Zero-restart Claude hot-swap & anti-clobber Agy sessions**: Commits `.credentials.json` first and `~/.claude.json` second with strictly advancing mtime + `profileFetchedAt` so running `claude` sessions adopt the new account automatically on their next check. For `agy`, `subhop run agy` isolates each account in `<DataDir>/sessions/agy-profiles/<id>/` (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), preventing background token refreshes from clobbering another active account and supporting generation-aware `--follow-active` / `--resume` handoff.
-- **Encrypted vault, zero hardcoded secrets**: Encrypts snapshots at rest with `AES-256-GCM` (`subhop-enc:v1:`, `0700`/`0600`), anchors reads with Go 1.24 `os.Root` (`O_NOFOLLOW`), discovers Antigravity OAuth client metadata from your local `agy` binary at runtime, and isolates per-account HTTP/TLS transports.
+- **Zero-restart Claude hot-swap & isolated parallel runs**: Commits `.credentials.json` first and `~/.claude.json` second with advancing mtime + `profileFetchedAt` so running `claude` sessions adopt switches automatically. `subhop run` isolates `claude` (`CLAUDE_CONFIG_DIR`), `agy` (`<DataDir>/sessions/agy-profiles/<id>/`), and `codex` (`CODEX_HOME`), supporting `--best` slot selection and `--follow-active` handoff.
+- **Encrypted vault, zero hardcoded secrets**: Encrypts snapshots at rest with `AES-256-GCM` (`subhop-enc:v1:`, `0700`/`0600`), anchors reads with Go 1.24 `os.Root` (`O_NOFOLLOW`), discovers Antigravity OAuth client metadata from the local `agy` binary at runtime, and isolates per-account HTTP/TLS transports.
 
 ---
 
 ## Claude Account Safety
 
-`subhop` follows conservative OAuth and rate-limit hygiene for Claude Code accounts:
-
-- **Honest User-Agent**: Identifies itself transparently as `subhop/<version>` on `/api/oauth/usage`, `/v1/oauth/token`, `/api/oauth/profile`, and opt-in probes (never spoofing `claude-code/...`).
-- **Rate-limit & freshness discipline**: Enforces a 180s freshness floor with positive jitter, AIMD backoff with a 6m post-429 floor, and strict server `Retry-After` honoring that even `--refresh` / TUI `r` will never bypass during an active HTTP 429 backoff window.
-- **Staggered multi-account fetches**: Spaces consecutive Claude usage requests by 300ms so multi-account setups never burst `/api/oauth/usage` from one IP in the same millisecond.
-- **Single-use refresh tokens (never share across machines)**: Anthropic refresh tokens are single-use and rotate on refresh; cloning a Claude slot onto another machine revokes the original host. Authenticate each machine natively with `claude auth login` or `subhop login --provider claude`, and use `subhop export --provider agy` when syncing Antigravity accounts across machines. `subhop doctor` flags duplicate Claude refresh token lineage (`claude.duplicate_lineage`).
-- **Never run `/logout` to add another account**: Running `/logout` inside Claude Code revokes the active refresh token server-side. Use `subhop login --provider claude --alias <name>` to add additional accounts cleanly.
+- **Honest User-Agent**: Identifies as `subhop/<version>` on `/api/oauth/usage`, `/v1/oauth/token`, and `/api/oauth/profile` (never spoofing `claude-code/...`).
+- **Rate-limit & freshness discipline**: Enforces a 180s freshness floor with positive jitter, AIMD backoff with a 6m post-429 floor, and strict `Retry-After` honoring that even `--refresh` / TUI `r` will never bypass.
+- **Staggered multi-account fetches**: Spaces consecutive Claude usage requests by 300ms to avoid burst traffic.
+- **Single-use refresh tokens (never share across machines)**: Authenticate each machine natively with `claude auth login` or `subhop login --provider claude`, and use `subhop export --provider agy` when syncing Antigravity accounts across machines. `subhop doctor` flags duplicate Claude refresh token lineage (`claude.duplicate_lineage`).
+- **Never run `/logout` to add another account**: Running `/logout` revokes the active refresh token server-side. Use `subhop login --provider claude --alias <name>` instead.
 
 ---
 
@@ -108,25 +116,23 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 
 | Command | What it does |
 | --- | --- |
-| `subhop` | Interactive arrow-key TUI dashboard & switcher on TTY (prints help on non-TTY) |
-| `status` | Active accounts per provider with live quota bars and local reset timestamps (`--no-usage`, `--json`) |
+| `subhop` | Interactive arrow-key TUI switcher on TTY (prints help on non-TTY) |
+| `status` | Active accounts per provider with live quota bars, pace cues, and local reset times (`--no-usage`, `--json`) |
 | `whoami` (`current`, `active`) | Instant (<10ms, zero network) summary of live active account per provider (`--provider`, `--quota`, `--json`) |
-| `list` (`ls`) | Grouped account view across providers with live quota headroom (`--provider`, `--no-usage`, `--json`) |
+| `list` (`ls`) | Grouped account view across providers with quota headroom (`--provider`, `--no-usage`, `--json`) |
 | `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--best`, `--reload`, `--dry-run`, `--sync-desktop`) |
-| `best` | Rank and switch to the best healthy account (`--strategy most-headroom\|weekly-first\|5h-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`) |
-| `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--no-color`) |
-| `watch` | Persistent alt-screen live quota dashboard with inline switch, `b` best, `r` refresh, `R` reload, and live pane badges |
+| `best` | Rank and switch to the best healthy account (`--all`, `--strategy most-headroom\|weekly-first\|5h-first\|priority-weekly-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`) |
+| `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--max-age`, `--no-color`) |
+| `watch` | Persistent alt-screen live quota dashboard (`/`, `s`, `b`, `a`, `d`, `r`, `R`, live pane badges) |
 | `reload` | Reload live `agy` or `codex` panes in `rex`/`tmux` with conversation-ID & startup-flag preservation (`--provider`, `--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
-| `add` | Adopt the currently logged-in `claude`, `agy`, or `codex` account into the vault (`--provider`, `--alias`) |
-| `login` | Run isolated login for a new account (`--activate` commits & switches immediately) |
-| `usage` | Show normalized remaining % and local reset times (`--refresh` to bypass cache floor) |
-| `rotate` | Switch to the highest-headroom eligible account (`--provider`, `--family gemini\|3p`, `--dry-run`) |
-| `run` | Launch an isolated parallel `claude`, `agy`, or `codex` session (`--follow-active`, `--cross-account-resume`, `--resume <id>`) |
-| `alias` / `remove` (`rm`) | Manage aliases or remove saved vault slots (`--yes` required in non-TTY) |
-| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--provider claude\|agy\|codex`, `--passphrase-file` / `--passphrase-stdin` / env) |
+| `run` | Launch an isolated parallel `claude`, `agy`, or `codex` session (`--best`, `--follow-active`, `--cross-account-resume`, `--resume <id>`) |
+| `add` / `login` | Adopt the live CLI account or run an isolated login (`--provider`, `--alias`, `--activate`) |
+| `usage` / `rotate` | Inspect normalized remaining % (`--refresh`) or rotate via the shared ranking engine (`--family`, `--dry-run`) |
+| `alias` / `disable` / `enable` / `priority` / `remove` | Manage aliases, disable/enable accounts for auto-selection, set priority tiers (`0`-`1000`), or remove vault slots |
+| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--provider`, `--passphrase-file` / `--passphrase-stdin` / env) |
 | `backup` / `restore` / `rebuild` | Manage vault backups, reconstruct `registry.json`, or recover crash journals |
-| `init` / `doctor` / `config` | One-step onboarding, read-only health audit, and `config.json` inspection |
-| `completion` | Dynamic `bash`, `zsh`, and `fish` completions with live saved-account lookup |
+| `init` / `doctor` / `config` | One-step onboarding, health audit with `--fix [--dry-run]`, and `config get`/`set` |
+| `shell-init` / `completion` | One-liner shell setup (`eval "$(subhop shell-init zsh --with-aliases --with-prompt)"`) or raw completions (`bash`, `zsh`, `fish`) |
 | `upgrade` / `verify` / `version` | SHA-256 verified self-update (with Homebrew guard), binary verification, and build info |
 
 See [docs/cli.md](docs/cli.md) for every flag, environment variable, and troubleshooting guide.
@@ -141,11 +147,11 @@ Five critical state machines are modeled in TLA+ under [`specs/`](specs/) and ex
 - **[`KeyringFallbackAndRecovery.tla`](specs/KeyringFallbackAndRecovery.tla)**: OS keyring outage fallback, split-brain prevention, and non-wedging journal recovery across **3,930 generated / 996 distinct states** + 3 buggy counterexamples.
 - **[`ReloadHandoff.tla`](specs/ReloadHandoff.tla)**: `rex`/`tmux` pane reload safety, flag preservation, shell-injection rejection, and orphaned-pane prevention across **5,428 generated / 3,582 distinct states** + 4 buggy counterexamples.
 - **[`LiveTokenReconcile.tla`](specs/LiveTokenReconcile.tla)**: Single-use refresh-token live reconciliation and false-quarantine self-healing across **50 generated / 20 distinct states** + 2 buggy counterexamples.
-- **[`BestSelection.tla`](specs/BestSelection.tla)**: Strategy optimality, quarantined/exhausted/errored hard safety filters, and zero-churn `already_best` invariant across **3,710 generated / 2,414 distinct states** + 2 buggy counterexamples.
-- **15 Buggy counterexample configs total**: Each fails deterministically with exit 12, proving every invariant catches real races.
+- **[`BestSelection.tla`](specs/BestSelection.tla)**: Strategy optimality (including `priority-weekly-first`), quarantined/exhausted/errored hard safety filters, and zero-churn `already_best` invariant + buggy counterexamples.
 
 ```sh
 task check   # fmt, golangci-lint, vet, chaos conformance, race tests (>=70% cover), cross-compile, everystate TLA+
+task demo    # regenerate docs/assets/demo.gif against a synthetic 3-provider SUBHOP_HOME
 ```
 
 ---
