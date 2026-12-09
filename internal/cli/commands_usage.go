@@ -436,7 +436,7 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to rotate (claude|agy|codex)")
 	familyFlag := fs.String("family", "", "optional quota bucket family filter (gemini|3p|claude|fable|codex)")
 	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (alias for --family)")
-	strategyFlag := fs.String("strategy", string(rank.StrategyMostHeadroom), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
+	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	minRem := fs.Int("min-remaining", a.Settings.MinBackupQuota, "minimum remaining %% required on target account")
 	threshold := fs.Int("threshold", a.Settings.RotateThreshold, "rotate when active account is at or below this remaining %%")
 	force := fs.Bool("force", false, "rotate even if active account is above threshold")

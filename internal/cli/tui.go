@@ -602,6 +602,9 @@ func renderTUIFrame(
 		if planBadge != "" {
 			badges = append(badges, planBadge)
 		}
+		if s.Record.Priority > 0 {
+			badges = append(badges, fmt.Sprintf("%s[p%d]%s", p.cyan, s.Record.Priority, p.reset))
+		}
 		if s.Active {
 			badges = append(badges, p.green+"● active"+p.reset)
 		}
