@@ -924,4 +924,27 @@ func TestP1RegressionGuards(t *testing.T) {
 			t.Fatalf("normalized timeouts exceeded Timeout: exit=%s resume=%s", opts.ExitTimeout, opts.ResumeTimeout)
 		}
 	})
+
+	t.Run("antigravity_caskroom_basename_normalized_to_agy", func(t *testing.T) {
+		orig := []string{
+			"/home/linuxbrew/.linuxbrew/Caskroom/antigravity-cli/1.5.22,5241614164164608/antigravity",
+			"--dangerously-skip-permissions",
+			"--model", "gemini-4-neon-high",
+			"-c",
+		}
+		if !IsInteractiveAgyArgv(orig) {
+			t.Fatalf("expected antigravity Caskroom argv to be recognized as interactive agy")
+		}
+		got, flags, err := BuildRelaunchCommand(orig, sampleValidUUID)
+		if err != nil {
+			t.Fatalf("BuildRelaunchCommand: %v", err)
+		}
+		want := "agy --dangerously-skip-permissions --model gemini-4-neon-high --conversation=" + sampleValidUUID
+		if got != want {
+			t.Fatalf("relaunch = %q, want %q", got, want)
+		}
+		if len(flags) != 3 || flags[0] != "--dangerously-skip-permissions" {
+			t.Fatalf("unexpected preserved flags: %+v", flags)
+		}
+	})
 }

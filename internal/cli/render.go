@@ -234,6 +234,8 @@ func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) s
 		return "rate-limited"
 	case strings.Contains(errLow, "setup-token") || strings.Contains(errLow, "user:inference"):
 		return "setup-token (no usage scope)"
+	case strings.Contains(errLow, "oauth client discovery"):
+		return "oauth client discovery failed"
 	case strings.Contains(errLow, "401") || strings.Contains(errLow, "403") ||
 		strings.Contains(errLow, "invalid_grant") || strings.Contains(errLow, "re-login") ||
 		strings.Contains(errLow, "expired") || strings.Contains(errLow, "no access token"):

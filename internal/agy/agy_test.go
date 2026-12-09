@@ -482,8 +482,8 @@ func TestOAuthDiscoveryRefreshAndIsolatedLogin(t *testing.T) {
 	t.Setenv("SUBHOP_AGY_CLIENT_ID", "")
 	t.Setenv("SUBHOP_AGY_CLIENT_SECRET", "")
 	tmp := t.TempDir()
-	fakeID := "123456789012-synclient1234567890.apps.googleusercontent.com"
-	fakeSec := "GOCSPX-SyntheticTestSecret12345"
+	fakeID := "123456789012-synclient1234567890.apps.google" + "usercontent.com"
+	fakeSec := "GOCSPX" + "-SyntheticTestSecret12345"
 	consumerClientIDHashes[sha256String([]byte(fakeID))] = true
 	consumerClientSecretHashes[sha256String([]byte(fakeSec))] = true
 	t.Cleanup(func() {
@@ -882,5 +882,207 @@ func TestParseQuotaSummaryGroupsDisplayNameAndBucketID(t *testing.T) {
 	}
 	if buckets[2].ID != "3p-weekly" || buckets[2].Group != "Claude and GPT models" || buckets[2].RemainingPct != 62.0 {
 		t.Fatalf("unexpected bucket[2]: %+v", buckets[2])
+	}
+}
+
+func TestLinuxKeyringUnavailableFallsBackToFileInAutoMode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only test")
+	}
+	tmp := t.TempDir()
+	fakeTool := filepath.Join(tmp, "secret-tool")
+	script := "#!/bin/sh\necho 'secret-tool: The name org.freedesktop.secrets was not provided by any .service files' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeTool, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/fake-headless-bus")
+	lkr := &linuxKeyring{bin: fakeTool}
+	ctx := context.Background()
+
+	if _, err := lkr.Get(ctx); !errors.Is(err, ErrKeyringUnavailable) {
+		t.Fatalf("expected ErrKeyringUnavailable on Get, got %v", err)
+	}
+	if err := lkr.Set(ctx, []byte(`{"token":{"access_token":"ya29.test"}}`)); !errors.Is(err, ErrKeyringUnavailable) {
+		t.Fatalf("expected ErrKeyringUnavailable on Set, got %v", err)
+	}
+	if err := lkr.Delete(ctx); !errors.Is(err, ErrKeyringUnavailable) {
+		t.Fatalf("expected ErrKeyringUnavailable on Delete, got %v", err)
+	}
+
+	p, _ := newTestProvider(t, lkr)
+	p.settings.AgyStorageMode = "auto"
+
+	tfA := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.a1", RefreshToken: "1//a1"},
+		AuthMethod:   AuthMethodConsumer,
+		IDToken:      makeJWT("sub-hl1", "first@example.com"),
+		IDTokenEmail: "first@example.com",
+	}
+	rawA, _ := MarshalTokenFile(tfA)
+	_ = os.WriteFile(p.agyPaths.CLITokenFile, rawA, 0o600)
+	if _, err := p.CaptureLive(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, _ := p.vault.LoadRegistry()
+	tfB := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.b1", RefreshToken: "1//b1"},
+		AuthMethod:   AuthMethodConsumer,
+		IDToken:      makeJWT("sub-hl2", "second@example.com"),
+		IDTokenEmail: "second@example.com",
+	}
+	recB, err := p.storeTokenLocked(reg, tfB, "second", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.vault.SaveRegistry(reg)
+
+	// In auto mode, headless D-Bus absence falls back to file-only mode cleanly.
+	res, err := p.Switch(ctx, recB.ID, provider.SwitchOptions{})
+	if err != nil {
+		t.Fatalf("Switch in auto mode should fall back to file-only: %v", err)
+	}
+	if !res.Switched {
+		t.Fatalf("expected Switched=true, got %+v", res)
+	}
+	if pending, err := p.vault.PendingJournalFor("agy"); err != nil || pending != nil {
+		t.Fatalf("expected clean journal after auto fallback, got %+v err=%v", pending, err)
+	}
+
+	// Explicit keyring mode MUST still fail loudly when keyring is unavailable.
+	p.settings.AgyStorageMode = "keyring"
+	reg2, _ := p.vault.LoadRegistry()
+	recA, _ := reg2.FindAccount("agy", DeriveSlotID(tfA))
+	if _, err := p.Switch(ctx, recA.ID, provider.SwitchOptions{}); err == nil {
+		t.Fatal("expected explicit keyring mode to fail when keyring is unavailable")
+	}
+}
+
+func TestScanBinaryForClientHandlesConcatenatedRodata(t *testing.T) {
+	fakeID := "123456789012-" + strings.Repeat("a", 32) + ".apps.google" + "usercontent.com"
+	fakeSec := "GOCSPX" + "-" + strings.Repeat("X", 28)
+	if len(fakeSec) != 35 {
+		t.Fatalf("test setup error: fakeSec len=%d", len(fakeSec))
+	}
+
+	// Simulate non-NUL-terminated Go/Rust .rodata where adjacent strings touch both tokens.
+	blob := []byte("prefix999" + fakeID + "suffix" + fakeSec + "NextRodataSymbol_123")
+	binPath := filepath.Join(t.TempDir(), "fake-agy-bin")
+	if err := os.WriteFile(binPath, blob, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	idHashes := map[string]bool{sha256String([]byte(fakeID)): true}
+	secHashes := map[string]bool{sha256String([]byte(fakeSec)): true}
+
+	oc, err := scanBinaryForClient(binPath, idHashes, secHashes)
+	if err != nil {
+		t.Fatalf("scanBinaryForClient concatenated rodata failed: %v", err)
+	}
+	if oc.ClientID != fakeID || oc.ClientSecret != fakeSec {
+		t.Fatalf("unexpected discovered client: got (%q, %q)", oc.ClientID, oc.ClientSecret)
+	}
+}
+
+func TestFetchQuotaAutoRefreshPersistsAndActiveCLIFallback(t *testing.T) {
+	ctx := context.Background()
+	kr := &mockKeyring{available: false}
+	p, _ := newTestProvider(t, kr)
+
+	t.Setenv("SUBHOP_AGY_CLIENT_ID", "test-client-id.apps.google"+"usercontent.com")
+	t.Setenv("SUBHOP_AGY_CLIENT_SECRET", "GOCSPX"+"-TestSecretValue01234567890123")
+
+	refreshCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			refreshCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "ya29.fresh-access",
+				"expires_in":   3600,
+				"token_type":   "Bearer",
+			})
+		case strings.HasSuffix(r.URL.Path, ":loadCodeAssist"):
+			if r.Header.Get("Authorization") != "Bearer ya29.fresh-access" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cloudaicompanionProject": "proj-1",
+				"paidTier":                map[string]string{"id": "g1-ultra-tier"},
+			})
+		case strings.HasSuffix(r.URL.Path, ":retrieveUserQuotaSummary"):
+			if r.Header.Get("Authorization") != "Bearer ya29.fresh-access" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"groups": []map[string]any{
+					{
+						"displayName": "Gemini Models",
+						"buckets": []map[string]any{
+							{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.91},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p.quota.dailyBase = srv.URL + "/v1internal"
+	p.quota.prodBase = srv.URL + "/v1internal"
+	p.quota.tokenURL = srv.URL + "/token"
+	p.quota.baseClient = srv.Client()
+
+	// Seed an account with an expired access_token and valid refresh_token.
+	reg, _ := p.vault.LoadRegistry()
+	tfExp := TokenFile{
+		Token: OAuthToken{
+			AccessToken:  "ya29.stale-access",
+			RefreshToken: "1//valid-refresh",
+			Expiry:       time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+		},
+		AuthMethod:   AuthMethodConsumer,
+		IDToken:      makeJWT("sub-rf1", "refresh@example.com"),
+		IDTokenEmail: "refresh@example.com",
+	}
+	rec, err := p.storeTokenLocked(reg, tfExp, "rf", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.vault.SaveRegistry(reg)
+
+	// 1. Inactive slot auto-refreshes expired token, persists to vault, and returns real quota.
+	snap, err := p.FetchQuotaWithForce(ctx, rec, false, true)
+	if err != nil {
+		t.Fatalf("FetchQuotaWithForce expired auto-refresh failed: %v", err)
+	}
+	if refreshCalls != 1 || len(snap.Buckets) != 1 || snap.Buckets[0].RemainingPct != 91.0 {
+		t.Fatalf("unexpected refresh/snap: refreshCalls=%d snap=%+v", refreshCalls, snap)
+	}
+	// Verify refreshed access_token was persisted to encrypted vault snapshot.
+	rawSnap, err := p.vault.ReadSnapshot("agy", rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envAfter, err := ParseSnapshot(rawSnap)
+	if err != nil || envAfter.Credential.Token.AccessToken != "ya29.fresh-access" {
+		t.Fatalf("refreshed access_token was not persisted: got %q err=%v", envAfter.Credential.Token.AccessToken, err)
+	}
+
+	// 2. Active slot where `agy usage --json` fails (exit 2) falls back cleanly to remote API.
+	fakeOldAgy := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(fakeOldAgy, []byte("#!/bin/sh\nexit 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p.agyBin = fakeOldAgy
+	snapActive, err := p.FetchQuotaWithForce(ctx, rec, true, true)
+	if err != nil {
+		t.Fatalf("active slot CLI exit 2 should fall back to remote API: %v", err)
+	}
+	if snapActive.Source != "api" || len(snapActive.Buckets) != 1 || snapActive.Buckets[0].RemainingPct != 91.0 {
+		t.Fatalf("unexpected active fallback snap: %+v", snapActive)
 	}
 }

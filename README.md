@@ -94,6 +94,7 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | --- | --- |
 | `subhop` | Interactive arrow-key TUI dashboard & switcher on TTY (prints help on non-TTY) |
 | `status` | Active accounts per provider with live quota bars and local reset timestamps (`--no-usage`, `--json`) |
+| `whoami` (`current`, `active`) | Instant (<10ms, zero network) summary of live active account per provider (`--provider`, `--quota`, `--json`) |
 | `list` (`ls`) | Grouped account view across providers with live quota headroom (`--provider`, `--no-usage`, `--json`) |
 | `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--reload`, `--dry-run`, `--sync-desktop`) |
 | `reload` | Reload live `agy` panes in `rex`/`tmux` with exact conversation-ID & startup-flag preservation (`--dry-run`, `--session`, `--prompt`, `--no-prompt`) |

@@ -4,6 +4,14 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.2.1
+
+- Added `subhop whoami` (aliases: `current`, `active`) for an instant (<10ms, zero network by default) summary of live active accounts per provider with drift detection, `--provider`, `--quota`, `--json`, and shell completions.
+- Fixed Antigravity OAuth client runtime discovery on binaries with non-NUL-terminated `.rodata` string packing so expired `access_token`s silently refresh via Google OAuth, persist back to the vault snapshot atomically, retry once on `HTTP 401`, and never misreport discovery/network failures as `re-auth needed`.
+- Added automatic fallback from `agy usage --json` to the remote quota API with auto-refresh when the local `agy` binary lacks the `usage` subcommand or exits non-zero.
+- Fixed headless Linux `subhop use agy` when `secret-tool` is installed and `DBUS_SESSION_BUS_ADDRESS` is set without an active `org.freedesktop.secrets` service: now classifies as `ErrKeyringUnavailable` and falls back cleanly to file-only storage in `auto` mode.
+- Fixed `subhop reload` pane process detection to recognize `antigravity` / `antigravity.exe` basenames (e.g. Homebrew Caskroom installs) alongside `agy`, normalizing the relaunch command to `agy` while preserving all startup flags.
+
 ## v0.2.0
 
 - Added `subhop reload` and `subhop use --reload` (plus `switch --reload`) for automatic live `agy` session reload across `rex` and `tmux` (`--mux auto|rex|tmux`) using pure Go 1.24 stdlib.

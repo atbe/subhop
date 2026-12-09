@@ -74,7 +74,7 @@ func IsInteractiveAgyArgv(argv []string) bool {
 
 func isAgyExecutable(arg0 string) bool {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(arg0)))
-	return base == "agy" || base == "agy.exe"
+	return base == "agy" || base == "agy.exe" || base == "antigravity" || base == "antigravity.exe"
 }
 
 // PreserveAgyArgs extracts the executable and all non-resume, non-initial-prompt flags from origArgv.
@@ -84,7 +84,12 @@ func PreserveAgyArgs(origArgv []string) (bin string, preserved []string) {
 		return bin, nil
 	}
 	if cand := sanitizeArgControlChars(strings.TrimSpace(origArgv[0])); cand != "" && isAgyExecutable(cand) {
-		bin = cand
+		base := strings.ToLower(filepath.Base(cand))
+		if base == "antigravity" || base == "antigravity.exe" {
+			bin = "agy"
+		} else {
+			bin = cand
+		}
 	}
 
 	args := origArgv[1:]

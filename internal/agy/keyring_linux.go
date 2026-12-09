@@ -33,6 +33,29 @@ func (k *linuxKeyring) Available() bool {
 
 func (k *linuxKeyring) IsCompact() bool { return false }
 
+// isLinuxKeyringUnavailable reports whether secret-tool failed because no
+// D-Bus Secret Service daemon is reachable (common on headless Linux/SSH).
+func isLinuxKeyringUnavailable(stderr string) bool {
+	low := strings.ToLower(strings.TrimSpace(stderr))
+	if low == "" {
+		return false
+	}
+	markers := []string{
+		"org.freedesktop.secrets",
+		"not provided by any .service files",
+		"cannot autolaunch d-bus",
+		"failed to connect to socket",
+		"serviceunknown",
+		"dbus_session_bus_address",
+	}
+	for _, m := range markers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func (k *linuxKeyring) Get(ctx context.Context) ([]byte, error) {
 	if !k.Available() {
 		return nil, ErrKeyringUnavailable
@@ -44,8 +67,12 @@ func (k *linuxKeyring) Get(ctx context.Context) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if stdout.Len() == 0 && strings.TrimSpace(stderr.String()) == "" {
+		errMsg := strings.TrimSpace(stderr.String())
+		if stdout.Len() == 0 && errMsg == "" {
 			return nil, ErrKeyringNotFound
+		}
+		if isLinuxKeyringUnavailable(errMsg) {
+			return nil, fmt.Errorf("%w: %s", ErrKeyringUnavailable, errMsg)
 		}
 		return nil, fmt.Errorf("secret-tool lookup failed: %w", err)
 	}
@@ -70,6 +97,9 @@ func (k *linuxKeyring) Set(ctx context.Context, payload []byte) error {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := provider.RedactString(strings.TrimSpace(stderr.String()), string(payload))
+		if isLinuxKeyringUnavailable(msg) {
+			return fmt.Errorf("%w: %s", ErrKeyringUnavailable, msg)
+		}
 		if msg != "" {
 			return fmt.Errorf("secret-tool store failed: %s", msg)
 		}
@@ -85,7 +115,13 @@ func (k *linuxKeyring) Delete(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, k.bin, "clear", "service", KeyringService, "username", KeyringUser)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if isLinuxKeyringUnavailable(errMsg) {
+			return fmt.Errorf("%w: %s", ErrKeyringUnavailable, errMsg)
+		}
 		return fmt.Errorf("secret-tool clear failed: %w", err)
 	}
 	return nil

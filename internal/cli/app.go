@@ -142,6 +142,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 	switch cmd {
 	case "status":
 		return app.cmdStatus(ctx, g, rest)
+	case "whoami", "current", "active":
+		return app.cmdWhoami(ctx, g, rest)
 	case "list", "ls":
 		return app.cmdList(ctx, g, rest)
 	case "use", "switch":
@@ -242,6 +244,7 @@ Global Flags:
 
 Account Commands:
   status         Show active accounts, normalized quota headroom, and warnings
+  whoami         Instant summary of currently active live account per provider (aliases: current, active)
   list, ls       List saved accounts across providers with quota and reset timers
   use, switch    Switch active account ([provider] <alias|email|id|-> or interactive picker)
   add            Adopt the currently logged-in CLI account into the vault
@@ -271,6 +274,7 @@ Vault & System Commands:
 
 Examples:
   subhop init
+  subhop whoami
   subhop status
   subhop list --provider claude
   subhop use claude work

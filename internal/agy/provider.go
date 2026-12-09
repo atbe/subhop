@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -42,10 +44,30 @@ type Provider struct {
 	now      func() time.Time
 }
 
+func findAgyBinary(home string) string {
+	for _, name := range []string{"agy", "antigravity"} {
+		if bin, err := exec.LookPath(name); err == nil && bin != "" {
+			return bin
+		}
+	}
+	candidates := []string{
+		filepath.Join(home, ".local", "bin", "agy"),
+		"/home/linuxbrew/.linuxbrew/bin/agy",
+		"/opt/homebrew/bin/agy",
+		"/usr/local/bin/agy",
+	}
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	return ""
+}
+
 // New constructs an Antigravity Provider wired to vault and settings.
 func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Provider {
 	settings = settings.Normalize()
-	bin, _ := exec.LookPath("agy")
+	bin := findAgyBinary(paths.Home)
 	return &Provider{
 		paths:    paths,
 		agyPaths: ResolveAgyPaths(paths.Home, paths.DataDir),
@@ -531,6 +553,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 				BeforeFingerprint:        store.SHA256Hex(kraw),
 				ExpectedAfterFingerprint: store.SHA256Hex(keyringBytes),
 			})
+		} else if errors.Is(kerr, ErrKeyringUnavailable) && p.storageMode() == "auto" {
+			writeKeyring = false
+			res.Warnings = append(res.Warnings, "OS keyring unavailable; falling back to file-only storage")
 		} else {
 			surfaces = append(surfaces, store.SurfaceJournal{
 				Surface:                  "agy_keyring",
@@ -577,8 +602,15 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	// 1. Write OS keyring (when active) + readback verification.
 	if writeKeyring {
 		if err := p.keyring.Set(ctx, keyringBytes); err != nil {
-			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy keyring: %w", err))
+			if errors.Is(err, ErrKeyringUnavailable) && p.storageMode() == "auto" {
+				writeKeyring = false
+				res.Warnings = append(res.Warnings, "OS keyring unavailable; falling back to file-only storage")
+			} else {
+				return provider.SwitchResult{}, rollback(fmt.Errorf("write agy keyring: %w", err))
+			}
 		}
+	}
+	if writeKeyring {
 		readback, rerr := p.keyring.Get(ctx)
 		if rerr != nil {
 			return provider.SwitchResult{}, rollback(fmt.Errorf("verify agy keyring readback: %w", rerr))
@@ -728,7 +760,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
 				}
 			} else if !surf.Existed {
-				if err := p.keyring.Delete(ctx); err != nil && !errors.Is(err, ErrKeyringNotFound) {
+				if err := p.keyring.Delete(ctx); err != nil && !errors.Is(err, ErrKeyringNotFound) && !errors.Is(err, ErrKeyringUnavailable) {
 					restoreErrs = append(restoreErrs, fmt.Errorf("clear agy_keyring: %w", err))
 				}
 			}
@@ -832,33 +864,18 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 
 	if isActive && p.agyBin != "" {
 		snap, fetchErr = FetchActiveUsageCLI(ctx, p.agyBin, acct.ID, now)
-		if fetchErr == nil && snap.Plan == "" {
-			snap.Plan = acct.Plan
-		}
-	} else {
-		raw, rerr := p.vault.ReadSnapshot("agy", acct.ID)
-		if rerr != nil {
-			fetchErr = rerr
-		} else {
-			env, perr := ParseSnapshot(raw)
-			if perr != nil {
-				fetchErr = perr
-			} else {
-				tf := env.Credential
-				// Refresh expired access token in memory if needed.
-				if tf.IsExpired(now) && strings.TrimSpace(tf.Token.RefreshToken) != "" {
-					if oc, derr := DiscoverOAuthClient(p.agyBin, tf.CanonicalAuthMethod()); derr == nil {
-						client, cleanup := p.quota.newIsolatedClient()
-						refreshed, rfErr := RefreshAccessToken(ctx, client, p.quota.tokenURL, tf, oc)
-						cleanup()
-						if rfErr == nil {
-							tf = refreshed
-						}
-					}
-				}
-				snap, fetchErr = p.quota.FetchRemoteQuota(ctx, acct.ID, tf, now)
+		if fetchErr != nil {
+			// Fall back to remote API with silent access_token refresh (e.g. older agy CLI lacking `usage`).
+			if remoteSnap, remoteErr := p.fetchRemoteQuotaWithRefresh(ctx, acct.ID, now); remoteErr == nil {
+				snap = remoteSnap
+				fetchErr = nil
 			}
 		}
+	} else {
+		snap, fetchErr = p.fetchRemoteQuotaWithRefresh(ctx, acct.ID, now)
+	}
+	if fetchErr == nil && snap.Plan == "" {
+		snap.Plan = acct.Plan
 	}
 
 	if fetchErr != nil {
@@ -880,6 +897,88 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 
 	_ = p.cache.RecordSuccess(ctx, key, lease, snap, provider.DefaultAgyFreshness)
 	return snap, nil
+}
+
+func (p *Provider) fetchRemoteQuotaWithRefresh(ctx context.Context, accountID string, now time.Time) (provider.QuotaSnapshot, error) {
+	raw, err := p.vault.ReadSnapshot("agy", accountID)
+	if err != nil {
+		return provider.QuotaSnapshot{}, err
+	}
+	env, err := ParseSnapshot(raw)
+	if err != nil {
+		return provider.QuotaSnapshot{}, err
+	}
+	tf := env.Credential
+
+	refreshAndPersist := func(cur TokenFile) (TokenFile, error) {
+		if strings.TrimSpace(cur.Token.RefreshToken) == "" {
+			return TokenFile{}, errors.New("missing refresh_token (re-auth needed)")
+		}
+		oc, derr := DiscoverOAuthClient(p.agyBin, cur.CanonicalAuthMethod())
+		if derr != nil {
+			return TokenFile{}, derr
+		}
+		client, cleanup := p.quota.newIsolatedClient()
+		refreshed, rfErr := RefreshAccessToken(ctx, client, p.quota.tokenURL, cur, oc)
+		cleanup()
+		if rfErr != nil {
+			return TokenFile{}, rfErr
+		}
+		p.persistRefreshedSnapshot(ctx, accountID, env, refreshed)
+		return refreshed, nil
+	}
+
+	refreshedAlready := false
+	// IsExpired already applies a 60s skew buffer; adding 60s refreshes proactively within 2m of expiry.
+	if strings.TrimSpace(tf.Token.AccessToken) == "" || tf.IsExpired(now.Add(60*time.Second)) {
+		refreshed, rerr := refreshAndPersist(tf)
+		if rerr != nil {
+			return provider.QuotaSnapshot{}, rerr
+		}
+		tf = refreshed
+		refreshedAlready = true
+	}
+
+	snap, err := p.quota.FetchRemoteQuota(ctx, accountID, tf, now)
+	if err != nil && !refreshedAlready {
+		var httpErr *quotaHTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusUnauthorized {
+			refreshed, rerr := refreshAndPersist(tf)
+			if rerr != nil {
+				return provider.QuotaSnapshot{}, rerr
+			}
+			return p.quota.FetchRemoteQuota(ctx, accountID, refreshed, now)
+		}
+	}
+	return snap, err
+}
+
+// persistRefreshedSnapshot atomically stores a silently refreshed access_token
+// back to the slot's encrypted snapshot without touching live credentials or
+// clobbering a concurrent switch.
+func (p *Provider) persistRefreshedSnapshot(ctx context.Context, slotID string, origEnv SnapshotEnvelope, refreshed TokenFile) {
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer func() { _ = toolLock.Unlock() }()
+
+	curRaw, err := p.vault.ReadSnapshot("agy", slotID)
+	if err != nil {
+		return
+	}
+	curEnv, err := ParseSnapshot(curRaw)
+	if err != nil || curEnv.Generation != origEnv.Generation {
+		return
+	}
+	updated := curEnv
+	updated.Credential = refreshed
+	updated.CapturedAt = p.clock()
+	rawSnap, err := json.Marshal(updated)
+	if err != nil {
+		return
+	}
+	_ = p.vault.WriteSnapshot("agy", slotID, rawSnap)
 }
 
 // RebuildAccountFromSnapshot reconstructs an AccountRecord from an authoritative snapshot.

@@ -1165,3 +1165,36 @@ func TestRunAgyManagedRunnerLoginActivateAndHonestSwitchMessages(t *testing.T) {
 		t.Fatalf("login --activate --json failed: code=%d active=%s out=%q err=%q", code, managedAgy.live.MatchedID, out, errOut)
 	}
 }
+
+func TestWhoamiCommandAndAliases(t *testing.T) {
+	h := newHarness(t)
+
+	// 1. Default text output (zero network calls) shows both providers cleanly.
+	code, out, errOut := h.run("whoami")
+	if code != 0 {
+		t.Fatalf("whoami failed: code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, "claude") || !strings.Contains(out, "work@example.com") || !strings.Contains(out, "[max]") {
+		t.Fatalf("whoami missing claude row: %q", out)
+	}
+	if !strings.Contains(out, "agy") || !strings.Contains(out, "main@example.com") || !strings.Contains(out, "[consumer]") {
+		t.Fatalf("whoami missing agy row: %q", out)
+	}
+
+	// 2. Aliases `current` and `active` with --provider and --json.
+	code, out, errOut = h.run("current", "--provider", "agy", "--json")
+	if code != 0 || !strings.Contains(out, `"email": "main@example.com"`) || strings.Contains(out, `"claude"`) {
+		t.Fatalf("current --provider agy --json failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = h.run("active", "--provider", "claude", "--quota")
+	if code != 0 || !strings.Contains(out, "work@example.com") || !strings.Contains(out, "%") {
+		t.Fatalf("active --provider claude --quota failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 3. Drift detection & signed-out state reflect LIVE truth (not stale registry).
+	h.agy.live = provider.LiveIdentity{Found: false}
+	code, out, errOut = h.run("whoami", "--provider", "agy")
+	if code != 0 || !strings.Contains(out, "(not logged in)") || !strings.Contains(out, "(drifted from vault:") {
+		t.Fatalf("expected signed-out + drift warning, got code=%d out=%q err=%q", code, out, errOut)
+	}
+}

@@ -33,6 +33,18 @@ subhop status --no-usage --json
 
 Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
+### `subhop whoami` (`current`, `active`)
+
+Instant (<10ms, zero network calls by default) summary of the currently active live account for each provider, inspecting live credentials directly on disk/keyring and flagging any drift against `registry.json`.
+
+```sh
+subhop whoami
+subhop current --provider agy
+subhop active --quota --json
+```
+
+Flags: `--provider <claude|agy>`, `--quota`, `--json`, `--no-color`, `--color`.
+
 ### `subhop list` (`ls`)
 
 List all saved accounts with active marker (`*`), 1-based slot number, provider, alias, email/ID, plan/auth mode, 5h & weekly remaining %, reset countdowns, and account status (`ok`, `quarantined`, `disabled`, `stale`).
@@ -43,6 +55,18 @@ subhop ls --provider agy --json
 ```
 
 Flags: `--provider <claude|agy>`, `--no-usage`, `--json`, `--no-color`, `--color`.
+
+### `subhop whoami` (`current`, `active`)
+
+Instant (<10ms, zero network calls by default) summary of the currently active live account for each provider, inspecting live credentials directly on disk/keyring and flagging any drift against `registry.json`.
+
+```sh
+subhop whoami
+subhop current --provider agy
+subhop active --quota --json
+```
+
+Flags: `--provider <claude|agy>`, `--quota`, `--json`, `--no-color`, `--color`.
 
 ### `subhop use` (`switch`)
 

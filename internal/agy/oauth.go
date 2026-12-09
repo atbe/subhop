@@ -152,7 +152,7 @@ func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool)
 	defer func() { _ = f.Close() }()
 
 	const chunkSize = 1 << 20
-	const overlap = 128
+	const overlap = 256
 	buf := make([]byte, chunkSize+overlap)
 	var carry []byte
 	var foundID, foundSecret string
@@ -163,16 +163,16 @@ func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool)
 		window := buf[:len(carry)+n]
 		if foundID == "" {
 			for _, m := range reGoogleClientID.FindAll(window, -1) {
-				if idHashes[sha256String(m)] {
-					foundID = string(m)
+				if matched := matchClientIDHash(m, idHashes); matched != "" {
+					foundID = matched
 					break
 				}
 			}
 		}
 		if foundSecret == "" {
 			for _, m := range reGoogleClientSecret.FindAll(window, -1) {
-				if secretHashes[sha256String(m)] {
-					foundSecret = string(m)
+				if matched := matchClientSecretHash(m, secretHashes); matched != "" {
+					foundSecret = matched
 					break
 				}
 			}
@@ -198,6 +198,50 @@ func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool)
 func sha256String(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// matchClientIDHash checks m and digit-trimmed suffixes against idHashes so
+// non-NUL-terminated .rodata strings immediately preceding the client ID do not
+// alter the SHA-256 fingerprint.
+func matchClientIDHash(m []byte, idHashes map[string]bool) string {
+	if idHashes[sha256String(m)] {
+		return string(m)
+	}
+	dash := bytes.IndexByte(m, '-')
+	if dash <= 1 {
+		return ""
+	}
+	for i := 1; i < dash; i++ {
+		if idHashes[sha256String(m[i:])] {
+			return string(m[i:])
+		}
+	}
+	return ""
+}
+
+// matchClientSecretHash checks GOCSPX- prefixes of m against secretHashes so
+// non-NUL-terminated .rodata strings concatenated after the secret do not alter
+// the SHA-256 fingerprint.
+func matchClientSecretHash(m []byte, secretHashes map[string]bool) string {
+	const (
+		minSecretLen     = len("GOCSPX-") + 16
+		typicalSecretLen = len("GOCSPX-") + 28
+	)
+	if len(m) >= typicalSecretLen && secretHashes[sha256String(m[:typicalSecretLen])] {
+		return string(m[:typicalSecretLen])
+	}
+	if secretHashes[sha256String(m)] {
+		return string(m)
+	}
+	for l := minSecretLen; l < len(m); l++ {
+		if l == typicalSecretLen {
+			continue
+		}
+		if secretHashes[sha256String(m[:l])] {
+			return string(m[:l])
+		}
+	}
+	return ""
 }
 
 // RefreshAccessToken exchanges a refresh token for a fresh access token,

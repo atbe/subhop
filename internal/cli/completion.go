@@ -126,7 +126,7 @@ _subhop_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="status list ls use switch add login remove rm alias usage rotate run reload export import backup restore rebuild init doctor config completion upgrade update verify version help"
+  cmds="status whoami current active list ls use switch add login remove rm alias usage rotate run reload export import backup restore rebuild init doctor config completion upgrade update verify version help"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -163,11 +163,17 @@ _subhop_completions() {
         COMPREPLY=( $(compgen -W "${dyn}" -- "${cur}") )
       fi
       ;;
+    whoami|current|active)
+      _arguments '--provider[Provider (claude|agy)]:provider:(claude agy)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
+      ;;
     reload)
       COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-self --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
       ;;
     status|list|ls)
       COMPREPLY=( $(compgen -W "--provider --no-usage --json" -- "${cur}") )
+      ;;
+    whoami|current|active)
+      COMPREPLY=( $(compgen -W "--provider --quota --json" -- "${cur}") )
       ;;
     usage)
       COMPREPLY=( $(compgen -W "--provider --refresh --json" -- "${cur}") )
@@ -234,6 +240,9 @@ _subhop() {
   local -a commands
   commands=(
     'status:Show active accounts, quota headroom, and warnings'
+    'whoami:Instant summary of active live account per provider'
+    'current:Alias for whoami'
+    'active:Alias for whoami'
     'list:List saved accounts with quota and reset countdowns'
     'ls:Alias for list'
     'use:Switch active account (or interactive picker)'
@@ -275,6 +284,9 @@ _subhop() {
     completion)
       _values 'shell' bash zsh fish
       ;;
+    whoami|current|active)
+      _arguments '--provider[Provider (claude|agy)]:provider:(claude agy)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
+      ;;
     reload)
       _arguments '--provider[Provider (agy|claude)]:provider:(agy claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Also reload busy panes]' '--force[Also reload busy panes]' '--include-self[Include caller pane]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
       ;;
@@ -296,6 +308,7 @@ _subhop "$@"
 const fishCompletionScript = `# fish completion for subhop
 complete -c subhop -f
 complete -c subhop -n "__fish_use_subcommand" -a "status" -d "Show active accounts and quota headroom"
+complete -c subhop -n "__fish_use_subcommand" -a "whoami current active" -d "Instant summary of active live account per provider"
 complete -c subhop -n "__fish_use_subcommand" -a "list ls" -d "List saved accounts"
 complete -c subhop -n "__fish_use_subcommand" -a "use switch" -d "Switch active account"
 complete -c subhop -n "__fish_use_subcommand" -a "add" -d "Adopt live CLI account"
