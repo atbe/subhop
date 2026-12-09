@@ -52,6 +52,13 @@ tasks:
     cmds:
       - go test -race -count=1 -v ./...
 
+  test:chaos:
+    desc: Run TLA+ trace-driven chaos conformance tests with the race detector
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      - go test -race -count=1 -v ./internal/chaos/...
+
   cover:
     desc: Run tests with coverage report and check >=70% threshold
     env:
@@ -178,11 +185,12 @@ tasks:
       - rm -rf dist "{{.BIN_NAME}}" /tmp/subhop.cover /tmp/subhop-linux-amd64 /tmp/subhop-linux-arm64 /tmp/subhop-darwin-amd64 /tmp/subhop-darwin-arm64
 
   check:
-    desc: Full local verification gate (fmt, lint, vet, race tests, cover, cross-compile, TLA+ model)
+    desc: Full local verification gate (fmt, lint, vet, race tests, chaos, cover, cross-compile, TLA+ model)
     cmds:
       - task: fmt-check
       - task: lint
       - task: vet
+      - task: test:chaos
       - task: cover
       - task: cross
       - task: model

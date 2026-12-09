@@ -5,12 +5,15 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.checksums.outputs.version }}
       darwin_arm64_sha: ${{ steps.checksums.outputs.darwin_arm64_sha }}
@@ -28,7 +31,7 @@ jobs:
         run: |
           go vet ./...
           go test -race ./...
-      - name: Build release tarballs and checksums
+      - name: Build release tarballs, checksums, and SPDX SBOM
         id: checksums
         run: |
           VERSION="${GITHUB_REF_NAME}"
@@ -47,6 +50,14 @@ jobs:
             rm -rf "$stage"
           done
           (cd dist && sha256sum subhop_*.tar.gz > checksums.txt)
+          ./packaging/sbom/generate-spdx.sh \
+            --version "${VERSION}" \
+            --checksums dist/checksums.txt \
+            --output "dist/subhop_${VERSION}.spdx.json"
+          ./packaging/homebrew/render-formula.sh \
+            --version "${VERSION}" \
+            --checksums dist/checksums.txt \
+            --output dist/subhop.rb
           cat dist/checksums.txt
           {
             echo "version=${VERSION}"
@@ -55,6 +66,17 @@ jobs:
             echo "linux_arm64_sha=$(awk '/linux_arm64\.tar\.gz$/ {print $1}' dist/checksums.txt)"
             echo "linux_amd64_sha=$(awk '/linux_amd64\.tar\.gz$/ {print $1}' dist/checksums.txt)"
           } >> "$GITHUB_OUTPUT"
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/subhop_*.tar.gz
+            dist/checksums.txt
+      - name: Attest SPDX SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: dist/subhop_*.tar.gz
+          sbom-path: dist/subhop_${{ steps.checksums.outputs.version }}.spdx.json
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -62,6 +84,7 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             dist/subhop_*.tar.gz \
             dist/checksums.txt \
+            "dist/subhop_${GITHUB_REF_NAME}.spdx.json" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes
 

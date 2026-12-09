@@ -101,6 +101,62 @@ func (p *Provider) SetVersion(ver string) {
 	p.userAgent = "subhop/" + v
 }
 
+// SetHTTPClient overrides the HTTP client used for Claude OAuth and usage APIs.
+func (p *Provider) SetHTTPClient(client *http.Client) {
+	if client != nil {
+		p.httpClient = client
+	}
+}
+
+// SetEndpoints overrides non-empty OAuth/usage/profile/messages endpoint URLs.
+func (p *Provider) SetEndpoints(tokenURL, usageURL, profileURL, messagesURL string) {
+	if tokenURL != "" {
+		p.tokenURL = tokenURL
+	}
+	if usageURL != "" {
+		p.usageURL = usageURL
+	}
+	if profileURL != "" {
+		p.profileURL = profileURL
+	}
+	if messagesURL != "" {
+		p.messagesURL = messagesURL
+	}
+}
+
+// SetClock overrides the clock used by Provider and its UsageCache.
+func (p *Provider) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	p.now = now
+	if p.usageCache != nil {
+		p.usageCache.SetClock(now)
+	}
+}
+
+// SetKeychain overrides the platform keychain implementation.
+func (p *Provider) SetKeychain(kc Keychain) { p.keychain = kc }
+
+// SetWriteFileAtomic overrides atomic file writes for fault-injection testing.
+func (p *Provider) SetWriteFileAtomic(fn func(string, []byte, os.FileMode) error) {
+	if fn == nil {
+		p.writeFileAtomic = store.WriteFileAtomic
+		return
+	}
+	p.writeFileAtomic = fn
+}
+
+// SetAfterRefreshPOST installs an optional hook invoked immediately after a
+// token refresh POST succeeds and before the rotated token is persisted.
+func (p *Provider) SetAfterRefreshPOST(fn func() error) { p.afterRefreshPOST = fn }
+
+// SetClaudeBin overrides the claude CLI binary path.
+func (p *Provider) SetClaudeBin(bin string) { p.claudeBin = bin }
+
+// UsageCache returns the provider's UsageCache handle.
+func (p *Provider) UsageCache() *provider.UsageCache { return p.usageCache }
+
 func (p *Provider) userAgentHeader() string {
 	if p != nil && strings.TrimSpace(p.userAgent) != "" {
 		return p.userAgent

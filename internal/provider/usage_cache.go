@@ -70,6 +70,15 @@ func NewUsageCache(cachePath, lockPath string) *UsageCache {
 	}
 }
 
+// SetClock overrides the clock used for freshness, lease, and backoff calculations.
+func (c *UsageCache) SetClock(now func() time.Time) {
+	if now == nil {
+		c.now = time.Now
+		return
+	}
+	c.now = now
+}
+
 func (c *UsageCache) clock() time.Time {
 	if c != nil && c.now != nil {
 		return c.now().UTC()

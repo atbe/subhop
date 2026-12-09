@@ -39,6 +39,8 @@ brew install atbe/tap/subhop
 go install github.com/atbe/subhop@latest
 ```
 
+Every tagged release publishes SHA-256 checksums, an SPDX 2.3 SBOM, and GitHub SLSA build provenance attestations (`gh attestation verify subhop_<ver>_<os>_<arch>.tar.gz --repo atbe/subhop`).
+
 ---
 
 ## Start in 15 seconds
