@@ -50,6 +50,7 @@ func makePalette(color bool) palette {
 
 var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}`),
+	regexp.MustCompile(`sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}`),
 	regexp.MustCompile(`ya29\.[A-Za-z0-9._-]{8,}`),
 	regexp.MustCompile(`1//[A-Za-z0-9._-]{8,}`),
 	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}`),
@@ -123,7 +124,7 @@ func RenderProviderTag(prov string, p palette) string {
 	case "agy":
 		return p.cyan + p.bold + "agy" + p.reset
 	case "codex":
-		return p.blue + p.bold + "codex" + p.reset
+		return p.green + p.bold + "codex" + p.reset
 	default:
 		return p.bold + name + p.reset
 	}
@@ -236,6 +237,8 @@ func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) s
 		return "rate-limited"
 	case strings.Contains(errLow, "setup-token") || strings.Contains(errLow, "user:inference"):
 		return "setup-token (no usage scope)"
+	case strings.Contains(errLow, "api-key accounts"):
+		return "api-key (no chatgpt quota)"
 	case strings.Contains(errLow, "oauth client discovery"):
 		return "oauth client discovery failed"
 	case strings.Contains(errLow, "401") || strings.Contains(errLow, "403") ||
@@ -250,6 +253,8 @@ func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) s
 		return "offline"
 	case strings.Contains(errLow, "agy binary not found"):
 		return "agy CLI not found"
+	case strings.Contains(errLow, "codex binary not found"):
+		return "codex CLI not found"
 	case strings.Contains(errLow, "deferred by cache lease"):
 		if backoffUntil != nil && now.Before(*backoffUntil) {
 			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(backoffUntil, now))
@@ -398,7 +403,11 @@ func groupQuotaBuckets(prov string, buckets []provider.Bucket) []quotaGroupRow {
 	for _, b := range buckets {
 		lbl := strings.TrimSpace(b.Group)
 		if lbl == "" {
-			lbl = "Claude"
+			if strings.EqualFold(prov, "codex") {
+				lbl = "Codex"
+			} else {
+				lbl = "Claude"
+			}
 		}
 		addToGroup(strings.ToLower(lbl), lbl, b)
 	}

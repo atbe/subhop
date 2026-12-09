@@ -66,6 +66,7 @@ var defaultTUIFilters = []tuiFilter{
 	{key: "", label: "All"},
 	{key: "claude", label: "Claude"},
 	{key: "agy", label: "Antigravity"},
+	{key: "codex", label: "Codex"},
 }
 
 func providerDisplayLabel(prov string) string {
@@ -91,6 +92,7 @@ func buildTUIFilters(providerNames []string, slots []provider.Slot) []tuiFilter 
 		"":       true,
 		"claude": true,
 		"agy":    true,
+		"codex":  true,
 	}
 	add := func(name string) {
 		k := strings.ToLower(strings.TrimSpace(name))

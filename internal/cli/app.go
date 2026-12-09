@@ -235,7 +235,7 @@ func printHelp(w io.Writer, build config.BuildInfo) {
 	if ver == "" {
 		ver = "dev"
 	}
-	_, _ = fmt.Fprintf(w, `subhop (%s) - unified, crash-safe account switcher for Claude Code and Antigravity CLIs
+	_, _ = fmt.Fprintf(w, `subhop (%s) - unified, crash-safe account switcher for Claude Code, Antigravity, and Codex CLIs
 
 Usage:
   subhop [global-flags] <command> [flags]
@@ -260,8 +260,8 @@ Account Commands:
   login          Run an isolated login flow for a new account
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
   alias          Set or update a short alias for a saved account
-  run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR or Agy anti-clobber profile)
-  reload         Reload live agy multiplexer panes (rex/tmux) with exact conversation & flag preservation
+  run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR, Codex CODEX_HOME, or Agy profile)
+  reload         Reload live agy/codex multiplexer panes (rex/tmux) with exact session & flag preservation
 
 Quota & Rotation Commands:
   usage          Show normalized remaining %% and reset countdowns (--refresh for live fetch)

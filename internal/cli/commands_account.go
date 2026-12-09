@@ -51,7 +51,7 @@ func (a *App) newFlagSet(name string) *flag.FlagSet {
 
 func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("status")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
 	noUsage := fs.Bool("no-usage", false, "skip reading cached quota headroom")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -178,7 +178,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("list")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
 	noUsage := fs.Bool("no-usage", false, "skip reading cached quota headroom")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -374,28 +374,28 @@ func (a *App) executeSwitchWithReload(
 		return a.fail(g, 1, err)
 	}
 
-	// Honor persisted auto_reload setting on real agy switches when --reload wasn't explicitly set.
-	if reloadReq == nil && rec.Provider == "agy" && a.Settings.AutoReload && (res.Switched || opts.Force) && !opts.DryRun {
+	// Honor persisted auto_reload setting on real agy/codex switches when --reload wasn't explicitly set.
+	if reloadReq == nil && (rec.Provider == "agy" || rec.Provider == "codex") && a.Settings.AutoReload && (res.Switched || opts.Force) && !opts.DryRun {
 		reloadReq = &reloadRequest{
-			Provider: "agy",
+			Provider: rec.Provider,
 			MuxKind:  "auto",
 			Prompt:   mux.DefaultContinuationPrompt,
 		}
 	}
 
 	printedSwitch := false
-	// Interactive one-flow reload UX for agy switches in TUI/interactive `subhop use`:
-	// probe live idle/stalled agy panes and offer inline [Y/n] reload without a second command.
-	if reloadReq == nil && offerInteractiveReload && rec.Provider == "agy" && (res.Switched || opts.Force) &&
+	// Interactive one-flow reload UX for agy/codex switches in TUI/interactive `subhop use`:
+	// probe live idle/stalled panes and offer inline [Y/n] reload without a second command.
+	if reloadReq == nil && offerInteractiveReload && (rec.Provider == "agy" || rec.Provider == "codex") && (res.Switched || opts.Force) &&
 		!opts.DryRun && !g.JSON && !g.Quiet && a.IsTTY() {
-		if n := a.probeReloadableAgyPanes(ctx); n > 0 {
+		if n := a.probeReloadablePanes(ctx, rec.Provider); n > 0 {
 			a.printSwitchResultText(g, rec, res, opts, true)
 			printedSwitch = true
-			prompt := fmt.Sprintf("Reload %d idle/stalled agy session(s) now?", n)
+			prompt := fmt.Sprintf("Reload %d idle/stalled %s session(s) now?", n, rec.Provider)
 			ok, cerr := ConfirmDefaultYes(a.Stdin, a.Stdout, prompt, true)
 			if cerr == nil && ok {
 				reloadReq = &reloadRequest{
-					Provider: "agy",
+					Provider: rec.Provider,
 					MuxKind:  "auto",
 					Prompt:   mux.DefaultContinuationPrompt,
 				}
@@ -505,6 +505,8 @@ func (a *App) printSwitchAdoptionNote(prov string) {
 		_, _ = fmt.Fprintln(a.Stdout, "credentials committed (running claude sessions adopt automatically on next check)")
 	case "agy":
 		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; run 'subhop reload', pass '--reload', or use 'subhop run agy' for managed handoff)")
+	case "codex":
+		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new codex launches (already-running codex keeps its in-memory session; run 'subhop reload --provider codex', pass '--reload', or use 'subhop run codex' for isolated sessions)")
 	}
 }
 
@@ -696,7 +698,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("add")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to adopt live session from (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to adopt live session from (claude|agy|codex)")
 	aliasFlag := fs.String("alias", "", "short alias for the account")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"provider": true, "alias": true})); err != nil {
@@ -752,7 +754,7 @@ func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("login")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to log into (claude|agy)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to log into (claude|agy|codex)")
 	aliasFlag := fs.String("alias", "", "short alias for the account")
 	methodFlag := fs.String("method", "native", "login method (native|oauth)")
 	gcpFlag := fs.Bool("gcp", false, "agy: authenticate as GCP PayGo account")
@@ -824,7 +826,7 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdRemove(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("remove")
-	provFlag := fs.String("provider", "", "provider (claude|agy)")
+	provFlag := fs.String("provider", "", "provider (claude|agy|codex)")
 	yes := fs.Bool("yes", false, "skip confirmation prompt")
 	yesShort := fs.Bool("y", false, "skip confirmation prompt")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
@@ -905,7 +907,7 @@ func (a *App) cmdRemove(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdAlias(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("alias")
-	provFlag := fs.String("provider", "", "provider (claude|agy)")
+	provFlag := fs.String("provider", "", "provider (claude|agy|codex)")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"provider": true})); err != nil {
 		return 2
@@ -992,7 +994,7 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	fs := a.newFlagSet("run")
-	provFlag := fs.String("provider", "", "provider supporting isolated sessions (claude|agy)")
+	provFlag := fs.String("provider", "", "provider supporting isolated sessions (claude|agy|codex)")
 	shareHist := fs.Bool("share-history", a.Settings.ShareHistoryOnRun, "share Claude history and project dirs")
 	followActive := fs.Bool("follow-active", false, "follow active account switches on clean exit (default when account omitted on agy)")
 	crossAccountResume := fs.Bool("cross-account-resume", false, "explicit opt-in to pass --resume <id> across distinct accounts on handoff")

@@ -12,11 +12,15 @@ import (
 	"strings"
 )
 
-// inspectPaneProcess resolves the running interactive agy argv on macOS via ps (args only, never env),
-// detects subhop-managed sessions and confirmed non-agy foreground processes (such as Claude Code).
-func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, error) {
+// inspectPaneProcessForProvider resolves the running interactive provider argv on macOS via ps (args only, never env),
+// detects subhop-managed sessions and confirmed non-target foreground processes.
+func inspectPaneProcessForProvider(ctx context.Context, _ string, pane Pane, prov string) (ProcInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return ProcInfo{}, err
+	}
+	isTargetArgv := IsInteractiveAgyArgv
+	if normalizeMuxProvider(prov) == "codex" {
+		isTargetArgv = IsInteractiveCodexArgv
 	}
 
 	cmd := exec.CommandContext(ctx, "ps", "-ww", "-eo", "pid=,ppid=,tty=,args=")
@@ -60,10 +64,10 @@ func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, err
 	// Fast path when multiplexer reported a concrete foreground PID.
 	if pane.ForegroundPID > 0 {
 		if r, ok := byPID[pane.ForegroundPID]; ok && len(r.argv) > 0 {
-			if IsInteractiveAgyArgv(r.argv) {
+			if isTargetArgv(r.argv) {
 				return ProcInfo{PID: r.pid, Argv: r.argv, ManagedByRun: isManagedParent(r.pid)}, nil
 			}
-			// Walk pane ancestors in case agy is currently running a tool subprocess.
+			// Walk pane ancestors in case the target CLI is currently running a tool subprocess.
 			cur := r.ppid
 			for depth := 0; depth < 16 && cur > 1; depth++ {
 				if pane.PID > 0 && cur == pane.PID {
@@ -73,7 +77,7 @@ func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, err
 				if !exists {
 					break
 				}
-				if IsInteractiveAgyArgv(anc.argv) {
+				if isTargetArgv(anc.argv) {
 					return ProcInfo{PID: anc.pid, Argv: anc.argv, ManagedByRun: isManagedParent(anc.pid)}, nil
 				}
 				if anc.ppid == cur {
@@ -111,7 +115,7 @@ func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, err
 		if !matchesPane {
 			continue
 		}
-		if IsInteractiveAgyArgv(r.argv) {
+		if isTargetArgv(r.argv) {
 			return ProcInfo{PID: r.pid, Argv: r.argv, ManagedByRun: isManagedParent(r.pid)}, nil
 		}
 		if r.pid != pane.PID && len(r.argv) > 0 {
@@ -207,6 +211,16 @@ func splitDarwinArgs(s string) []string {
 		"--mcp-config":       true,
 		"--system-prompt":    true,
 		"--append-sysprompt": true,
+		"--cd":               true,
+		"-C":                 true,
+		"--profile":          true,
+		"-p":                 true,
+		"--config":           true,
+		"-c":                 true,
+		"--sandbox":          true,
+		"-s":                 true,
+		"--ask-for-approval": true,
+		"-a":                 true,
 	}
 	out := make([]string, 0, len(tokens))
 	for i := 0; i < len(tokens); i++ {

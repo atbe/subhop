@@ -64,10 +64,10 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 			Skipped:  true,
 			Note:     "claude reloads credentials natively without restarting sessions",
 		}, nil
-	case "agy":
+	case "agy", "codex":
 		// Supported below.
 	default:
-		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy or claude)", prov)
+		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy, codex, or claude)", prov)
 	}
 
 	m, err := a.openMux(ctx, req.MuxKind)
@@ -76,6 +76,7 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	}
 
 	opts := a.ReloadDefaults
+	opts.Provider = prov
 	opts.Session = strings.TrimSpace(req.Session)
 	opts.PaneIDs = req.PaneIDs
 	opts.Force = req.Force
@@ -102,29 +103,32 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 		return reloadOutcome{}, err
 	}
 	return reloadOutcome{
-		Provider: "agy",
+		Provider: prov,
 		Report:   &rep,
 	}, nil
 }
 
 // PaneSummary captures a lightweight snapshot of live multiplexer panes for TUI badges.
 type PaneSummary struct {
-	Available  bool
-	MuxName    string
-	TotalAgy   int
-	Idle       int
-	Busy       int
-	Self       int
-	Reloadable int
+	Available       bool
+	MuxName         string
+	TotalAgy        int
+	Idle            int
+	Busy            int
+	Self            int
+	Reloadable      int
+	CodexTotal      int
+	CodexIdle       int
+	CodexBusy       int
+	CodexSelf       int
+	CodexReloadable int
 }
 
-// probePaneSummary performs a fast read-only dry-run discovery to summarize live
-// rex/tmux agy panes for non-blocking TUI header/footer badges.
-func (a *App) probePaneSummary(ctx context.Context) PaneSummary {
+func (a *App) probeProviderPaneSummary(ctx context.Context, prov string) PaneSummary {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out, err := a.executeReload(probeCtx, reloadRequest{
-		Provider: "agy",
+		Provider: prov,
 		MuxKind:  "auto",
 		DryRun:   true,
 	})
@@ -151,36 +155,72 @@ func (a *App) probePaneSummary(ctx context.Context) PaneSummary {
 	return sum
 }
 
-// FormatPaneBadge renders a concise live multiplexer pane badge (empty when no agy panes exist).
-func FormatPaneBadge(s PaneSummary, p palette) string {
-	if !s.Available || s.TotalAgy == 0 {
+// probePaneSummary performs a fast read-only dry-run discovery to summarize live
+// rex/tmux agy (and codex, when registered) panes for non-blocking TUI header/footer badges.
+func (a *App) probePaneSummary(ctx context.Context) PaneSummary {
+	sum := a.probeProviderPaneSummary(ctx, "agy")
+	if a.isProviderName("codex") {
+		cx := a.probeProviderPaneSummary(ctx, "codex")
+		if cx.Available {
+			sum.Available = true
+			if sum.MuxName == "" {
+				sum.MuxName = cx.MuxName
+			}
+			sum.CodexTotal = cx.TotalAgy
+			sum.CodexIdle = cx.Idle
+			sum.CodexBusy = cx.Busy
+			sum.CodexSelf = cx.Self
+			sum.CodexReloadable = cx.Reloadable
+		}
+	}
+	return sum
+}
+
+func formatProviderPaneSegment(prov string, total, idle, busy, self int) string {
+	if total <= 0 {
 		return ""
 	}
-	noun := "agy panes"
-	if s.TotalAgy == 1 {
-		noun = "agy pane"
+	noun := prov + " panes"
+	if total == 1 {
+		noun = prov + " pane"
 	}
 	var breakdown []string
-	if s.Idle > 0 {
-		breakdown = append(breakdown, fmt.Sprintf("%d idle", s.Idle))
+	if idle > 0 {
+		breakdown = append(breakdown, fmt.Sprintf("%d idle", idle))
 	}
-	if s.Busy > 0 {
-		breakdown = append(breakdown, fmt.Sprintf("%d busy", s.Busy))
+	if busy > 0 {
+		breakdown = append(breakdown, fmt.Sprintf("%d busy", busy))
 	}
-	if s.Self > 0 {
-		breakdown = append(breakdown, fmt.Sprintf("%d self", s.Self))
+	if self > 0 {
+		breakdown = append(breakdown, fmt.Sprintf("%d self", self))
 	}
-	text := fmt.Sprintf("%d %s", s.TotalAgy, noun)
+	text := fmt.Sprintf("%d %s", total, noun)
 	if len(breakdown) > 0 {
 		text += " (" + strings.Join(breakdown, ", ") + ")"
 	}
-	if s.Reloadable > 0 {
+	return text
+}
+
+// FormatPaneBadge renders a concise live multiplexer pane badge (empty when no managed panes exist).
+func FormatPaneBadge(s PaneSummary, p palette) string {
+	if !s.Available || (s.TotalAgy == 0 && s.CodexTotal == 0) {
+		return ""
+	}
+	var segs []string
+	if seg := formatProviderPaneSegment("agy", s.TotalAgy, s.Idle, s.Busy, s.Self); seg != "" {
+		segs = append(segs, seg)
+	}
+	if seg := formatProviderPaneSegment("codex", s.CodexTotal, s.CodexIdle, s.CodexBusy, s.CodexSelf); seg != "" {
+		segs = append(segs, seg)
+	}
+	text := strings.Join(segs, " · ")
+	if s.Reloadable > 0 || s.CodexReloadable > 0 {
 		return p.cyan + text + p.reset
 	}
 	return p.dim + text + p.reset
 }
 
-// reloadIdleAgyPanesInline reloads idle/stalled agy panes from inside the TUI without leaving alt-screen.
+// reloadIdleAgyPanesInline reloads idle/stalled agy (and codex when active) panes from inside the TUI.
 func (a *App) reloadIdleAgyPanesInline(ctx context.Context) (string, PaneSummary, error) {
 	out, err := a.executeReload(ctx, reloadRequest{
 		Provider: "agy",
@@ -190,37 +230,63 @@ func (a *App) reloadIdleAgyPanesInline(ctx context.Context) (string, PaneSummary
 	if err != nil {
 		return "", a.probePaneSummary(ctx), err
 	}
+
+	var msgs []string
+	if !out.Skipped && out.Report != nil && out.Report.Summary.AgyPanes > 0 {
+		rep := out.Report
+		if rep.Summary.Reloaded > 0 || rep.Summary.Failed > 0 {
+			noun := "panes"
+			if rep.Summary.Reloaded == 1 {
+				noun = "pane"
+			}
+			m := fmt.Sprintf("Reloaded %d agy %s", rep.Summary.Reloaded, noun)
+			if rep.Summary.Failed > 0 {
+				m += fmt.Sprintf(" (%d failed)", rep.Summary.Failed)
+			}
+			msgs = append(msgs, m)
+		}
+	}
+
+	if a.isProviderName("codex") {
+		if cxOut, cxErr := a.executeReload(ctx, reloadRequest{
+			Provider: "codex",
+			MuxKind:  "auto",
+			Prompt:   mux.DefaultContinuationPrompt,
+		}); cxErr == nil && !cxOut.Skipped && cxOut.Report != nil && cxOut.Report.Summary.AgyPanes > 0 {
+			rep := cxOut.Report
+			if rep.Summary.Reloaded > 0 || rep.Summary.Failed > 0 {
+				noun := "panes"
+				if rep.Summary.Reloaded == 1 {
+					noun = "pane"
+				}
+				m := fmt.Sprintf("Reloaded %d codex %s", rep.Summary.Reloaded, noun)
+				if rep.Summary.Failed > 0 {
+					m += fmt.Sprintf(" (%d failed)", rep.Summary.Failed)
+				}
+				msgs = append(msgs, m)
+			}
+		}
+	}
+
 	updated := a.probePaneSummary(ctx)
-	if out.Skipped {
-		return out.Note, updated, nil
+	if len(msgs) > 0 {
+		return strings.Join(msgs, "; "), updated, nil
 	}
-	rep := out.Report
-	if rep == nil || rep.Summary.AgyPanes == 0 {
-		return "No live agy panes found", updated, nil
+	if updated.TotalAgy == 0 && updated.CodexTotal == 0 {
+		return "No live agy/codex panes found", updated, nil
 	}
-	if rep.Summary.Reloaded == 0 && rep.Summary.Failed == 0 {
-		return fmt.Sprintf("No idle/stalled agy panes to reload (%d total)", rep.Summary.AgyPanes), updated, nil
-	}
-	noun := "panes"
-	if rep.Summary.Reloaded == 1 {
-		noun = "pane"
-	}
-	msg := fmt.Sprintf("Reloaded %d agy %s", rep.Summary.Reloaded, noun)
-	if rep.Summary.Failed > 0 {
-		msg += fmt.Sprintf(" (%d failed)", rep.Summary.Failed)
-	}
-	return msg, updated, nil
+	return fmt.Sprintf("No idle/stalled panes to reload (%d total)", updated.TotalAgy+updated.CodexTotal), updated, nil
 }
 
-// probeReloadableAgyPanes performs a fast read-only dry-run discovery to count
-// live idle/stalled agy panes that can be reloaded inline after an interactive switch.
-func (a *App) probeReloadableAgyPanes(ctx context.Context) int {
-	return a.probePaneSummary(ctx).Reloadable
+// probeReloadablePanes performs a fast read-only dry-run discovery to count
+// live idle/stalled panes for prov that can be reloaded inline after an interactive switch.
+func (a *App) probeReloadablePanes(ctx context.Context, prov string) int {
+	return a.probeProviderPaneSummary(ctx, prov).Reloadable
 }
 
 func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("reload")
-	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|claude)")
+	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|codex|claude)")
 	muxFlag := fs.String("mux", "auto", "terminal multiplexer backend (auto|rex|tmux)")
 	sessionFlag := fs.String("session", "", "restrict reload to a specific multiplexer session")
 	var paneFlags stringSliceFlag
@@ -324,12 +390,21 @@ func (a *App) printReloadReport(g GlobalFlags, rep *mux.Report) {
 	if rep.DryRun {
 		prefix = "[dry-run] "
 	}
+	provLabel := rep.Provider
+	if provLabel == "" {
+		provLabel = "agy"
+	}
+	matchedCount := rep.Summary.MatchedPanes
+	if matchedCount == 0 && rep.Summary.AgyPanes > 0 {
+		matchedCount = rep.Summary.AgyPanes
+	}
 	_, _ = fmt.Fprintf(
 		a.Stdout,
-		"%sReload (%s): %d agy panes (%d reloaded, %d would reload, %d skipped, %d failed; %d total panes)\n",
+		"%sReload (%s): %d %s panes (%d reloaded, %d would reload, %d skipped, %d failed; %d total panes)\n",
 		prefix,
 		rep.Mux,
-		rep.Summary.AgyPanes,
+		matchedCount,
+		provLabel,
 		rep.Summary.Reloaded,
 		rep.Summary.WouldReload,
 		rep.Summary.Skipped,

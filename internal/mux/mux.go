@@ -102,6 +102,7 @@ type Multiplexer interface {
 
 // ReloadOptions controls pane selection, interruption, timeouts, and continuation prompting.
 type ReloadOptions struct {
+	Provider      string // "agy" (default) or "codex"
 	Session       string
 	PaneIDs       []string
 	Force         bool
@@ -117,7 +118,7 @@ type ReloadOptions struct {
 	SendDelay     time.Duration
 	// InspectArgv optionally overrides OS process argv inspection for deterministic tests.
 	InspectArgv func(ctx context.Context, muxName string, pane Pane) ([]string, error)
-	// BeforeRelaunch optionally synchronizes with an in-flight account switch lock before relaunching agy.
+	// BeforeRelaunch optionally synchronizes with an in-flight account switch lock before relaunching.
 	BeforeRelaunch func(ctx context.Context) error
 }
 
@@ -140,20 +141,22 @@ type PaneResult struct {
 
 // Summary aggregates per-pane outcomes across a reload run.
 type Summary struct {
-	TotalPanes  int `json:"total_panes"`
-	AgyPanes    int `json:"agy_panes"`
-	Reloaded    int `json:"reloaded"`
-	WouldReload int `json:"would_reload"`
-	Skipped     int `json:"skipped"`
-	Failed      int `json:"failed"`
+	TotalPanes   int `json:"total_panes"`
+	AgyPanes     int `json:"agy_panes"`
+	MatchedPanes int `json:"matched_panes,omitempty"`
+	Reloaded     int `json:"reloaded"`
+	WouldReload  int `json:"would_reload"`
+	Skipped      int `json:"skipped"`
+	Failed       int `json:"failed"`
 }
 
 // Report is the full structured output of ReloadAll.
 type Report struct {
-	Mux     string       `json:"mux"`
-	DryRun  bool         `json:"dry_run"`
-	Summary Summary      `json:"summary"`
-	Results []PaneResult `json:"results"`
+	Provider string       `json:"provider,omitempty"`
+	Mux      string       `json:"mux"`
+	DryRun   bool         `json:"dry_run"`
+	Summary  Summary      `json:"summary"`
+	Results  []PaneResult `json:"results"`
 }
 
 var (
@@ -561,6 +564,7 @@ func isQuotaStalled(lines []string) bool {
 
 func (o ReloadOptions) normalized() ReloadOptions {
 	out := o
+	out.Provider = normalizeMuxProvider(out.Provider)
 	if out.Timeout > 0 {
 		if out.ExitTimeout <= 0 {
 			out.ExitTimeout = out.Timeout * 2 / 5
@@ -637,9 +641,10 @@ func ReloadAll(ctx context.Context, m Multiplexer, opts ReloadOptions) (Report, 
 	}
 
 	report := Report{
-		Mux:     m.Name(),
-		DryRun:  opts.DryRun,
-		Results: make([]PaneResult, len(selected)),
+		Provider: opts.Provider,
+		Mux:      m.Name(),
+		DryRun:   opts.DryRun,
+		Results:  make([]PaneResult, len(selected)),
 	}
 
 	if len(selected) == 0 {
@@ -662,7 +667,10 @@ func ReloadAll(ctx context.Context, m Multiplexer, opts ReloadOptions) (Report, 
 	report.Summary.TotalPanes = len(report.Results)
 	for _, res := range report.Results {
 		if res.State != StateOther {
-			report.Summary.AgyPanes++
+			report.Summary.MatchedPanes++
+			if opts.Provider == "agy" {
+				report.Summary.AgyPanes++
+			}
 		}
 		switch res.Status {
 		case StatusReloaded:
@@ -784,7 +792,7 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		return res
 	}
 
-	analysis := ClassifyPane(pane, initialCap)
+	analysis := classifyPaneForProvider(opts.Provider, pane, initialCap)
 	res.State = analysis.State
 
 	if analysis.ScreenState == StateOther {
@@ -799,11 +807,11 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 	if analysis.ScreenState == StateBusy && !opts.Force {
 		res.Status = StatusSkipped
-		res.Reason = "agy pane is busy (pass --force or --all to interrupt and reload)"
+		res.Reason = opts.Provider + " pane is busy (pass --force or --all to interrupt and reload)"
 		return res
 	}
-	// Capture original agy process argv BEFORE sending /exit (or for dry-run preview)
-	// so every startup flag (--dangerously-skip-permissions, --mode, --model, --add-dir, etc.) is preserved.
+	// Capture original process argv BEFORE sending /exit (or for dry-run preview)
+	// so every startup flag is preserved.
 	inspectPane := pane
 	if inspectPane.ForegroundPID == 0 && inspectPane.PID == 0 {
 		if bpi, ok := m.(BlockProcessInspector); ok {
@@ -815,21 +823,34 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		argv, _ := opts.InspectArgv(ctx, m.Name(), inspectPane)
 		procInfo.Argv = argv
 	} else {
-		procInfo, _ = inspectPaneProcess(ctx, m.Name(), inspectPane)
+		procInfo, _ = inspectPaneProcessForProvider(ctx, m.Name(), inspectPane, opts.Provider)
 	}
 	if procInfo.ConfirmedNonA {
 		res.State = StateOther
 		res.Status = StatusSkipped
-		res.Reason = "foreground process is not agy"
+		res.Reason = "foreground process is not " + opts.Provider
 		return res
 	}
 	if procInfo.ManagedByRun {
 		res.Status = StatusSkipped
-		res.Reason = "managed by subhop run agy (handles handoff automatically)"
+		res.Reason = "managed by subhop run " + opts.Provider + " (handles handoff automatically)"
 		return res
 	}
 	origArgv := procInfo.Argv
-	previewCmd, preservedFlags := PreviewRelaunchCommand(origArgv)
+	if opts.Provider == "codex" {
+		if verr := ValidateCodexReloadArgv(origArgv); verr != nil {
+			res.Status = StatusSkipped
+			res.Reason = verr.Error()
+			return res
+		}
+	}
+	var previewCmd string
+	var preservedFlags []string
+	if opts.Provider == "codex" {
+		previewCmd, preservedFlags = PreviewCodexRelaunchCommand(origArgv)
+	} else {
+		previewCmd, preservedFlags = PreviewRelaunchCommand(origArgv)
+	}
 	res.PreservedFlags = preservedFlags
 
 	if opts.DryRun {
@@ -866,7 +887,7 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 		if refreshed, rerr := m.Capture(ctx, pane.ID); rerr == nil {
 			curCap = refreshed
-			if ClassifyPane(pane, curCap).ModalOpen {
+			if classifyPaneForProvider(opts.Provider, pane, curCap).ModalOpen {
 				_ = m.SendKey(ctx, pane.ID, KeyEscape)
 				_ = sleepCtx(ctx, opts.SettleDelay)
 				if refreshed2, rerr2 := m.Capture(ctx, pane.ID); rerr2 == nil {
@@ -877,14 +898,14 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 3: Record pre-exit conversation-ID watermark and send /exit + Enter.
-	// If the user has unsent draft text in agy's input box, skip cleanly unless --force
+	// If the user has unsent draft text in the input box, skip cleanly unless --force
 	// so typing /exit does not append to and submit their draft message.
-	if hasUnsentDraftInput(curCap) && !opts.Force {
+	if hasUnsentDraftForProvider(opts.Provider, curCap) && !opts.Force {
 		res.Status = StatusSkipped
-		res.Reason = "agy input box has unsent draft text (clear it or pass --force)"
+		res.Reason = opts.Provider + " input box has unsent draft text (clear it or pass --force)"
 		return res
 	}
-	preMatches := extractAllConversationMatches(curCap)
+	preMatches := extractAllMatchesForProvider(opts.Provider, curCap)
 	preTail := tailFingerprint(curCap)
 
 	if err := m.SendText(ctx, pane.ID, "/exit"); err != nil {
@@ -903,7 +924,7 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		return res
 	}
 
-	// Step 4: Poll until agy exits to the shell and extract strict UUID conversation ID.
+	// Step 4: Poll until process exits to shell and extract strict UUID conversation ID.
 	convID, exitCleanNoUUID, err := waitForExitAndConversationID(ctx, m, pane, len(preMatches), preTail, opts)
 	var relaunchCmd string
 	var preserved []string
@@ -914,12 +935,23 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 			res.Error = err.Error()
 			return res
 		}
-		// agy exited cleanly without printing any conversation UUID (e.g. fresh empty session).
-		// Recover with `agy <preserved_flags> -c` so the pane is never left orphaned at bare shell.
-		bin, pflags := PreserveAgyArgs(origArgv)
-		relaunchCmd = formatRelaunchCommand(bin, pflags, "-c")
-		preserved = pflags
-		usedFallbackContinue = true
+		if opts.Provider == "codex" {
+			// Codex exited cleanly without printing a session UUID: resume most recent session.
+			var berr error
+			relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(origArgv, "")
+			if berr != nil {
+				res.Status = StatusFailed
+				res.Error = berr.Error()
+				return res
+			}
+		} else {
+			// agy exited cleanly without printing any conversation UUID (e.g. fresh empty session).
+			// Recover with `agy <preserved_flags> -c` so the pane is never left orphaned at bare shell.
+			bin, pflags := PreserveAgyArgs(origArgv)
+			relaunchCmd = formatRelaunchCommand(bin, pflags, "-c")
+			preserved = pflags
+			usedFallbackContinue = true
+		}
 	} else {
 		if !IsValidUUID(convID) {
 			res.Status = StatusFailed
@@ -928,7 +960,11 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 		res.ConversationID = convID
 		var berr error
-		relaunchCmd, preserved, berr = BuildRelaunchCommand(origArgv, convID)
+		if opts.Provider == "codex" {
+			relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(origArgv, convID)
+		} else {
+			relaunchCmd, preserved, berr = BuildRelaunchCommand(origArgv, convID)
+		}
 		if berr != nil {
 			res.Status = StatusFailed
 			res.Error = berr.Error()
@@ -1045,7 +1081,7 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 		if err != nil {
 			return "", PaneAnalysis{}, fmt.Errorf("capture pane after interrupt: %w", err)
 		}
-		an := ClassifyPane(pane, capText)
+		an := classifyPaneForProvider(opts.Provider, pane, capText)
 		if an.ScreenState == StateIdle {
 			return capText, an, nil
 		}
@@ -1126,12 +1162,12 @@ func waitForExitAndConversationID(
 			return "", false, fmt.Errorf("capture pane while waiting for /exit: %w", err)
 		}
 		lastCap = capText
-		an := ClassifyPane(pane, capText)
+		an := classifyPaneForProvider(opts.Provider, pane, capText)
 		if an.ScreenState == StateOther {
 			if shellReturnAt.IsZero() {
 				shellReturnAt = time.Now()
 			}
-			convID, hasPromptLine := extractNewPostExitConversationID(capText, preMatchCount, preTail)
+			convID, hasPromptLine := extractNewPostExitConversationIDForProvider(opts.Provider, capText, preMatchCount, preTail)
 			if convID != "" {
 				if hasPromptLine {
 					return convID, false, nil
@@ -1143,10 +1179,10 @@ func waitForExitAndConversationID(
 					return pendingConvID, false, nil
 				}
 			} else if time.Since(shellReturnAt) >= opts.SettleDelay*8 && time.Since(shellReturnAt) >= 1500*time.Millisecond {
-				if hasMalformedConversationLine(capText) {
-					return "", false, errors.New("refused malformed or injected agy --conversation line after /exit")
+				if hasMalformedConversationLineForProvider(opts.Provider, capText) {
+					return "", false, fmt.Errorf("refused malformed or injected %s resume line after /exit", opts.Provider)
 				}
-				return "", true, errors.New("agy exited without printing a valid conversation UUID (empty session or invalid output)")
+				return "", true, fmt.Errorf("%s exited without printing a valid conversation UUID (empty session or invalid output)", opts.Provider)
 			}
 		}
 		if time.Now().After(deadline) {
@@ -1154,22 +1190,59 @@ func waitForExitAndConversationID(
 				return pendingConvID, false, nil
 			}
 			if !shellReturnAt.IsZero() {
-				if hasMalformedConversationLine(lastCap) {
-					return "", false, errors.New("refused malformed or injected agy --conversation line after /exit")
+				if hasMalformedConversationLineForProvider(opts.Provider, lastCap) {
+					return "", false, fmt.Errorf("refused malformed or injected %s resume line after /exit", opts.Provider)
 				}
-				return "", true, errors.New("timed out waiting for valid agy --conversation=<uuid> after /exit")
+				return "", true, fmt.Errorf("timed out waiting for valid %s resume UUID after /exit", opts.Provider)
 			}
-			return "", false, fmt.Errorf("timed out after %s waiting for agy to exit", opts.ExitTimeout)
+			return "", false, fmt.Errorf("timed out after %s waiting for %s to exit", opts.ExitTimeout, opts.Provider)
 		}
 	}
 }
 
-func extractNewPostExitConversationID(postCap string, preMatchCount int, preTail string) (string, bool) {
+func normalizeMuxProvider(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "codex":
+		return "codex"
+	default:
+		return "agy"
+	}
+}
+
+func classifyPaneForProvider(prov string, pane Pane, capture string) PaneAnalysis {
+	if normalizeMuxProvider(prov) == "codex" {
+		return ClassifyCodexPane(pane, capture)
+	}
+	return ClassifyPane(pane, capture)
+}
+
+func extractAllMatchesForProvider(prov, capture string) []convMatch {
+	if normalizeMuxProvider(prov) == "codex" {
+		return extractAllCodexConversationMatches(capture)
+	}
+	return extractAllConversationMatches(capture)
+}
+
+func hasUnsentDraftForProvider(prov, capture string) bool {
+	if normalizeMuxProvider(prov) == "codex" {
+		return hasUnsentCodexDraftInput(capture)
+	}
+	return hasUnsentDraftInput(capture)
+}
+
+func hasMalformedConversationLineForProvider(prov, capture string) bool {
+	if normalizeMuxProvider(prov) == "codex" {
+		return hasMalformedCodexConversationLine(capture)
+	}
+	return hasMalformedConversationLine(capture)
+}
+
+func extractNewPostExitConversationIDForProvider(prov, postCap string, preMatchCount int, preTail string) (string, bool) {
 	lines := nonEmptyLines(postCap)
 	if len(lines) == 0 {
 		return "", false
 	}
-	allMatches := extractAllConversationMatches(postCap)
+	allMatches := extractAllMatchesForProvider(prov, postCap)
 	if len(allMatches) == 0 {
 		return "", false
 	}
@@ -1182,16 +1255,22 @@ func extractNewPostExitConversationID(postCap string, preMatchCount int, preTail
 
 	isNew := len(allMatches) > preMatchCount
 	if !isNew {
-		// Handle bounded scrollback windows (e.g. tmux -S -200) where an older match rolled off.
-		lastRuleIdx := -1
-		for i := len(lines) - 1; i >= 0; i-- {
-			if strings.Contains(lines[i], horizontalRule) {
-				lastRuleIdx = i
-				break
+		if normalizeMuxProvider(prov) == "codex" {
+			if tailFingerprint(postCap) != preTail {
+				isNew = true
 			}
-		}
-		if lastRuleIdx >= 0 && last.lineIndex > lastRuleIdx && tailFingerprint(postCap) != preTail {
-			isNew = true
+		} else {
+			// Handle bounded scrollback windows (e.g. tmux -S -200) where an older match rolled off.
+			lastRuleIdx := -1
+			for i := len(lines) - 1; i >= 0; i-- {
+				if strings.Contains(lines[i], horizontalRule) {
+					lastRuleIdx = i
+					break
+				}
+			}
+			if lastRuleIdx >= 0 && last.lineIndex > lastRuleIdx && tailFingerprint(postCap) != preTail {
+				isNew = true
+			}
 		}
 	}
 	if !isNew {
@@ -1210,14 +1289,14 @@ func waitForResumePrompt(ctx context.Context, m Multiplexer, pane Pane, opts Rel
 		}
 		capText, err := m.Capture(ctx, pane.ID)
 		if err != nil {
-			return PaneAnalysis{}, fmt.Errorf("capture pane while waiting for agy resume: %w", err)
+			return PaneAnalysis{}, fmt.Errorf("capture pane while waiting for %s resume: %w", opts.Provider, err)
 		}
-		an := ClassifyPane(pane, capText)
+		an := classifyPaneForProvider(opts.Provider, pane, capText)
 		if an.ScreenState == StateIdle {
 			return an, nil
 		}
 		if time.Now().After(deadline) {
-			return PaneAnalysis{}, fmt.Errorf("timed out after %s waiting for resumed agy prompt", opts.ResumeTimeout)
+			return PaneAnalysis{}, fmt.Errorf("timed out after %s waiting for resumed %s prompt", opts.ResumeTimeout, opts.Provider)
 		}
 	}
 }

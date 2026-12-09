@@ -11,33 +11,38 @@ import (
 	"strings"
 )
 
-// inspectPaneProcess inspects /proc on Linux to find the exact NUL-separated argv of the
-// interactive agy process running inside pane, plus whether it is managed by `subhop run agy`.
-func inspectPaneProcess(ctx context.Context, muxName string, pane Pane) (ProcInfo, error) {
+// inspectPaneProcessForProvider inspects /proc on Linux to find the exact NUL-separated argv
+// of the interactive provider process (agy or codex) running inside pane, plus whether it is
+// managed by `subhop run`.
+func inspectPaneProcessForProvider(ctx context.Context, muxName string, pane Pane, prov string) (ProcInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return ProcInfo{}, err
 	}
+	isTargetArgv := IsInteractiveAgyArgv
+	if normalizeMuxProvider(prov) == "codex" {
+		isTargetArgv = IsInteractiveCodexArgv
+	}
 
-	// Fast path: if the multiplexer already gave us a foreground PID running agy, read it directly.
+	// Fast path: if the multiplexer already gave us a foreground PID running the target CLI, read it directly.
 	if pane.ForegroundPID > 0 {
 		if argv, ok := readProcCmdline(pane.ForegroundPID); ok {
-			if IsInteractiveAgyArgv(argv) {
+			if isTargetArgv(argv) {
 				return ProcInfo{
 					PID:           pane.ForegroundPID,
 					Argv:          argv,
-					ManagedByRun:  isManagedSubhopRunProc(pane.ForegroundPID),
+					ManagedByRun:  isManagedSubhopRunProc(pane.ForegroundPID, prov),
 					ConfirmedNonA: false,
 				}, nil
 			}
-			// Check if an ancestor inside the same pane is agy (e.g. agy running a tool subprocess).
-			if pid, ancArgv, found := findAgyAncestor(pane.ForegroundPID, pane.PID); found {
+			// Check if an ancestor inside the same pane is the target CLI (e.g. running a tool subprocess).
+			if pid, ancArgv, found := findTargetAncestor(pane.ForegroundPID, pane.PID, isTargetArgv); found {
 				return ProcInfo{
 					PID:          pid,
 					Argv:         ancArgv,
-					ManagedByRun: isManagedSubhopRunProc(pid),
+					ManagedByRun: isManagedSubhopRunProc(pid, prov),
 				}, nil
 			}
-			// Foreground process is readable locally and neither it nor its pane ancestors is agy.
+			// Foreground process is readable locally and neither it nor its pane ancestors match.
 			return ProcInfo{ConfirmedNonA: true}, nil
 		}
 	}
@@ -63,7 +68,7 @@ func inspectPaneProcess(ctx context.Context, muxName string, pane Pane) (ProcInf
 			continue
 		}
 		argv, ok := readProcCmdline(pid)
-		if !ok || !IsInteractiveAgyArgv(argv) {
+		if !ok || !isTargetArgv(argv) {
 			continue
 		}
 		if !procMatchesPane(pid, muxName, pane) {
@@ -78,10 +83,10 @@ func inspectPaneProcess(ctx context.Context, muxName string, pane Pane) (ProcInf
 	}
 	if len(matched) == 1 {
 		c := matched[0]
-		return ProcInfo{PID: c.pid, Argv: c.argv, ManagedByRun: isManagedSubhopRunProc(c.pid)}, nil
+		return ProcInfo{PID: c.pid, Argv: c.argv, ManagedByRun: isManagedSubhopRunProc(c.pid, prov)}, nil
 	}
 
-	// Prefer the top-level interactive agy process whose parent is not also in matched.
+	// Prefer the top-level interactive process whose parent is not also in matched.
 	pidSet := make(map[int]bool, len(matched))
 	for _, c := range matched {
 		pidSet[c.pid] = true
@@ -93,16 +98,16 @@ func inspectPaneProcess(ctx context.Context, muxName string, pane Pane) (ProcInf
 			break
 		}
 	}
-	return ProcInfo{PID: best.pid, Argv: best.argv, ManagedByRun: isManagedSubhopRunProc(best.pid)}, nil
+	return ProcInfo{PID: best.pid, Argv: best.argv, ManagedByRun: isManagedSubhopRunProc(best.pid, prov)}, nil
 }
 
-func findAgyAncestor(pid, stopAtPID int) (int, []string, bool) {
+func findTargetAncestor(pid, stopAtPID int, isTargetArgv func([]string) bool) (int, []string, bool) {
 	cur := readProcPPID(pid)
 	for depth := 0; depth < 16 && cur > 1; depth++ {
 		if stopAtPID > 0 && cur == stopAtPID {
 			return 0, nil, false
 		}
-		if argv, ok := readProcCmdline(cur); ok && IsInteractiveAgyArgv(argv) {
+		if argv, ok := readProcCmdline(cur); ok && isTargetArgv(argv) {
 			return cur, argv, true
 		}
 		next := readProcPPID(cur)
@@ -114,10 +119,16 @@ func findAgyAncestor(pid, stopAtPID int) (int, []string, bool) {
 	return 0, nil, false
 }
 
-func isManagedSubhopRunProc(pid int) bool {
-	if val, ok := readProcEnvVar(pid, "HOME"); ok && strings.Contains(val, "agy-profiles") {
-		if forced, fok := readProcEnvVar(pid, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"); fok && forced == "1" {
+func isManagedSubhopRunProc(pid int, prov string) bool {
+	if normalizeMuxProvider(prov) == "codex" {
+		if val, ok := readProcEnvVar(pid, "CODEX_HOME"); ok && strings.Contains(filepath.ToSlash(val), "sessions/codex/") {
 			return true
+		}
+	} else {
+		if val, ok := readProcEnvVar(pid, "HOME"); ok && strings.Contains(val, "agy-profiles") {
+			if forced, fok := readProcEnvVar(pid, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"); fok && forced == "1" {
+				return true
+			}
 		}
 	}
 	ppid := readProcPPID(pid)
