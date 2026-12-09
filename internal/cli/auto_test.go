@@ -319,3 +319,82 @@ func TestAutoRunInstallUninstallAndConfigKeys(t *testing.T) {
 		t.Fatalf("expected exit 2 for unknown subcommand, got %d", c)
 	}
 }
+
+func TestAutoTickDefersBusyPaneAndCatchesUpOnceIdle(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+	fm := newCLIFakeMux()
+	attachFakeMux(h, fm)
+
+	// Tick 1: agy-1 (0%) -> agy-2 (60%). block:idle-1 reloads immediately; block:busy-1 is skipped and queued.
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep1 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep1); err != nil {
+		t.Fatalf("decode tick 1: %v (%s)", err, out)
+	}
+	if !rep1.OK || rep1.SwitchedCount != 1 || len(rep1.Providers) != 1 {
+		t.Fatalf("unexpected tick 1 report: %+v", rep1)
+	}
+	if rep1.Providers[0].Reload == nil || rep1.Providers[0].Reload.Report.Summary.Reloaded != 1 {
+		t.Fatalf("expected 1 pane reloaded immediately on tick 1, got %+v", rep1.Providers[0].Reload)
+	}
+	if rep1.Providers[0].PendingReloads != 1 {
+		t.Fatalf("expected 1 busy pane queued for catch-up, got %+v", rep1.Providers[0])
+	}
+
+	// Tick 2: agy-2 is healthy (60%), block:busy-1 is STILL busy -> stays queued, never interrupted.
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep2 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep2); err != nil {
+		t.Fatalf("decode tick 2: %v (%s)", err, out)
+	}
+	if rep2.SwitchedCount != 0 || rep2.CatchUpReloaded != 0 || rep2.Providers[0].PendingReloads != 1 {
+		t.Fatalf("expected busy pane to remain pending on tick 2, got %+v", rep2)
+	}
+
+	// Status surfaces pending reload count.
+	code, stOut, _ := h.run("auto", "status")
+	if code != 0 || !strings.Contains(stOut, "[pending reload: 1]") {
+		t.Fatalf("expected pending reload badge in auto status, got code=%d out=%s", code, stOut)
+	}
+
+	// Tick 3: block:busy-1 finishes work and stalls on old account's quota -> catch-up reloads ONLY block:busy-1.
+	fm.mu.Lock()
+	fm.screens["block:busy-1"] = "⚠ You have exhausted your capacity on this model.\n" + testAgyIdle
+	fm.mu.Unlock()
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 3 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep3 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep3); err != nil {
+		t.Fatalf("decode tick 3: %v (%s)", err, out)
+	}
+	if rep3.SwitchedCount != 0 || rep3.CatchUpReloaded != 1 || rep3.Providers[0].PendingReloads != 0 {
+		t.Fatalf("expected deferred busy pane caught up on tick 3, got %+v", rep3)
+	}
+
+	// Tick 4: queue is now empty; neither pane is reloaded again (idempotent, zero restart loop).
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 4 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep4 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep4); err != nil {
+		t.Fatalf("decode tick 4: %v (%s)", err, out)
+	}
+	if rep4.SwitchedCount != 0 || rep4.CatchUpReloaded != 0 || rep4.Providers[0].Reload != nil {
+		t.Fatalf("expected no reload on tick 4, got %+v", rep4)
+	}
+}

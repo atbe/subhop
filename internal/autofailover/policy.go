@@ -12,16 +12,18 @@ import (
 )
 
 const (
-	CurrentStateSchema  = 1
-	DefaultTriggerPct   = 0.0
-	DefaultMinPct       = 5.0
-	DefaultMinGainPct   = 5.0
-	DefaultCooldown     = 5 * time.Minute
-	DefaultRateWindow   = time.Hour
-	DefaultMaxPerWindow = 6
-	DefaultInterval     = 60 * time.Second
-	MinInterval         = 15 * time.Second
-	MaxHistoryEntries   = 50
+	CurrentStateSchema       = 1
+	DefaultTriggerPct        = 0.0
+	DefaultMinPct            = 5.0
+	DefaultMinGainPct        = 5.0
+	DefaultCooldown          = 5 * time.Minute
+	DefaultRateWindow        = time.Hour
+	DefaultMaxPerWindow      = 6
+	DefaultInterval          = 60 * time.Second
+	MinInterval              = 15 * time.Second
+	MaxHistoryEntries        = 50
+	PendingReloadTTL         = 2 * time.Hour
+	MaxPendingReloadAttempts = 3
 )
 
 // Action identifies the outcome of evaluating one provider on a failover tick.
@@ -89,14 +91,24 @@ func (p Policy) Normalized() Policy {
 	return out
 }
 
+// PendingReload tracks a busy or draft-holding pane skipped during failover so
+// subsequent ticks reload it cleanly onto TargetID once it becomes idle/stalled.
+type PendingReload struct {
+	PaneID   string    `json:"pane_id"`
+	TargetID string    `json:"target_id"`
+	QueuedAt time.Time `json:"queued_at"`
+	Attempts int       `json:"attempts,omitempty"`
+}
+
 // ProviderState tracks durable per-provider anti-thrash state.
 type ProviderState struct {
-	LastSwitchAt   *time.Time  `json:"last_switch_at,omitempty"`
-	LastFromID     string      `json:"last_from_id,omitempty"`
-	LastFromDesc   string      `json:"last_from_desc,omitempty"`
-	LastToID       string      `json:"last_to_id,omitempty"`
-	LastToDesc     string      `json:"last_to_desc,omitempty"`
-	RecentSwitchAt []time.Time `json:"recent_switch_at,omitempty"`
+	LastSwitchAt   *time.Time      `json:"last_switch_at,omitempty"`
+	LastFromID     string          `json:"last_from_id,omitempty"`
+	LastFromDesc   string          `json:"last_from_desc,omitempty"`
+	LastToID       string          `json:"last_to_id,omitempty"`
+	LastToDesc     string          `json:"last_to_desc,omitempty"`
+	RecentSwitchAt []time.Time     `json:"recent_switch_at,omitempty"`
+	PendingReloads []PendingReload `json:"pending_reloads,omitempty"`
 }
 
 // Event records a completed auto-failover switch for auditability (zero secrets).
@@ -368,6 +380,89 @@ func RecordSwitch(st *State, now time.Time, dec Decision, reloaded int) {
 	if len(st.History) > MaxHistoryEntries {
 		st.History = st.History[len(st.History)-MaxHistoryEntries:]
 	}
+}
+
+// PrunePendingReloads drops expired, exhausted, mismatched, or duplicate pending reloads.
+func PrunePendingReloads(pending []PendingReload, now time.Time, activeID string) []PendingReload {
+	if len(pending) == 0 {
+		return nil
+	}
+	now = now.UTC()
+	activeID = strings.TrimSpace(activeID)
+	seen := make(map[string]bool, len(pending))
+	out := make([]PendingReload, 0, len(pending))
+	for _, item := range pending {
+		pid := strings.TrimSpace(item.PaneID)
+		tid := strings.TrimSpace(item.TargetID)
+		if pid == "" || tid == "" || seen[pid] {
+			continue
+		}
+		if activeID != "" && tid != activeID {
+			continue
+		}
+		if item.QueuedAt.IsZero() || now.Sub(item.QueuedAt) >= PendingReloadTTL {
+			continue
+		}
+		if item.Attempts >= MaxPendingReloadAttempts {
+			continue
+		}
+		seen[pid] = true
+		item.PaneID = pid
+		item.TargetID = tid
+		item.QueuedAt = item.QueuedAt.UTC()
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// SetPendingReloads updates a provider's deferred reload queue in-place.
+func SetPendingReloads(st *State, provName string, pending []PendingReload) {
+	if st == nil || strings.TrimSpace(provName) == "" {
+		return
+	}
+	if st.SchemaVersion <= 0 {
+		st.SchemaVersion = CurrentStateSchema
+	}
+	if st.Providers == nil {
+		st.Providers = make(map[string]ProviderState)
+	}
+	ps := st.Providers[provName]
+	if len(pending) == 0 {
+		ps.PendingReloads = nil
+	} else {
+		cp := make([]PendingReload, len(pending))
+		copy(cp, pending)
+		ps.PendingReloads = cp
+	}
+	st.Providers[provName] = ps
+}
+
+// QueuePendingReloads replaces a provider's pending reload queue after a failover switch.
+func QueuePendingReloads(st *State, now time.Time, provName, targetID string, paneIDs []string) {
+	now = now.UTC()
+	targetID = strings.TrimSpace(targetID)
+	if len(paneIDs) == 0 || targetID == "" {
+		SetPendingReloads(st, provName, nil)
+		return
+	}
+	seen := make(map[string]bool, len(paneIDs))
+	items := make([]PendingReload, 0, len(paneIDs))
+	for _, id := range paneIDs {
+		pid := strings.TrimSpace(id)
+		if pid == "" || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		items = append(items, PendingReload{
+			PaneID:   pid,
+			TargetID: targetID,
+			QueuedAt: now,
+		})
+	}
+	SetPendingReloads(st, provName, items)
 }
 
 func activeEffectiveRemaining(
