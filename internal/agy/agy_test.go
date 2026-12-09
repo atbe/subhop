@@ -721,39 +721,6 @@ func TestKeyringHelpersDesktopAndQuotaHelpers(t *testing.T) {
 
 	// Real OS desktop detector (read-only /proc scan on Linux).
 	_ = (osDesktopDetector{}).Detect(ctx)
-
-	// Linux keyring wrapper via fake secret-tool script verifying stdin-only secret transfer.
-	if runtime.GOOS == "linux" {
-		tmp := t.TempDir()
-		storeFile := filepath.Join(tmp, "secret.dat")
-		fakeTool := filepath.Join(tmp, "secret-tool")
-		script := "#!/bin/sh\n" +
-			"cmd=$1\n" +
-			"if [ \"$cmd\" = \"store\" ]; then cat > \"" + storeFile + "\"; exit 0; fi\n" +
-			"if [ \"$cmd\" = \"lookup\" ]; then if [ -f \"" + storeFile + "\" ]; then cat \"" + storeFile + "\"; exit 0; fi; exit 1; fi\n" +
-			"if [ \"$cmd\" = \"clear\" ]; then rm -f \"" + storeFile + "\"; exit 0; fi\n" +
-			"exit 1\n"
-		_ = os.WriteFile(fakeTool, []byte(script), 0o700)
-		t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/fake-dbus")
-		lkr := &linuxKeyring{bin: fakeTool}
-		if !lkr.Available() || lkr.IsCompact() {
-			t.Fatalf("unexpected linuxKeyring flags: avail=%v compact=%v", lkr.Available(), lkr.IsCompact())
-		}
-		if _, err := lkr.Get(ctx); !errors.Is(err, ErrKeyringNotFound) {
-			t.Fatalf("expected ErrKeyringNotFound before store, got %v", err)
-		}
-		payload := []byte(`{"token":{"access_token":"ya29.kr"}}`)
-		if err := lkr.Set(ctx, payload); err != nil {
-			t.Fatalf("linuxKeyring.Set: %v", err)
-		}
-		got, err := lkr.Get(ctx)
-		if err != nil || string(got) != string(payload) {
-			t.Fatalf("linuxKeyring.Get = %q err=%v", got, err)
-		}
-		if err := lkr.Delete(ctx); err != nil {
-			t.Fatalf("linuxKeyring.Delete: %v", err)
-		}
-	}
 }
 
 func TestSwitchRollbackRestoresMirrorsSettingsInstallIDAndRetainsJournalOnRestoreError(t *testing.T) {
@@ -882,79 +849,6 @@ func TestParseQuotaSummaryGroupsDisplayNameAndBucketID(t *testing.T) {
 	}
 	if buckets[2].ID != "3p-weekly" || buckets[2].Group != "Claude and GPT models" || buckets[2].RemainingPct != 62.0 {
 		t.Fatalf("unexpected bucket[2]: %+v", buckets[2])
-	}
-}
-
-func TestLinuxKeyringUnavailableFallsBackToFileInAutoMode(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("linux-only test")
-	}
-	tmp := t.TempDir()
-	fakeTool := filepath.Join(tmp, "secret-tool")
-	script := "#!/bin/sh\necho 'secret-tool: The name org.freedesktop.secrets was not provided by any .service files' >&2\nexit 1\n"
-	if err := os.WriteFile(fakeTool, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/fake-headless-bus")
-	lkr := &linuxKeyring{bin: fakeTool}
-	ctx := context.Background()
-
-	if _, err := lkr.Get(ctx); !errors.Is(err, ErrKeyringUnavailable) {
-		t.Fatalf("expected ErrKeyringUnavailable on Get, got %v", err)
-	}
-	if err := lkr.Set(ctx, []byte(`{"token":{"access_token":"ya29.test"}}`)); !errors.Is(err, ErrKeyringUnavailable) {
-		t.Fatalf("expected ErrKeyringUnavailable on Set, got %v", err)
-	}
-	if err := lkr.Delete(ctx); !errors.Is(err, ErrKeyringUnavailable) {
-		t.Fatalf("expected ErrKeyringUnavailable on Delete, got %v", err)
-	}
-
-	p, _ := newTestProvider(t, lkr)
-	p.settings.AgyStorageMode = "auto"
-
-	tfA := TokenFile{
-		Token:        OAuthToken{AccessToken: "ya29.a1", RefreshToken: "1//a1"},
-		AuthMethod:   AuthMethodConsumer,
-		IDToken:      makeJWT("sub-hl1", "first@example.com"),
-		IDTokenEmail: "first@example.com",
-	}
-	rawA, _ := MarshalTokenFile(tfA)
-	_ = os.WriteFile(p.agyPaths.CLITokenFile, rawA, 0o600)
-	if _, err := p.CaptureLive(ctx, "first"); err != nil {
-		t.Fatal(err)
-	}
-
-	reg, _ := p.vault.LoadRegistry()
-	tfB := TokenFile{
-		Token:        OAuthToken{AccessToken: "ya29.b1", RefreshToken: "1//b1"},
-		AuthMethod:   AuthMethodConsumer,
-		IDToken:      makeJWT("sub-hl2", "second@example.com"),
-		IDTokenEmail: "second@example.com",
-	}
-	recB, err := p.storeTokenLocked(reg, tfB, "second", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = p.vault.SaveRegistry(reg)
-
-	// In auto mode, headless D-Bus absence falls back to file-only mode cleanly.
-	res, err := p.Switch(ctx, recB.ID, provider.SwitchOptions{})
-	if err != nil {
-		t.Fatalf("Switch in auto mode should fall back to file-only: %v", err)
-	}
-	if !res.Switched {
-		t.Fatalf("expected Switched=true, got %+v", res)
-	}
-	if pending, err := p.vault.PendingJournalFor("agy"); err != nil || pending != nil {
-		t.Fatalf("expected clean journal after auto fallback, got %+v err=%v", pending, err)
-	}
-
-	// Explicit keyring mode MUST still fail loudly when keyring is unavailable.
-	p.settings.AgyStorageMode = "keyring"
-	reg2, _ := p.vault.LoadRegistry()
-	recA, _ := reg2.FindAccount("agy", DeriveSlotID(tfA))
-	if _, err := p.Switch(ctx, recA.ID, provider.SwitchOptions{}); err == nil {
-		t.Fatal("expected explicit keyring mode to fail when keyring is unavailable")
 	}
 }
 

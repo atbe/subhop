@@ -66,6 +66,7 @@ type Pane struct {
 	ForegroundPID  int    `json:"foreground_pid,omitempty"`
 	TTY            string `json:"tty,omitempty"`
 	IsSelf         bool   `json:"is_self,omitempty"`
+	InCopyMode     bool   `json:"in_copy_mode,omitempty"`
 }
 
 // ProcInfo holds OS-level process metadata discovered for a pane before reload.
@@ -116,6 +117,8 @@ type ReloadOptions struct {
 	SendDelay     time.Duration
 	// InspectArgv optionally overrides OS process argv inspection for deterministic tests.
 	InspectArgv func(ctx context.Context, muxName string, pane Pane) ([]string, error)
+	// BeforeRelaunch optionally synchronizes with an in-flight account switch lock before relaunching agy.
+	BeforeRelaunch func(ctx context.Context) error
 }
 
 // PaneResult captures the outcome of inspecting or reloading one pane.
@@ -255,10 +258,20 @@ type convMatch struct {
 func extractAllConversationMatches(capture string) []convMatch {
 	lines := nonEmptyLines(capture)
 	var matches []convMatch
-	for idx, line := range lines {
+	for idx := 0; idx < len(lines); idx++ {
+		line := lines[idx]
 		m := convLinePattern.FindStringSubmatch(line)
 		if len(m) == 2 && IsValidUUID(m[1]) {
 			matches = append(matches, convMatch{id: m[1], lineIndex: idx})
+			continue
+		}
+		// Handle narrow panes (<55 columns) where `agy --conversation=<uuid>` soft-wraps onto the next line.
+		if strings.HasPrefix(line, "agy --conversation=") && idx+1 < len(lines) && len(line) < 56 {
+			joined := line + lines[idx+1]
+			if jm := convLinePattern.FindStringSubmatch(joined); len(jm) == 2 && IsValidUUID(jm[1]) {
+				matches = append(matches, convMatch{id: jm[1], lineIndex: idx + 1})
+				idx++
+			}
 		}
 	}
 	return matches
@@ -312,7 +325,15 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	hasModel := hasModelIndicator(last2)
 	hasInputBox := hasAgyInputBoxAtBottom(tailSlice(lines, 6))
 	hasSpinner := hasBusySpinner(tailSlice(bottom, 10))
+	hasActiveWork := hasActiveWorkSpinner(tailSlice(bottom, 10))
+	hasRetrySpin := hasRetryingSpinner(tailSlice(bottom, 10))
 	hasQuotaStall := isQuotaStalled(tailSlice(lines, 8))
+	hasHardQuotaStall := isHardQuotaStalled(tailSlice(lines, 8))
+
+	// Reject Claude Code panes that share "? for shortcuts" / horizontal rules without agy chrome.
+	if isClaudeCodeScreen(bottom) && !hasAgyHeader(tail) && !hasAgyModelIndicator(last2) {
+		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "claude code pane (not agy)"}
+	}
 
 	isAgy := hasShortcuts || hasCancel || hasModalClose || (hasInputBox && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss || containsAnyFold(last2, "navigate", "esc")))
 
@@ -324,8 +345,22 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	var reason string
 	modalOpen := hasModalClose || hasToastDismiss
 
+	// Never treat an actively generating/running agy pane as quota-stalled just
+	// because conversation output mentions "rate limit" or "usage limit".
+	quotaStalledReloadable := false
 	switch {
-	case hasQuotaStall:
+	case hasActiveWork:
+		quotaStalledReloadable = false
+	case hasRetrySpin && hasQuotaStall:
+		quotaStalledReloadable = true
+	case hasHardQuotaStall && !hasActiveWork:
+		quotaStalledReloadable = true
+	case hasQuotaStall && !hasCancel && !hasSpinner:
+		quotaStalledReloadable = true
+	}
+
+	switch {
+	case quotaStalledReloadable:
 		screenState = StateIdle
 		reason = "agy quota-stalled (reloadable)"
 		if hasCancel || hasModalClose || hasToastDismiss || containsAnyFold(last2, "navigate", "esc") {
@@ -392,6 +427,31 @@ func hasModelIndicator(lines []string) bool {
 	return false
 }
 
+func hasAgyModelIndicator(lines []string) bool {
+	for _, line := range lines {
+		low := strings.ToLower(line)
+		if strings.Contains(low, "gemini ") ||
+			strings.Contains(low, "· high") ||
+			strings.Contains(low, "· medium") ||
+			strings.Contains(low, "· low") {
+			return true
+		}
+	}
+	return false
+}
+
+func isClaudeCodeScreen(lines []string) bool {
+	return containsAnyFold(
+		lines,
+		"claude code",
+		"bypass permissions on",
+		"shift+tab to cycle",
+		"accept edits on",
+		"plan mode on",
+		"esc to interrupt",
+	)
+}
+
 func hasAgyHeader(lines []string) bool {
 	for _, line := range lines {
 		if strings.Contains(line, "Antigravity CLI") {
@@ -427,20 +487,54 @@ func hasAgyInputBoxAtBottom(lines []string) bool {
 
 func hasBusySpinner(lines []string) bool {
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		var first rune
-		for _, r := range trimmed {
-			first = r
-			break
-		}
-		if strings.ContainsRune(brailleSpinners, first) {
+		if isSpinnerLine(line) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasActiveWorkSpinner(lines []string) bool {
+	for _, line := range lines {
+		if isSpinnerLine(line) && !strings.Contains(strings.ToLower(line), "retry") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRetryingSpinner(lines []string) bool {
+	for _, line := range lines {
+		if isSpinnerLine(line) && strings.Contains(strings.ToLower(line), "retry") {
+			return true
+		}
+	}
+	return false
+}
+
+func isSpinnerLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	var first rune
+	for _, r := range trimmed {
+		first = r
+		break
+	}
+	return strings.ContainsRune(brailleSpinners, first)
+}
+
+func isHardQuotaStalled(lines []string) bool {
+	return containsAnyFold(
+		lines,
+		"resource_exhausted",
+		"model_capacity_exhausted",
+		"error: quota exceeded",
+		"quota exhausted",
+		"out of quota",
+		"no quota remaining",
+	)
 }
 
 func isQuotaStalled(lines []string) bool {
@@ -675,6 +769,13 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		res.DurationMs = time.Since(start).Milliseconds()
 	}()
 
+	if pane.InCopyMode {
+		res.State = StateOther
+		res.Status = StatusSkipped
+		res.Reason = "tmux pane is in copy-mode"
+		return res
+	}
+
 	initialCap, err := m.Capture(ctx, pane.ID)
 	if err != nil {
 		res.State = StateOther
@@ -776,6 +877,13 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 3: Record pre-exit conversation-ID watermark and send /exit + Enter.
+	// If the user has unsent draft text in agy's input box, skip cleanly unless --force
+	// so typing /exit does not append to and submit their draft message.
+	if hasUnsentDraftInput(curCap) && !opts.Force {
+		res.Status = StatusSkipped
+		res.Reason = "agy input box has unsent draft text (clear it or pass --force)"
+		return res
+	}
 	preMatches := extractAllConversationMatches(curCap)
 	preTail := tailFingerprint(curCap)
 
@@ -796,41 +904,73 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 4: Poll until agy exits to the shell and extract strict UUID conversation ID.
-	convID, err := waitForExitAndConversationID(ctx, m, pane, len(preMatches), preTail, opts)
+	convID, exitCleanNoUUID, err := waitForExitAndConversationID(ctx, m, pane, len(preMatches), preTail, opts)
+	var relaunchCmd string
+	var preserved []string
+	usedFallbackContinue := false
 	if err != nil {
-		res.Status = StatusFailed
-		res.Error = err.Error()
-		return res
+		if !exitCleanNoUUID {
+			res.Status = StatusFailed
+			res.Error = err.Error()
+			return res
+		}
+		// agy exited cleanly without printing any conversation UUID (e.g. fresh empty session).
+		// Recover with `agy <preserved_flags> -c` so the pane is never left orphaned at bare shell.
+		bin, pflags := PreserveAgyArgs(origArgv)
+		relaunchCmd = formatRelaunchCommand(bin, pflags, "-c")
+		preserved = pflags
+		usedFallbackContinue = true
+	} else {
+		if !IsValidUUID(convID) {
+			res.Status = StatusFailed
+			res.Error = "refused non-UUID conversation ID"
+			return res
+		}
+		res.ConversationID = convID
+		var berr error
+		relaunchCmd, preserved, berr = BuildRelaunchCommand(origArgv, convID)
+		if berr != nil {
+			res.Status = StatusFailed
+			res.Error = berr.Error()
+			return res
+		}
 	}
-	if !IsValidUUID(convID) {
-		res.Status = StatusFailed
-		res.Error = "refused non-UUID conversation ID"
-		return res
-	}
-	res.ConversationID = convID
 
-	// Step 5: Relaunch agy with exact conversation ID and all preserved startup flags in the same pane.
-	relaunchCmd, preserved, berr := BuildRelaunchCommand(origArgv, convID)
-	if berr != nil {
-		res.Status = StatusFailed
-		res.Error = berr.Error()
-		return res
+	// Synchronize with any concurrent `subhop use` switch before relaunching agy.
+	if opts.BeforeRelaunch != nil {
+		if serr := opts.BeforeRelaunch(ctx); serr != nil {
+			res.Status = StatusFailed
+			res.Error = fmt.Sprintf("wait for active switch before relaunch: %v", serr)
+			return res
+		}
 	}
+
+	// Step 5: Relaunch agy with exact conversation ID (or -c fallback) and preserved startup flags.
 	res.PreservedFlags = preserved
 	res.RelaunchCommand = relaunchCmd
-	if err := m.SendText(ctx, pane.ID, relaunchCmd); err != nil {
-		res.Status = StatusFailed
-		res.Error = fmt.Sprintf("send relaunch command: %v", err)
-		return res
+	var sendErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := m.SendText(ctx, pane.ID, relaunchCmd); err != nil {
+			sendErr = fmt.Errorf("send relaunch command: %w", err)
+			_ = sleepCtx(ctx, opts.SettleDelay)
+			continue
+		}
+		if err := sleepCtx(ctx, opts.SendDelay); err != nil {
+			res.Status = StatusFailed
+			res.Error = err.Error()
+			return res
+		}
+		if err := m.SendKey(ctx, pane.ID, KeyEnter); err != nil {
+			sendErr = fmt.Errorf("submit relaunch command: %w", err)
+			_ = sleepCtx(ctx, opts.SettleDelay)
+			continue
+		}
+		sendErr = nil
+		break
 	}
-	if err := sleepCtx(ctx, opts.SendDelay); err != nil {
+	if sendErr != nil {
 		res.Status = StatusFailed
-		res.Error = err.Error()
-		return res
-	}
-	if err := m.SendKey(ctx, pane.ID, KeyEnter); err != nil {
-		res.Status = StatusFailed
-		res.Error = fmt.Sprintf("submit relaunch command: %v", err)
+		res.Error = sendErr.Error()
 		return res
 	}
 
@@ -854,8 +994,8 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 	}
 
-	// Step 7: Send continuation prompt unless --no-prompt is set.
-	if !opts.NoPrompt {
+	// Step 7: Send continuation prompt unless --no-prompt is set (or empty-session fallback).
+	if !opts.NoPrompt && !usedFallbackContinue {
 		prompt := sanitizePrompt(opts.Prompt)
 		if prompt == "" {
 			prompt = DefaultContinuationPrompt
@@ -916,9 +1056,46 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 			sentCtrlC = true
 		}
 		if time.Now().After(deadline) {
-			return capText, an, nil
+			return capText, an, fmt.Errorf("busy pane did not interrupt to idle within %s", waitLimit)
 		}
 	}
+}
+
+func hasUnsentDraftInput(capture string) bool {
+	lines := nonEmptyLines(capture)
+	recent := tailSlice(lines, 6)
+	firstRule := -1
+	for i, line := range recent {
+		if strings.Contains(line, horizontalRule) {
+			if firstRule >= 0 && i > firstRule+1 && len(recent)-1-i <= 2 {
+				for j := firstRule + 1; j < i; j++ {
+					t := strings.TrimSpace(recent[j])
+					if strings.HasPrefix(t, "> ") {
+						draft := strings.TrimSpace(strings.TrimPrefix(t, ">"))
+						low := strings.ToLower(draft)
+						if draft == "" || strings.HasPrefix(draft, "$") || strings.HasPrefix(draft, "#") ||
+							strings.HasPrefix(low, "type your message") || strings.HasPrefix(low, "ask anything") ||
+							strings.HasPrefix(low, "send a message") || strings.HasPrefix(low, "try \"") {
+							continue
+						}
+						return true
+					}
+				}
+			}
+			firstRule = i
+		}
+	}
+	return false
+}
+
+func hasMalformedConversationLine(capture string) bool {
+	lines := nonEmptyLines(capture)
+	for _, line := range tailSlice(lines, 25) {
+		if strings.Contains(line, "--conversation=") && !convLinePattern.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
 
 func tailFingerprint(capture string) string {
@@ -933,20 +1110,22 @@ func waitForExitAndConversationID(
 	preMatchCount int,
 	preTail string,
 	opts ReloadOptions,
-) (string, error) {
+) (string, bool, error) {
 	deadline := time.Now().Add(opts.ExitTimeout)
 	var shellReturnAt time.Time
 	var pendingConvID string
 	var pendingSeenAt time.Time
+	var lastCap string
 
 	for {
 		if err := sleepCtx(ctx, opts.PollInterval); err != nil {
-			return "", err
+			return "", false, err
 		}
 		capText, err := m.Capture(ctx, pane.ID)
 		if err != nil {
-			return "", fmt.Errorf("capture pane while waiting for /exit: %w", err)
+			return "", false, fmt.Errorf("capture pane while waiting for /exit: %w", err)
 		}
+		lastCap = capText
 		an := ClassifyPane(pane, capText)
 		if an.ScreenState == StateOther {
 			if shellReturnAt.IsZero() {
@@ -955,26 +1134,32 @@ func waitForExitAndConversationID(
 			convID, hasPromptLine := extractNewPostExitConversationID(capText, preMatchCount, preTail)
 			if convID != "" {
 				if hasPromptLine {
-					return convID, nil
+					return convID, false, nil
 				}
 				if pendingConvID == "" {
 					pendingConvID = convID
 					pendingSeenAt = time.Now()
 				} else if time.Since(pendingSeenAt) >= opts.SettleDelay*3 {
-					return pendingConvID, nil
+					return pendingConvID, false, nil
 				}
 			} else if time.Since(shellReturnAt) >= opts.SettleDelay*8 && time.Since(shellReturnAt) >= 1500*time.Millisecond {
-				return "", errors.New("agy exited without printing a valid conversation UUID (empty session or invalid output)")
+				if hasMalformedConversationLine(capText) {
+					return "", false, errors.New("refused malformed or injected agy --conversation line after /exit")
+				}
+				return "", true, errors.New("agy exited without printing a valid conversation UUID (empty session or invalid output)")
 			}
 		}
 		if time.Now().After(deadline) {
 			if pendingConvID != "" {
-				return pendingConvID, nil
+				return pendingConvID, false, nil
 			}
 			if !shellReturnAt.IsZero() {
-				return "", errors.New("timed out waiting for valid agy --conversation=<uuid> after /exit")
+				if hasMalformedConversationLine(lastCap) {
+					return "", false, errors.New("refused malformed or injected agy --conversation line after /exit")
+				}
+				return "", true, errors.New("timed out waiting for valid agy --conversation=<uuid> after /exit")
 			}
-			return "", fmt.Errorf("timed out after %s waiting for agy to exit", opts.ExitTimeout)
+			return "", false, fmt.Errorf("timed out after %s waiting for agy to exit", opts.ExitTimeout)
 		}
 	}
 }

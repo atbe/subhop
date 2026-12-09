@@ -232,6 +232,23 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		return 1, fmt.Errorf("write session credentials: %w", err)
 	}
 
+	// On macOS, Claude Code keys Keychain storage by CLAUDE_CONFIG_DIR hash.
+	// Seed the session-scoped Keychain item when available so isolated `claude`
+	// picks up the session credentials immediately, and read it back on exit.
+	sessPaths := ResolveClaudePaths(p.paths.Home, func(k string) (string, bool) {
+		switch k {
+		case "CLAUDE_CONFIG_DIR":
+			return sessionDir, true
+		case "CLAUDE_SECURESTORAGE_CONFIG_DIR":
+			return "", false
+		default:
+			return p.envLookup(k)
+		}
+	})
+	if p.keychain != nil && p.keychain.Available() {
+		_ = p.keychain.Write(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount, mergedCred)
+	}
+
 	// Seed session .claude.json with oauthAccount + mirrored mcpServers from live global config.
 	sessCfgPath := filepath.Join(sessionDir, ".claude.json")
 	existingSessCfg, _, err := readFileIfPresent(sessCfgPath)
@@ -254,7 +271,7 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 	exitCode, runErr := p.execClaude(ctx, bin, args, buildIsolatedClaudeEnv(p.baseEnv(), sessionDir))
 
 	// On exit, safely capture rotated tokens back into the vault if owned and non-wiped.
-	_ = p.syncBackSessionCredentials(ctx, acct.ID, sessCredPath, sessCfgPath, beforeFP)
+	_ = p.syncBackSessionCredentials(ctx, acct.ID, sessPaths, sessCredPath, sessCfgPath, beforeFP)
 
 	return exitCode, runErr
 }
@@ -276,10 +293,21 @@ func (p *Provider) execClaude(ctx context.Context, bin string, args, env []strin
 	return 1, err
 }
 
-func (p *Provider) syncBackSessionCredentials(ctx context.Context, acctID, sessCredPath, sessCfgPath, beforeFP string) error {
-	credBytes, existed, err := readFileIfPresent(sessCredPath)
-	if err != nil || !existed {
-		return err
+func (p *Provider) syncBackSessionCredentials(ctx context.Context, acctID string, sessPaths ClaudePaths, sessCredPath, sessCfgPath, beforeFP string) error {
+	var credBytes []byte
+	var existed bool
+	var err error
+	if p.keychain != nil && p.keychain.Available() {
+		if kcBytes, kcFound, kcErr := p.keychain.Read(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount); kcErr == nil && kcFound && len(bytes.TrimSpace(kcBytes)) > 0 {
+			credBytes = kcBytes
+			existed = true
+		}
+	}
+	if !existed {
+		credBytes, existed, err = readFileIfPresent(sessCredPath)
+		if err != nil || !existed {
+			return err
+		}
 	}
 	oauth, rawOAuth, err := extractClaudeAiOAuth(credBytes)
 	if err != nil || len(rawOAuth) == 0 || oauth.IsWiped() {

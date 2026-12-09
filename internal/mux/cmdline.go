@@ -52,20 +52,19 @@ var (
 
 // IsInteractiveAgyArgv reports whether argv represents a live interactive agy TUI process
 // (excluding non-interactive subcommands and --hub background processes).
+// Unwraps common interpreter/launcher prefixes (env, node, bun, deno).
 func IsInteractiveAgyArgv(argv []string) bool {
-	if len(argv) == 0 {
+	unwrapped, ok := unwrapAgyArgv(argv)
+	if !ok || len(unwrapped) == 0 {
 		return false
 	}
-	if !isAgyExecutable(argv[0]) {
-		return false
-	}
-	for _, a := range argv[1:] {
+	for _, a := range unwrapped[1:] {
 		if a == "--hub" || strings.HasPrefix(a, "--hub=") || a == "-hub" {
 			return false
 		}
 	}
-	if len(argv) >= 2 && !strings.HasPrefix(argv[1], "-") {
-		if nonInteractiveAgySubcommands[strings.ToLower(strings.TrimSpace(argv[1]))] {
+	if len(unwrapped) >= 2 && !strings.HasPrefix(unwrapped[1], "-") {
+		if nonInteractiveAgySubcommands[strings.ToLower(strings.TrimSpace(unwrapped[1]))] {
 			return false
 		}
 	}
@@ -74,7 +73,50 @@ func IsInteractiveAgyArgv(argv []string) bool {
 
 func isAgyExecutable(arg0 string) bool {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(arg0)))
-	return base == "agy" || base == "agy.exe" || base == "antigravity" || base == "antigravity.exe"
+	return base == "agy" || base == "agy.exe" ||
+		base == "antigravity" || base == "antigravity.exe" ||
+		base == "antigravity-cli" || base == "antigravity-cli.exe"
+}
+
+func unwrapAgyArgv(argv []string) ([]string, bool) {
+	if len(argv) == 0 {
+		return nil, false
+	}
+	if isAgyExecutable(argv[0]) {
+		return argv, true
+	}
+	base0 := strings.ToLower(filepath.Base(strings.TrimSpace(argv[0])))
+	switch base0 {
+	case "env":
+		for i := 1; i < len(argv); i++ {
+			a := strings.TrimSpace(argv[i])
+			if a == "" || strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
+				continue
+			}
+			return unwrapAgyArgv(argv[i:])
+		}
+	case "node", "node.exe", "bun", "bun.exe", "deno", "deno.exe":
+		for i := 1; i < len(argv); i++ {
+			a := strings.TrimSpace(argv[i])
+			if a == "" {
+				continue
+			}
+			if a == "--" {
+				if i+1 < len(argv) && isAgyExecutable(argv[i+1]) {
+					return argv[i+1:], true
+				}
+				return nil, false
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			if isAgyExecutable(a) {
+				return argv[i:], true
+			}
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 // PreserveAgyArgs extracts the executable and all non-resume, non-initial-prompt flags from origArgv.
@@ -83,16 +125,22 @@ func PreserveAgyArgs(origArgv []string) (bin string, preserved []string) {
 	if len(origArgv) == 0 {
 		return bin, nil
 	}
-	if cand := sanitizeArgControlChars(strings.TrimSpace(origArgv[0])); cand != "" && isAgyExecutable(cand) {
+	effective := origArgv
+	wasWrapped := false
+	if unwrapped, ok := unwrapAgyArgv(origArgv); ok {
+		wasWrapped = len(unwrapped) != len(origArgv)
+		effective = unwrapped
+	}
+	if cand := sanitizeArgControlChars(strings.TrimSpace(effective[0])); cand != "" && isAgyExecutable(cand) {
 		base := strings.ToLower(filepath.Base(cand))
-		if base == "antigravity" || base == "antigravity.exe" {
+		if wasWrapped || base == "antigravity" || base == "antigravity.exe" || base == "antigravity-cli" || base == "antigravity-cli.exe" {
 			bin = "agy"
 		} else {
 			bin = cand
 		}
 	}
 
-	args := origArgv[1:]
+	args := effective[1:]
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -191,13 +239,20 @@ func ShellQuote(arg string) string {
 }
 
 func isSafeBareShellWord(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	// Leading '=' triggers zsh EQUALS command-path expansion; '%' triggers fish process expansion.
+	if s[0] == '=' {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z':
 		case c >= 'A' && c <= 'Z':
 		case c >= '0' && c <= '9':
-		case c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == '=' || c == ',' || c == '-':
+		case c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '+' || c == '=' || c == ',' || c == '-':
 		default:
 			return false
 		}

@@ -21,6 +21,7 @@ type Settings struct {
 	NoUpdateCheck     bool   `json:"no_update_check,omitempty"`
 	AgyStorageMode    string `json:"agy_storage_mode,omitempty"`
 	AgyDesktopSync    bool   `json:"agy_desktop_sync,omitempty"`
+	AutoReload        bool   `json:"auto_reload,omitempty"`
 	ShareHistoryOnRun bool   `json:"share_history_on_run"`
 	RotateThreshold   int    `json:"rotate_threshold_pct"`
 	MinBackupQuota    int    `json:"min_backup_quota_pct"`
@@ -76,6 +77,9 @@ func (s Settings) Normalize() Settings {
 	}
 	if mode := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_AGY_STORAGE"))); mode == "auto" || mode == "file" || mode == "keyring" {
 		s.AgyStorageMode = mode
+	}
+	if envTruthy(os.Getenv("SUBHOP_AUTO_RELOAD")) {
+		s.AutoReload = true
 	}
 	return s
 }

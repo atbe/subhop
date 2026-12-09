@@ -3,8 +3,13 @@ package claude
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"strings"
 )
+
+// ErrKeychainUnavailable indicates the OS keychain cannot be reached or is locked
+// in the current session (for example macOS SSH with errSecInteractionNotAllowed).
+var ErrKeychainUnavailable = errors.New("OS keychain unavailable or locked")
 
 // Keychain abstracts OS keychain storage for Claude Code credentials (macOS Login Keychain).
 type Keychain interface {

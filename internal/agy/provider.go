@@ -540,8 +540,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, fullBytes); err != nil {
 		return provider.SwitchResult{}, err
 	}
+	krPreExisted := false
 	if writeKeyring {
 		if kraw, kerr := p.keyring.Get(ctx); kerr == nil {
+			krPreExisted = true
 			bak, berr := p.vault.SaveBackup("journal", "agy", kraw)
 			if berr != nil {
 				return provider.SwitchResult{}, fmt.Errorf("backup agy_keyring: %w", berr)
@@ -556,12 +558,17 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		} else if errors.Is(kerr, ErrKeyringUnavailable) && p.storageMode() == "auto" {
 			writeKeyring = false
 			res.Warnings = append(res.Warnings, "OS keyring unavailable; falling back to file-only storage")
-		} else {
+		} else if errors.Is(kerr, ErrKeyringNotFound) {
 			surfaces = append(surfaces, store.SurfaceJournal{
 				Surface:                  "agy_keyring",
 				Existed:                  false,
 				ExpectedAfterFingerprint: store.SHA256Hex(keyringBytes),
 			})
+		} else if p.storageMode() == "auto" {
+			writeKeyring = false
+			res.Warnings = append(res.Warnings, fmt.Sprintf("OS keyring read failed (%v); falling back to file-only storage", kerr))
+		} else {
+			return provider.SwitchResult{}, fmt.Errorf("read agy keyring before switch: %w", kerr)
 		}
 	}
 	for _, mirror := range mirrors {
@@ -602,7 +609,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	// 1. Write OS keyring (when active) + readback verification.
 	if writeKeyring {
 		if err := p.keyring.Set(ctx, keyringBytes); err != nil {
-			if errors.Is(err, ErrKeyringUnavailable) && p.storageMode() == "auto" {
+			if errors.Is(err, ErrKeyringUnavailable) && p.storageMode() == "auto" && !krPreExisted {
 				writeKeyring = false
 				res.Warnings = append(res.Warnings, "OS keyring unavailable; falling back to file-only storage")
 			} else {
@@ -688,6 +695,15 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 	}
 	reg, _ := p.vault.LoadRegistry()
 
+	// If SaveRegistry already committed TargetID and live surfaces match the
+	// expected post-switch fingerprints, the switch succeeded and only journal
+	// cleanup failed: roll forward instead of reverting live back to OutgoingID.
+	if reg != nil && entry.TargetID != "" && reg.Providers["agy"].ActiveID == entry.TargetID {
+		if p.liveMatchesJournalTarget(ctx, entry) {
+			return p.vault.CommitJournalFor("agy")
+		}
+	}
+
 	// Check if outgoing account's vault generation advanced past entry.JournalGen.
 	var reconciledFull, reconciledKR []byte
 	if entry.OutgoingID != "" && reg != nil {
@@ -746,8 +762,14 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 			if !p.useKeyring() {
 				continue
 			}
+			// Idempotent skip if keyring already holds the pre-switch bytes (e.g. Set failed before mutating).
+			if len(reconciledKR) == 0 && surf.Existed && surf.BeforeFingerprint != "" {
+				if curKR, gerr := p.keyring.Get(ctx); gerr == nil && store.SHA256Hex(curKR) == surf.BeforeFingerprint {
+					continue
+				}
+			}
 			if len(reconciledKR) > 0 {
-				if err := p.keyring.Set(ctx, reconciledKR); err != nil {
+				if err := p.keyring.Set(ctx, reconciledKR); err != nil && !errors.Is(err, ErrKeyringUnavailable) {
 					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
 				}
 			} else if surf.Existed && surf.BackupPath != "" {
@@ -756,7 +778,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 					restoreErrs = append(restoreErrs, fmt.Errorf("read backup for agy_keyring: %w", err))
 					continue
 				}
-				if err := p.keyring.Set(ctx, raw); err != nil {
+				if err := p.keyring.Set(ctx, raw); err != nil && !errors.Is(err, ErrKeyringUnavailable) {
 					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
 				}
 			} else if !surf.Existed {
@@ -770,7 +792,100 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 		// Retain journal on disk so doctor/rebuild surfaces the incomplete rollback.
 		return errors.Join(restoreErrs...)
 	}
+	if reg != nil && entry.OutgoingID != "" && reg.Providers["agy"].ActiveID == entry.TargetID {
+		reg.SetActive("agy", entry.OutgoingID)
+		_ = p.vault.SaveRegistry(reg)
+	}
 	return p.vault.CommitJournalFor("agy")
+}
+
+func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.JournalEntry) bool {
+	matchedAny := false
+	for _, surf := range entry.Surfaces {
+		switch surf.Surface {
+		case "agy_file":
+			if surf.ExpectedAfterFingerprint == "" {
+				continue
+			}
+			raw, err := store.ReadFileNoFollow(surf.Path, 1<<20)
+			if err != nil || store.SHA256Hex(raw) != surf.ExpectedAfterFingerprint {
+				return false
+			}
+			matchedAny = true
+		case "agy_keyring":
+			if surf.ExpectedAfterFingerprint == "" || !p.useKeyring() {
+				continue
+			}
+			raw, err := p.keyring.Get(ctx)
+			if err != nil {
+				if errors.Is(err, ErrKeyringUnavailable) {
+					continue
+				}
+				return false
+			}
+			if store.SHA256Hex(raw) != surf.ExpectedAfterFingerprint {
+				return false
+			}
+			matchedAny = true
+		}
+	}
+	return matchedAny
+}
+
+// reconcileLiveForActive persists a fresher live antigravity-oauth-token back into
+// accountID's vault snapshot when native agy refreshed its access or refresh token.
+func (p *Provider) reconcileLiveForActive(ctx context.Context, accountID string) {
+	liveTF, _, _, found, err := p.readLiveRaw(ctx)
+	if err != nil || !found || liveTF.IsWiped() {
+		return
+	}
+	curRaw, err := p.vault.ReadSnapshot("agy", accountID)
+	if err != nil {
+		return
+	}
+	curEnv, err := ParseSnapshot(curRaw)
+	if err != nil {
+		return
+	}
+	if liveTF.Token.AccessToken == curEnv.Credential.Token.AccessToken &&
+		liveTF.Token.RefreshToken == curEnv.Credential.Token.RefreshToken {
+		return
+	}
+
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return
+	}
+	defer func() {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+	}()
+
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return
+	}
+	liveTF, _, _, found, err = p.readLiveRaw(ctx)
+	if err != nil || !found || liveTF.IsWiped() {
+		return
+	}
+	if matchAccountID(liveTF, reg.Accounts) != accountID {
+		return
+	}
+	rec, ok := reg.FindAccount("agy", accountID)
+	if !ok {
+		return
+	}
+	if _, serr := p.storeTokenLocked(reg, liveTF, rec.Alias, false); serr != nil {
+		return
+	}
+	if updated, ok := reg.FindAccount("agy", accountID); ok && updated.Quarantined {
+		updated.Quarantined = false
+		updated.QuarantineMsg = ""
+		updated.QuarantineAt = nil
+		reg.UpsertAccount(updated)
+	}
+	_ = p.vault.SaveRegistry(reg)
 }
 
 // Login runs isolated agy login in a temporary HOME and imports the captured account.
@@ -862,13 +977,22 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 	var snap provider.QuotaSnapshot
 	var fetchErr error
 
+	if isActive {
+		p.reconcileLiveForActive(ctx, acct.ID)
+	}
+
 	if isActive && p.agyBin != "" {
 		snap, fetchErr = FetchActiveUsageCLI(ctx, p.agyBin, acct.ID, now)
 		if fetchErr != nil {
 			// Fall back to remote API with silent access_token refresh (e.g. older agy CLI lacking `usage`).
-			if remoteSnap, remoteErr := p.fetchRemoteQuotaWithRefresh(ctx, acct.ID, now); remoteErr == nil {
+			remoteSnap, remoteErr := p.fetchRemoteQuotaWithRefresh(ctx, acct.ID, now)
+			if remoteErr == nil {
 				snap = remoteSnap
 				fetchErr = nil
+			} else {
+				// Surface the remote error (e.g. HTTP 429 Retry-After or OAuth discovery failure)
+				// instead of masking it behind older CLI exit status 2.
+				fetchErr = remoteErr
 			}
 		}
 	} else {

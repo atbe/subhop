@@ -247,7 +247,7 @@ if [ "${SUBHOP_AGY_PROFILE_ID:-}" = "` + recA.ID + `" ]; then
   printf 'conv-exact-999\n' > "$HOME/` + agyLastConversationFile + `"
   touch "` + turn1Ready + `"
   i=0
-  while [ ! -f "` + turn1Go + `" ] && [ $i -lt 200 ]; do
+  while [ ! -f "` + turn1Go + `" ] && [ $i -lt 1000 ]; do
     sleep 0.02
     i=$((i+1))
   done

@@ -14,6 +14,30 @@ import (
 	"github.com/atbe/subhop/internal/store"
 )
 
+// readSingleLine reads one line from in without buffering ahead past '\n',
+// so consecutive interactive prompts sharing the same stdin reader do not
+// steal each other's input bytes.
+func readSingleLine(in io.Reader) (string, bool, error) {
+	var buf []byte
+	var b [1]byte
+	for len(buf) < 4096 {
+		n, err := in.Read(b[:])
+		if n > 0 {
+			buf = append(buf, b[0])
+			if b[0] == '\n' {
+				return string(buf), false, nil
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return string(buf), len(buf) == 0, nil
+			}
+			return string(buf), false, err
+		}
+	}
+	return string(buf), false, nil
+}
+
 // PickAccount renders an interactive numbered selector on out and reads the user's choice from in.
 func PickAccount(in io.Reader, out io.Writer, title string, slots []provider.Slot, useColor bool, now time.Time) (provider.Slot, error) {
 	if len(slots) == 0 {
@@ -54,9 +78,8 @@ func PickAccount(in io.Reader, out io.Writer, title string, slots []provider.Slo
 	}
 	_, _ = fmt.Fprintf(out, "Select account [1-%d] (or q to cancel): ", len(slots))
 
-	reader := bufio.NewReader(in)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	line, _, err := readSingleLine(in)
+	if err != nil {
 		return provider.Slot{}, fmt.Errorf("read selection: %w", err)
 	}
 	choice := strings.TrimSpace(line)
@@ -70,6 +93,26 @@ func PickAccount(in io.Reader, out io.Writer, title string, slots []provider.Slo
 	return slots[idx-1], nil
 }
 
+// ConfirmDefaultYes prompts the user on interactive terminals with [Y/n] (Enter defaults to yes).
+func ConfirmDefaultYes(in io.Reader, out io.Writer, prompt string, isTTY bool) (bool, error) {
+	if !isTTY {
+		return false, nil
+	}
+	_, _ = fmt.Fprintf(out, "%s [Y/n]: ", prompt)
+	line, emptyEOF, err := readSingleLine(in)
+	if err != nil {
+		return false, fmt.Errorf("read confirmation: %w", err)
+	}
+	if emptyEOF {
+		return false, nil
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "" || ans == "y" || ans == "yes" {
+		return true, nil
+	}
+	return false, nil
+}
+
 // Confirm prompts the user on interactive terminals, or requires yes=true in non-TTY mode.
 func Confirm(in io.Reader, out io.Writer, prompt string, yes, isTTY bool) (bool, error) {
 	if yes {
@@ -79,9 +122,8 @@ func Confirm(in io.Reader, out io.Writer, prompt string, yes, isTTY bool) (bool,
 		return false, errors.New("confirmation required in non-interactive mode (pass --yes)")
 	}
 	_, _ = fmt.Fprintf(out, "%s [y/N]: ", prompt)
-	reader := bufio.NewReader(in)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	line, _, err := readSingleLine(in)
+	if err != nil {
 		return false, fmt.Errorf("read confirmation: %w", err)
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))

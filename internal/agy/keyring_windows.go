@@ -123,6 +123,9 @@ func (k *windowsKeyring) Delete(_ context.Context) error {
 	}
 	r1, _, e1 := procCredDelW.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0)
 	if r1 == 0 && !errors.Is(e1, syscall.Errno(winErrElementNotFound)) {
+		if errors.Is(e1, syscall.Errno(winErrNoSuchLogonSession)) {
+			return ErrKeyringUnavailable
+		}
 		return fmt.Errorf("wincred delete failed: %w", e1)
 	}
 	return nil

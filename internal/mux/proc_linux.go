@@ -215,6 +215,10 @@ func readProcPPID(pid int) int {
 	return ppid
 }
 
+func isSelfDescendantOf(ancestorPID int) bool {
+	return isDescendantOf(os.Getpid(), ancestorPID)
+}
+
 func isDescendantOf(pid, ancestorPID int) bool {
 	if pid <= 0 || ancestorPID <= 0 {
 		return false

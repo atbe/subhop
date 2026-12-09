@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/atbe/subhop/internal/lock"
@@ -234,6 +236,20 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 		}
 	}
 
+	// Before checking unresolved intents or POSTing a stored refresh token,
+	// reconcile any fresher verified token from live credentials so a token
+	// already rotated by native Claude Code is never overwritten or falsely quarantined.
+	if isActive {
+		if reconciled, ok := p.reconcileLiveForAccount(ctx, acctID); ok && reconciled != nil {
+			if rOAuth, parseErr := reconciled.ParseOAuth(); parseErr == nil {
+				now := p.clock()
+				if exp := rOAuth.AccessExpiresAtTime(); rOAuth.AccessToken != "" && exp != nil && exp.After(now.Add(60*time.Second)) {
+					return reconciled, nil
+				}
+			}
+		}
+	}
+
 	// Check for an unresolved prior refresh intent (crash between POST and persist).
 	intent, err := p.vault.ReadRefreshIntent(ProviderName, acctID)
 	if err != nil {
@@ -262,6 +278,11 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 		return nil, fmt.Errorf("account %s has no refresh token", acctID)
 	}
 
+	// Abort before writing intent if caller context is already canceled.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	beforeFP := snap.Fingerprint()
 	secrets := collectOAuthSecrets(oauth)
 
@@ -275,7 +296,11 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 		return nil, fmt.Errorf("write refresh intent: %w", err)
 	}
 
-	refreshed, statusCode, bodyText, postErr := p.postTokenRefresh(ctx, oauth.RefreshToken)
+	// Detach single-use token POST & persistence from interactive caller cancellation
+	// (e.g. quitting the TUI) once committed to send, bounded by RefreshHTTPTimeout,
+	// so an already-consumed rotation is not dropped mid-flight.
+	postCtx := context.WithoutCancel(ctx)
+	refreshed, statusCode, bodyText, sentOnWire, postErr := p.postTokenRefresh(postCtx, oauth.RefreshToken)
 
 	// Test hook to simulate crash immediately after server POST before persisting successor.
 	if postErr == nil && p.afterRefreshPOST != nil {
@@ -286,21 +311,34 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	}
 
 	if postErr != nil {
+		if !sentOnWire {
+			// Request failed before any bytes were written to the server (offline, DNS,
+			// connection refused, or pre-send cancellation): grant was NOT consumed.
+			_ = p.vault.ClearRefreshIntent(ProviderName, acctID)
+			return nil, redactSecrets(fmt.Errorf("token refresh request failed before send: %w", postErr), secrets...)
+		}
 		// Uncertain outcome: server may have consumed the single-use refresh token.
 		// Leave RefreshIntent in place AND quarantine the slot.
-		p.quarantineSlot(ctx, acctID, "uncertain refresh outcome; reconcile or re-login")
+		p.quarantineSlot(postCtx, acctID, "uncertain refresh outcome; reconcile or re-login")
 		return nil, redactSecrets(fmt.Errorf("token refresh request failed: %w", postErr), secrets...)
 	}
 
 	if statusCode != http.StatusOK {
 		if statusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(bodyText), "invalid_grant") {
-			p.quarantineSlot(ctx, acctID, "refresh token rejected (invalid_grant); re-login required")
+			// Re-check live credentials in case native Claude rotated concurrently while POST ran.
+			if isActive {
+				if reconciled, ok := p.reconcileLiveForAccount(postCtx, acctID); ok && reconciled != nil {
+					_ = p.vault.ClearRefreshIntent(ProviderName, acctID)
+					return reconciled, nil
+				}
+			}
+			p.quarantineSlot(postCtx, acctID, "refresh token rejected (invalid_grant); re-login required")
 			_ = p.vault.ClearRefreshIntent(ProviderName, acctID)
 			return nil, fmt.Errorf("account %s refresh token rejected (invalid_grant); re-login required", acctID)
 		}
 		if statusCode >= 500 {
 			// Server 5xx could have rotated server-side before failing response.
-			p.quarantineSlot(ctx, acctID, fmt.Sprintf("uncertain refresh outcome (HTTP %d); reconcile or re-login", statusCode))
+			p.quarantineSlot(postCtx, acctID, fmt.Sprintf("uncertain refresh outcome (HTTP %d); reconcile or re-login", statusCode))
 			return nil, fmt.Errorf("token refresh failed with HTTP %d; slot quarantined", statusCode)
 		}
 		// 4xx other than invalid_grant (e.g. 429 rate limit): grant not consumed.
@@ -309,7 +347,7 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	}
 
 	if strings.TrimSpace(refreshed.AccessToken) == "" {
-		p.quarantineSlot(ctx, acctID, "empty access token in refresh response; reconcile or re-login")
+		p.quarantineSlot(postCtx, acctID, "empty access token in refresh response; reconcile or re-login")
 		return nil, errors.New("token refresh returned empty access_token")
 	}
 
@@ -339,14 +377,14 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	snap.UpdatedAt = p.clock()
 
 	// Persist successor to vault and registry under short ToolLock.
-	if err := p.persistRefreshedSnapshot(ctx, snap); err != nil {
+	if err := p.persistRefreshedSnapshot(postCtx, snap); err != nil {
 		return nil, redactSecrets(err, secrets...)
 	}
 
 	// Always re-check live ownership under the Claude lock triad after POST:
 	// even if the slot was inactive pre-POST, it may have become active while
 	// POST was in flight, so live must never be left holding the spent token.
-	if err := p.syncRefreshedToLive(ctx, snap, beforeFP); err != nil {
+	if err := p.syncRefreshedToLive(postCtx, snap, beforeFP); err != nil {
 		return nil, redactSecrets(fmt.Errorf("sync refreshed credentials to live: %w", err), secrets...)
 	}
 
@@ -357,9 +395,22 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	return snap, nil
 }
 
-func (p *Provider) postTokenRefresh(ctx context.Context, refreshToken string) (tokenRefreshResponse, int, string, error) {
+func (p *Provider) postTokenRefresh(ctx context.Context, refreshToken string) (tokenRefreshResponse, int, string, bool, error) {
 	tctx, cancel := context.WithTimeout(ctx, RefreshHTTPTimeout)
 	defer cancel()
+
+	var wroteHeaders atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() {
+			wroteHeaders.Store(true)
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteHeaders.Store(true)
+			}
+		},
+	}
+	tctx = httptrace.WithClientTrace(tctx, trace)
 
 	payload, err := json.Marshal(tokenRefreshRequest{
 		GrantType:    "refresh_token",
@@ -367,28 +418,28 @@ func (p *Provider) postTokenRefresh(ctx context.Context, refreshToken string) (t
 		ClientID:     p.oauthClientID,
 	})
 	if err != nil {
-		return tokenRefreshResponse{}, 0, "", err
+		return tokenRefreshResponse{}, 0, "", false, err
 	}
 	req, err := http.NewRequestWithContext(tctx, http.MethodPost, p.tokenURL, bytes.NewReader(payload))
 	if err != nil {
-		return tokenRefreshResponse{}, 0, "", err
+		return tokenRefreshResponse{}, 0, "", false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return tokenRefreshResponse{}, 0, "", err
+		return tokenRefreshResponse{}, 0, "", wroteHeaders.Load(), err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
-		return tokenRefreshResponse{}, resp.StatusCode, "", err
+		return tokenRefreshResponse{}, resp.StatusCode, "", true, err
 	}
 	var parsed tokenRefreshResponse
 	_ = json.Unmarshal(body, &parsed)
-	return parsed, resp.StatusCode, string(body), nil
+	return parsed, resp.StatusCode, string(body), true, nil
 }
 
 func (p *Provider) persistRefreshedSnapshot(ctx context.Context, snap *Snapshot) error {
@@ -513,6 +564,16 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 			Error:        errMsg,
 			BackoffUntil: backoff,
 		}, nil
+	}
+
+	// Reconcile any fresher verified live credentials into the vault before using
+	// the snapshot (prevents posting a spent refresh token when native Claude Code
+	// rotated tokens on disk, and self-heals false quarantine on active slots).
+	if isActive {
+		if reconciled, ok := p.reconcileLiveForAccount(ctx, acct.ID); ok && reconciled != nil {
+			acct.Quarantined = false
+			acct.QuarantineMsg = ""
+		}
 	}
 
 	// Best-effort local CLI auth status check for active account.

@@ -69,9 +69,9 @@ subhop login --provider claude --alias personal --activate
 Inside the interactive TUI (`subhop` or `subhop use`):
 - `↑` / `↓` (or `j` / `k`) moves between accounts
 - `Tab` (or `←` / `→`) filters `All` / `Claude` / `Antigravity`
-- `r` force-refreshes live quotas in place
+- `r` force-refreshes live quotas asynchronously in place
 - `1`-`9` jumps straight to a slot
-- `Enter` switches atomically, `q` / `Esc` exits cleanly
+- `Enter` switches atomically (and for Antigravity, offers to reload idle/stalled `rex`/`tmux` panes inline, or reloads automatically with `auto_reload: true` / `SUBHOP_AUTO_RELOAD=1`), `q` / `Esc` exits cleanly
 
 ---
 
@@ -104,7 +104,7 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `rotate` | Switch to the highest-headroom eligible account (`--provider`, `--family gemini\|3p`, `--dry-run`) |
 | `run` | Launch an isolated parallel `claude` or `agy` session (`--follow-active`, `--cross-account-resume`, `--resume <id>`) |
 | `alias` / `remove` (`rm`) | Manage aliases or remove saved vault slots (`--yes` required in non-TTY) |
-| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--passphrase-file` / `--passphrase-stdin` / env) |
+| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--provider claude\|agy`, `--passphrase-file` / `--passphrase-stdin` / env) |
 | `backup` / `restore` / `rebuild` | Manage vault backups, reconstruct `registry.json`, or recover crash journals |
 | `init` / `doctor` / `config` | One-step onboarding, read-only health audit, and `config.json` inspection |
 | `completion` | Dynamic `bash`, `zsh`, and `fish` completions with live saved-account lookup |
@@ -114,12 +114,15 @@ See [docs/cli.md](docs/cli.md) for every flag, environment variable, and trouble
 
 ---
 
-## Formally verified switch protocol (TLA+)
+## Formally verified protocols (TLA+)
 
-The switch, refresh-token consumption, crash-rollback, and stale-lock takeover protocol is modeled in [`specs/SwitchProtocol.tla`](specs/SwitchProtocol.tla) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit:
+Four critical state machines are modeled in TLA+ under [`specs/`](specs/) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit:
 
-- **Fixed spec (`SwitchProtocol.cfg`)**: 6 safety invariants (`MutualExclusion`, `NoSlotPoisoning`, `NoLostRefreshToken`, `LiveCredentialFresh`, `NoFreshLockStolen`, `NoUnjournaledSplitBrain`) verified across **71,439 generated / 24,424 distinct states** with 0 errors and deadlock checking enabled.
-- **4 Buggy counterexample configs**: Each fails deterministically with exit 12, proving every invariant catches real races.
+- **[`SwitchProtocol.tla`](specs/SwitchProtocol.tla)**: 6 safety invariants (`MutualExclusion`, `NoSlotPoisoning`, `NoLostRefreshToken`, `LiveCredentialFresh`, `NoFreshLockStolen`, `NoUnjournaledSplitBrain`) across **71,439 generated / 24,424 distinct states** + 4 buggy counterexamples.
+- **[`KeyringFallbackAndRecovery.tla`](specs/KeyringFallbackAndRecovery.tla)**: OS keyring outage fallback, split-brain prevention, and non-wedging journal recovery across **3,930 generated / 996 distinct states** + 3 buggy counterexamples.
+- **[`ReloadHandoff.tla`](specs/ReloadHandoff.tla)**: `rex`/`tmux` pane reload safety, flag preservation, shell-injection rejection, and orphaned-pane prevention across **5,428 generated / 3,582 distinct states** + 4 buggy counterexamples.
+- **[`LiveTokenReconcile.tla`](specs/LiveTokenReconcile.tla)**: Single-use refresh-token live reconciliation and false-quarantine self-healing across **50 generated / 20 distinct states** + 2 buggy counterexamples.
+- **13 Buggy counterexample configs total**: Each fails deterministically with exit 12, proving every invariant catches real races.
 
 ```sh
 task check   # fmt, golangci-lint, vet, race tests (>=70% cover), cross-compile, everystate TLA+

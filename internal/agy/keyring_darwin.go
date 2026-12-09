@@ -27,6 +27,29 @@ func newPlatformKeyring() Keyring {
 func (k *darwinKeyring) Available() bool { return k.bin != "" }
 func (k *darwinKeyring) IsCompact() bool { return false }
 
+func isDarwinKeyringUnavailable(stderr string, cctx context.Context) bool {
+	if errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(stderr))
+	if low == "" {
+		return false
+	}
+	markers := []string{
+		"user interaction is not allowed",
+		"errsecinteractionnotallowed",
+		"keychain is locked",
+		"no such keychain",
+		"not a valid keychain",
+	}
+	for _, m := range markers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func (k *darwinKeyring) Get(ctx context.Context) ([]byte, error) {
 	if !k.Available() {
 		return nil, ErrKeyringUnavailable
@@ -38,8 +61,12 @@ func (k *darwinKeyring) Get(ctx context.Context) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		if strings.Contains(stderr.String(), "could not be found") {
+		errMsg := strings.TrimSpace(stderr.String())
+		if strings.Contains(errMsg, "could not be found") {
 			return nil, ErrKeyringNotFound
+		}
+		if isDarwinKeyringUnavailable(errMsg, cctx) {
+			return nil, fmt.Errorf("%w: %s", ErrKeyringUnavailable, errMsg)
 		}
 		return nil, fmt.Errorf("macos keychain read failed: %w", err)
 	}
@@ -65,6 +92,9 @@ func (k *darwinKeyring) Set(ctx context.Context, payload []byte) error {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		msg := provider.RedactString(strings.TrimSpace(stderr.String()), string(payload), hexVal)
+		if isDarwinKeyringUnavailable(msg, cctx) {
+			return fmt.Errorf("%w: %s", ErrKeyringUnavailable, msg)
+		}
 		if msg != "" {
 			return fmt.Errorf("macos keychain write failed: %s", msg)
 		}
@@ -80,7 +110,16 @@ func (k *darwinKeyring) Delete(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, k.bin, "delete-generic-password", "-s", KeyringService, "-a", KeyringUser)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if strings.Contains(errMsg, "could not be found") {
+			return ErrKeyringNotFound
+		}
+		if isDarwinKeyringUnavailable(errMsg, cctx) {
+			return fmt.Errorf("%w: %s", ErrKeyringUnavailable, errMsg)
+		}
 		return fmt.Errorf("macos keychain delete failed: %w", err)
 	}
 	return nil

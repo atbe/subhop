@@ -431,6 +431,7 @@ func (a *App) cmdConfig(g GlobalFlags, args []string) int {
 	_, _ = fmt.Fprintf(a.Stdout, "Encrypt vault:    %v\n", settings.EncryptSnapshots)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy storage mode: %s\n", settings.AgyStorageMode)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy desktop sync: %v\n", settings.AgyDesktopSync)
+	_, _ = fmt.Fprintf(a.Stdout, "Auto reload:      %v\n", settings.AutoReload)
 	_, _ = fmt.Fprintf(a.Stdout, "Rotate threshold: %d%% (min backup: %d%%)\n", settings.RotateThreshold, settings.MinBackupQuota)
 	return 0
 }
@@ -439,15 +440,29 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("export")
 	outFlag := fs.String("out", "", "output path for encrypted archive")
 	outShort := fs.String("o", "", "output path for encrypted archive")
+	provFlag := fs.String("provider", "", "export only accounts for one provider (claude|agy)")
+	provShort := fs.String("p", "", "export only accounts for one provider (claude|agy)")
 	passFile := fs.String("passphrase-file", "", "read passphrase from regular file")
 	passStdin := fs.Bool("passphrase-stdin", false, "read passphrase from stdin")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{
-		"out": true, "o": true, "passphrase-file": true,
+		"out": true, "o": true, "provider": true, "p": true, "passphrase-file": true,
 	})); err != nil {
 		return 2
 	}
 	g.JSON = *jsonOut
+
+	provFilter := strings.TrimSpace(*provFlag)
+	if provFilter == "" {
+		provFilter = strings.TrimSpace(*provShort)
+	}
+	if provFilter != "" {
+		p, err := a.providerByName(provFilter)
+		if err != nil {
+			return a.fail(g, 2, err)
+		}
+		provFilter = p.Name()
+	}
 
 	outPath := strings.TrimSpace(*outFlag)
 	if outPath == "" {
@@ -457,7 +472,7 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 		outPath = strings.TrimSpace(fs.Arg(0))
 	}
 	if outPath == "" {
-		return a.fail(g, 2, errors.New("output path required (usage: subhop export -o <file> [--passphrase-file <path> | --passphrase-stdin])"))
+		return a.fail(g, 2, errors.New("output path required (usage: subhop export [-p claude|agy] -o <file> [--passphrase-file <path> | --passphrase-stdin])"))
 	}
 
 	passphrase, err := ReadPassphrase(a.Stdin, a.Stderr, *passFile, *passStdin, a.Getenv, a.IsTTY(), true)
@@ -471,14 +486,35 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 	defer func() { _ = h.Unlock() }()
 
-	if err := store.ExportBundle(a.Vault, passphrase, outPath); err != nil {
+	res, err := store.ExportBundleWithOptions(a.Vault, passphrase, outPath, store.ExportOptions{Provider: provFilter})
+	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	var warnings []string
+	if res.Providers["claude"] > 0 {
+		warnings = append(warnings, fmt.Sprintf("archive includes %d Claude account(s): Anthropic refresh tokens are single-use and must not be active on multiple machines simultaneously (use --provider agy for cross-machine sync)", res.Providers["claude"]))
+	}
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{"ok": true, "path": outPath, "format": "subhop-export:v1"})
+		out := map[string]any{
+			"ok":        true,
+			"path":      outPath,
+			"format":    "subhop-export:v1",
+			"count":     res.Count,
+			"providers": res.Providers,
+		}
+		if provFilter != "" {
+			out["provider"] = provFilter
+		}
+		if len(warnings) > 0 {
+			out["warnings"] = warnings
+		}
+		return writeJSON(a.Stdout, out)
 	}
 	if !g.Quiet {
-		_, _ = fmt.Fprintf(a.Stdout, "Exported encrypted archive to %s\n", outPath)
+		for _, w := range warnings {
+			_, _ = fmt.Fprintf(a.Stderr, "Warning: %s\n", w)
+		}
+		_, _ = fmt.Fprintf(a.Stdout, "Exported %d account(s) to %s\n", res.Count, outPath)
 	}
 	return 0
 }
@@ -487,18 +523,32 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("import")
 	inFlag := fs.String("in", "", "input path of encrypted archive")
 	inShort := fs.String("i", "", "input path of encrypted archive")
-	purge := fs.Bool("purge", false, "replace all existing vault accounts with imported archive")
+	provFlag := fs.String("provider", "", "import only accounts for one provider (claude|agy)")
+	provShort := fs.String("p", "", "import only accounts for one provider (claude|agy)")
+	purge := fs.Bool("purge", false, "replace existing vault accounts (scoped to --provider when set) with imported archive")
 	yes := fs.Bool("yes", false, "confirm destructive --purge without prompting")
 	yesShort := fs.Bool("y", false, "confirm destructive --purge without prompting")
 	passFile := fs.String("passphrase-file", "", "read passphrase from regular file")
 	passStdin := fs.Bool("passphrase-stdin", false, "read passphrase from stdin")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{
-		"in": true, "i": true, "passphrase-file": true,
+		"in": true, "i": true, "provider": true, "p": true, "passphrase-file": true,
 	})); err != nil {
 		return 2
 	}
 	g.JSON = *jsonOut
+
+	provFilter := strings.TrimSpace(*provFlag)
+	if provFilter == "" {
+		provFilter = strings.TrimSpace(*provShort)
+	}
+	if provFilter != "" {
+		p, err := a.providerByName(provFilter)
+		if err != nil {
+			return a.fail(g, 2, err)
+		}
+		provFilter = p.Name()
+	}
 
 	inPath := strings.TrimSpace(*inFlag)
 	if inPath == "" {
@@ -508,11 +558,15 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 		inPath = strings.TrimSpace(fs.Arg(0))
 	}
 	if inPath == "" {
-		return a.fail(g, 2, errors.New("input archive path required (usage: subhop import <file> [--purge --yes])"))
+		return a.fail(g, 2, errors.New("input archive path required (usage: subhop import [-p claude|agy] <file> [--purge --yes])"))
 	}
 
 	if *purge {
-		ok, err := Confirm(a.Stdin, a.Stderr, "Purge all existing vault accounts and replace from archive?", *yes || *yesShort, a.IsTTY())
+		prompt := "Purge all existing vault accounts and replace from archive?"
+		if provFilter != "" {
+			prompt = fmt.Sprintf("Purge existing %s vault accounts and replace from archive?", provFilter)
+		}
+		ok, err := Confirm(a.Stdin, a.Stderr, prompt, *yes || *yesShort, a.IsTTY())
 		if err != nil {
 			return a.fail(g, 1, err)
 		}
@@ -536,15 +590,38 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 	defer func() { _ = h.Unlock() }()
 
-	count, err := store.ImportBundle(a.Vault, passphrase, inPath, *purge)
+	res, err := store.ImportBundleWithOptions(a.Vault, passphrase, inPath, store.ImportOptions{
+		Provider: provFilter,
+		Purge:    *purge,
+	})
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	var warnings []string
+	if res.Providers["claude"] > 0 {
+		warnings = append(warnings, fmt.Sprintf("imported %d Claude account(s): Anthropic refresh tokens are single-use and must not be active on multiple machines simultaneously", res.Providers["claude"]))
+	}
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{"ok": true, "imported": count, "purged": *purge})
+		out := map[string]any{
+			"ok":        true,
+			"imported":  res.Imported,
+			"skipped":   res.Skipped,
+			"purged":    *purge,
+			"providers": res.Providers,
+		}
+		if provFilter != "" {
+			out["provider"] = provFilter
+		}
+		if len(warnings) > 0 {
+			out["warnings"] = warnings
+		}
+		return writeJSON(a.Stdout, out)
 	}
 	if !g.Quiet {
-		_, _ = fmt.Fprintf(a.Stdout, "Imported %d account(s) from %s\n", count, inPath)
+		for _, w := range warnings {
+			_, _ = fmt.Fprintf(a.Stderr, "Warning: %s\n", w)
+		}
+		_, _ = fmt.Fprintf(a.Stdout, "Imported %d account(s) from %s\n", res.Imported, inPath)
 	}
 	return 0
 }

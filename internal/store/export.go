@@ -49,24 +49,64 @@ func exportAAD(env exportEnvelope) []byte {
 	return []byte(fmt.Sprintf("%s|%s|%d|%s", env.Format, env.KDF, env.Iterations, env.Salt))
 }
 
+// ExportOptions controls optional filtering on ExportBundleWithOptions.
+type ExportOptions struct {
+	Provider string // optional: "claude" or "agy"; empty exports all providers
+}
+
+// ExportResult reports what ExportBundleWithOptions wrote.
+type ExportResult struct {
+	Count     int
+	Providers map[string]int
+}
+
+// ImportOptions controls ImportBundleWithOptions.
+type ImportOptions struct {
+	Provider string // optional: "claude" or "agy"; empty imports all providers in archive
+	Purge    bool
+}
+
+// ImportResult reports what ImportBundleWithOptions imported.
+type ImportResult struct {
+	Imported  int
+	Skipped   int
+	Providers map[string]int
+}
+
 // ExportBundle writes a versioned, PBKDF2-HMAC-SHA256 + AES-256-GCM authenticated
 // archive of all vault accounts to outPath (0600).
 func ExportBundle(v *Vault, passphrase []byte, outPath string) error {
+	_, err := ExportBundleWithOptions(v, passphrase, outPath, ExportOptions{})
+	return err
+}
+
+// ExportBundleWithOptions writes a versioned, PBKDF2-HMAC-SHA256 + AES-256-GCM
+// authenticated archive of matching vault accounts to outPath (0600).
+func ExportBundleWithOptions(v *Vault, passphrase []byte, outPath string, opts ExportOptions) (ExportResult, error) {
 	if len(passphrase) == 0 {
-		return errors.New("passphrase must not be empty")
+		return ExportResult{}, errors.New("passphrase must not be empty")
+	}
+	if opts.Provider != "" {
+		if err := v.ValidateProvider(opts.Provider); err != nil {
+			return ExportResult{}, err
+		}
 	}
 	reg, err := v.LoadRegistry()
 	if err != nil {
-		return fmt.Errorf("load registry for export: %w", err)
+		return ExportResult{}, fmt.Errorf("load registry for export: %w", err)
 	}
 	payload := exportPayload{
 		SchemaVersion: 1,
 		Accounts:      make([]exportAccount, 0, len(reg.Accounts)),
 	}
+	provCounts := make(map[string]int)
 	for _, acct := range reg.Accounts {
+		if opts.Provider != "" && acct.Provider != opts.Provider {
+			continue
+		}
 		snap, err := v.ReadSnapshot(acct.Provider, acct.ID)
 		if err != nil {
-			return fmt.Errorf("read snapshot %s/%s: %w", acct.Provider, acct.ID, err)
+			return ExportResult{}, fmt.Errorf("read snapshot %s/%s: %w", acct.Provider, acct.ID, err)
 		}
 		ea := exportAccount{
 			Record:   acct,
@@ -80,32 +120,36 @@ func ExportBundle(v *Vault, passphrase []byte, outPath string) error {
 			}
 		}
 		payload.Accounts = append(payload.Accounts, ea)
+		provCounts[acct.Provider]++
+	}
+	if opts.Provider != "" && len(payload.Accounts) == 0 {
+		return ExportResult{}, fmt.Errorf("no saved %s accounts to export", opts.Provider)
 	}
 
 	plainJSON, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("encode export payload: %w", err)
+		return ExportResult{}, fmt.Errorf("encode export payload: %w", err)
 	}
 
 	salt := make([]byte, exportSaltBytes)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-		return fmt.Errorf("generate salt: %w", err)
+		return ExportResult{}, fmt.Errorf("generate salt: %w", err)
 	}
 	derivedKey, err := pbkdf2.Key(sha256.New, string(passphrase), salt, exportIterations, aesKeySize)
 	if err != nil {
-		return fmt.Errorf("derive export key: %w", err)
+		return ExportResult{}, fmt.Errorf("derive export key: %w", err)
 	}
 	block, err := aes.NewCipher(derivedKey)
 	if err != nil {
-		return fmt.Errorf("new aes cipher: %w", err)
+		return ExportResult{}, fmt.Errorf("new aes cipher: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return fmt.Errorf("new gcm: %w", err)
+		return ExportResult{}, fmt.Errorf("new gcm: %w", err)
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return fmt.Errorf("generate nonce: %w", err)
+		return ExportResult{}, fmt.Errorf("generate nonce: %w", err)
 	}
 
 	env := exportEnvelope{
@@ -121,71 +165,89 @@ func ExportBundle(v *Vault, passphrase []byte, outPath string) error {
 
 	encoded, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode export envelope: %w", err)
+		return ExportResult{}, fmt.Errorf("encode export envelope: %w", err)
 	}
 	encoded = append(encoded, '\n')
-	return WriteFileAtomic(outPath, encoded, 0o600)
+	if err := WriteFileAtomic(outPath, encoded, 0o600); err != nil {
+		return ExportResult{}, err
+	}
+	return ExportResult{
+		Count:     len(payload.Accounts),
+		Providers: provCounts,
+	}, nil
 }
 
 // ImportBundle authenticates, decrypts, and validates the entire bundle in memory
 // before writing any snapshots or mutating the registry.
 func ImportBundle(v *Vault, passphrase []byte, inPath string, purge bool) (int, error) {
+	res, err := ImportBundleWithOptions(v, passphrase, inPath, ImportOptions{Purge: purge})
+	return res.Imported, err
+}
+
+// ImportBundleWithOptions authenticates, decrypts, and validates the entire bundle
+// in memory before writing matching snapshots or mutating the registry.
+func ImportBundleWithOptions(v *Vault, passphrase []byte, inPath string, opts ImportOptions) (ImportResult, error) {
 	if len(passphrase) == 0 {
-		return 0, errors.New("passphrase must not be empty")
+		return ImportResult{}, errors.New("passphrase must not be empty")
+	}
+	if opts.Provider != "" {
+		if err := v.ValidateProvider(opts.Provider); err != nil {
+			return ImportResult{}, err
+		}
 	}
 	raw, err := ReadFileNoFollow(inPath, maxImportBytes)
 	if err != nil {
-		return 0, fmt.Errorf("read import bundle: %w", err)
+		return ImportResult{}, fmt.Errorf("read import bundle: %w", err)
 	}
 	var env exportEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return 0, fmt.Errorf("parse export envelope: %w", err)
+		return ImportResult{}, fmt.Errorf("parse export envelope: %w", err)
 	}
 	if env.Format != exportFormatVersion {
-		return 0, fmt.Errorf("unsupported export format %q", env.Format)
+		return ImportResult{}, fmt.Errorf("unsupported export format %q", env.Format)
 	}
 	if env.KDF != exportKDF {
-		return 0, fmt.Errorf("unsupported export KDF %q", env.KDF)
+		return ImportResult{}, fmt.Errorf("unsupported export KDF %q", env.KDF)
 	}
 	if env.Iterations < exportMinIterations || env.Iterations > exportMaxIterations {
-		return 0, fmt.Errorf("invalid PBKDF2 iteration count %d", env.Iterations)
+		return ImportResult{}, fmt.Errorf("invalid PBKDF2 iteration count %d", env.Iterations)
 	}
 	salt, err := base64.StdEncoding.DecodeString(env.Salt)
 	if err != nil || len(salt) < 8 {
-		return 0, errors.New("invalid export salt")
+		return ImportResult{}, errors.New("invalid export salt")
 	}
 	nonce, err := base64.StdEncoding.DecodeString(env.Nonce)
 	if err != nil {
-		return 0, errors.New("invalid export nonce")
+		return ImportResult{}, errors.New("invalid export nonce")
 	}
 	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
 	if err != nil {
-		return 0, errors.New("invalid export ciphertext")
+		return ImportResult{}, errors.New("invalid export ciphertext")
 	}
 
 	derivedKey, err := pbkdf2.Key(sha256.New, string(passphrase), salt, env.Iterations, aesKeySize)
 	if err != nil {
-		return 0, fmt.Errorf("derive import key: %w", err)
+		return ImportResult{}, fmt.Errorf("derive import key: %w", err)
 	}
 	block, err := aes.NewCipher(derivedKey)
 	if err != nil {
-		return 0, fmt.Errorf("new aes cipher: %w", err)
+		return ImportResult{}, fmt.Errorf("new aes cipher: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return 0, fmt.Errorf("new gcm: %w", err)
+		return ImportResult{}, fmt.Errorf("new gcm: %w", err)
 	}
 	if len(nonce) != gcm.NonceSize() {
-		return 0, errors.New("invalid export nonce size")
+		return ImportResult{}, errors.New("invalid export nonce size")
 	}
 	plainJSON, err := gcm.Open(nil, nonce, ciphertext, exportAAD(env))
 	if err != nil {
-		return 0, errors.New("failed to authenticate/decrypt export bundle (wrong passphrase or tampered file)")
+		return ImportResult{}, errors.New("failed to authenticate/decrypt export bundle (wrong passphrase or tampered file)")
 	}
 
 	var payload exportPayload
 	if err := json.Unmarshal(plainJSON, &payload); err != nil {
-		return 0, fmt.Errorf("parse decrypted payload: %w", err)
+		return ImportResult{}, fmt.Errorf("parse decrypted payload: %w", err)
 	}
 
 	// Validate ALL accounts, IDs, providers, snapshots, and sidecars before any mutation.
@@ -195,27 +257,32 @@ func ImportBundle(v *Vault, passphrase []byte, inPath string, purge bool) (int, 
 		sidecars map[string][]byte
 	}
 	decoded := make([]decodedAccount, 0, len(payload.Accounts))
+	skipped := 0
 	for i, ea := range payload.Accounts {
 		if err := v.ValidateProvider(ea.Record.Provider); err != nil {
-			return 0, fmt.Errorf("account[%d]: %w", i, err)
+			return ImportResult{}, fmt.Errorf("account[%d]: %w", i, err)
 		}
 		if err := v.ValidateID(ea.Record.ID); err != nil {
-			return 0, fmt.Errorf("account[%d]: %w", i, err)
+			return ImportResult{}, fmt.Errorf("account[%d]: %w", i, err)
 		}
 		snap, err := base64.StdEncoding.DecodeString(ea.Snapshot)
 		if err != nil || len(snap) == 0 {
-			return 0, fmt.Errorf("account[%d]: invalid snapshot data", i)
+			return ImportResult{}, fmt.Errorf("account[%d]: invalid snapshot data", i)
 		}
 		sidecars := make(map[string][]byte, len(ea.Sidecars))
 		for suffix, b64 := range ea.Sidecars {
 			if _, err := v.sidecarRelPath(ea.Record.Provider, ea.Record.ID, suffix); err != nil {
-				return 0, fmt.Errorf("account[%d] sidecar %q: %w", i, suffix, err)
+				return ImportResult{}, fmt.Errorf("account[%d] sidecar %q: %w", i, suffix, err)
 			}
 			val, err := base64.StdEncoding.DecodeString(b64)
 			if err != nil {
-				return 0, fmt.Errorf("account[%d] sidecar %q: invalid base64", i, suffix)
+				return ImportResult{}, fmt.Errorf("account[%d] sidecar %q: invalid base64", i, suffix)
 			}
 			sidecars[suffix] = val
+		}
+		if opts.Provider != "" && ea.Record.Provider != opts.Provider {
+			skipped++
+			continue
 		}
 		decoded = append(decoded, decodedAccount{
 			record:   ea.Record,
@@ -225,13 +292,28 @@ func ImportBundle(v *Vault, passphrase []byte, inPath string, purge bool) (int, 
 	}
 
 	prev, err := v.LoadRegistry()
-	if err != nil && !purge {
-		return 0, err
+	if err != nil && !opts.Purge {
+		return ImportResult{}, err
 	}
 
 	var reg *Registry
-	if purge {
-		reg = NewRegistry()
+	if opts.Purge {
+		if opts.Provider != "" && prev != nil {
+			// Provider-scoped purge preserves all other providers' accounts and state.
+			reg = NewRegistry()
+			for pname, ps := range prev.Providers {
+				if pname != opts.Provider {
+					reg.Providers[pname] = ps
+				}
+			}
+			for _, acct := range prev.Accounts {
+				if acct.Provider != opts.Provider {
+					reg.Accounts = append(reg.Accounts, acct)
+				}
+			}
+		} else {
+			reg = NewRegistry()
+		}
 	} else {
 		reg = prev
 	}
@@ -266,6 +348,7 @@ func ImportBundle(v *Vault, passphrase []byte, inPath string, purge bool) (int, 
 	}
 
 	importedSet := make(map[string]bool, len(decoded))
+	provCounts := make(map[string]int)
 	for _, d := range decoded {
 		w := writtenItem{
 			provider:  d.record.Provider,
@@ -287,26 +370,30 @@ func ImportBundle(v *Vault, passphrase []byte, inPath string, purge bool) (int, 
 		}
 		if err := v.WriteSnapshot(d.record.Provider, d.record.ID, d.snapshot); err != nil {
 			rollbackWritten()
-			return 0, err
+			return ImportResult{}, err
 		}
 		written = append(written, w)
 		for suffix, val := range d.sidecars {
 			if err := v.WriteSidecar(d.record.Provider, d.record.ID, suffix, val); err != nil {
 				rollbackWritten()
-				return 0, err
+				return ImportResult{}, err
 			}
 		}
 		reg.UpsertAccount(d.record)
 		importedSet[d.record.Provider+":"+d.record.ID] = true
+		provCounts[d.record.Provider]++
 	}
 
 	// Commit new registry BEFORE pruning retired accounts under --purge.
 	if err := v.SaveRegistry(reg); err != nil {
 		rollbackWritten()
-		return 0, err
+		return ImportResult{}, err
 	}
-	if purge && prev != nil {
+	if opts.Purge && prev != nil {
 		for _, old := range prev.Accounts {
+			if opts.Provider != "" && old.Provider != opts.Provider {
+				continue
+			}
 			if importedSet[old.Provider+":"+old.ID] {
 				continue
 			}
@@ -314,5 +401,9 @@ func ImportBundle(v *Vault, passphrase []byte, inPath string, purge bool) (int, 
 			_ = v.DeleteSidecar(old.Provider, old.ID, "installation_id")
 		}
 	}
-	return len(decoded), nil
+	return ImportResult{
+		Imported:  len(decoded),
+		Skipped:   skipped,
+		Providers: provCounts,
+	}, nil
 }

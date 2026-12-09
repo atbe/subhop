@@ -77,11 +77,16 @@ fallback_go_install() {
     echo "Install Go 1.24+ or download a release manually from https://github.com/$REPO/releases" >&2
     exit 1
   fi
-  echo "Falling back to: go install github.com/$REPO@latest"
+  target_ref="latest"
+  if [ -n "$PINNED_VERSION" ]; then
+    target_ref="$PINNED_VERSION"
+  fi
+  echo "Falling back to: go install github.com/$REPO@$target_ref"
   mkdir -p "$INSTALL_DIR"
-  GOBIN="$INSTALL_DIR" go install "github.com/$REPO@latest"
+  GOBIN="$INSTALL_DIR" go install "github.com/$REPO@$target_ref"
 }
 
+PINNED_VERSION="$VERSION"
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
 
@@ -109,8 +114,11 @@ if [ -n "$VERSION" ]; then
   ARCHIVE="subhop_${VERSION}_${OS}_${ARCH}.tar.gz"
   BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
   echo "Downloading subhop $VERSION ($OS/$ARCH)..."
-  if curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR_WORK/$ARCHIVE" 2>/dev/null \
-    && curl -fsSL "$BASE_URL/checksums.txt" -o "$TMPDIR_WORK/checksums.txt" 2>/dev/null; then
+  if curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR_WORK/$ARCHIVE" 2>/dev/null; then
+    if ! curl -fsSL "$BASE_URL/checksums.txt" -o "$TMPDIR_WORK/checksums.txt" 2>/dev/null; then
+      echo "error: downloaded $ARCHIVE but failed to download checksums.txt; refusing unverified install" >&2
+      exit 1
+    fi
     EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) {print $1; exit}' "$TMPDIR_WORK/checksums.txt")"
     if [ -z "$EXPECTED" ]; then
       echo "error: checksum entry for $ARCHIVE not found in checksums.txt" >&2

@@ -31,7 +31,7 @@ func NewTmux(bin string, getenv func(string) string) *Tmux {
 
 func (t *Tmux) Name() string { return "tmux" }
 
-const tmuxListFormat = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{pane_pid}\t#{pane_tty}"
+const tmuxListFormat = "#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_id}\x1f#{pane_current_command}\x1f#{pane_current_path}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_in_mode}\x1f#{pane_title}"
 
 func (t *Tmux) ListPanes(ctx context.Context, sessionFilter string) ([]Pane, error) {
 	out, err := t.run(ctx, "list-panes", "-a", "-F", tmuxListFormat)
@@ -55,44 +55,79 @@ func (t *Tmux) ListPanes(ctx context.Context, sessionFilter string) ([]Pane, err
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 4 {
-			continue
+		var (
+			sessName, winIdx, paneIdx, paneID, curCmd, curPath, title, paneTTY string
+			panePID                                                            int
+			inCopyMode                                                         bool
+		)
+		if strings.Contains(line, "\x1f") {
+			parts := strings.SplitN(line, "\x1f", 10)
+			if len(parts) < 4 {
+				continue
+			}
+			sessName = parts[0]
+			winIdx = parts[1]
+			paneIdx = parts[2]
+			paneID = parts[3]
+			if len(parts) > 4 {
+				curCmd = parts[4]
+			}
+			if len(parts) > 5 {
+				curPath = parts[5]
+			}
+			if len(parts) > 6 {
+				if parsed, perr := strconv.Atoi(strings.TrimSpace(parts[6])); perr == nil {
+					panePID = parsed
+				}
+			}
+			if len(parts) > 7 {
+				paneTTY = strings.TrimSpace(parts[7])
+			}
+			if len(parts) > 8 {
+				inCopyMode = strings.TrimSpace(parts[8]) == "1"
+			}
+			if len(parts) > 9 {
+				title = parts[9]
+			}
+		} else {
+			parts := strings.Split(line, "\t")
+			if len(parts) < 4 {
+				continue
+			}
+			sessName = parts[0]
+			winIdx = parts[1]
+			paneIdx = parts[2]
+			paneID = parts[3]
+			if len(parts) > 4 {
+				curCmd = parts[4]
+			}
+			if len(parts) > 5 {
+				curPath = parts[5]
+			}
+			if len(parts) > 6 {
+				title = parts[6]
+			}
+			if len(parts) > 7 {
+				if parsed, perr := strconv.Atoi(strings.TrimSpace(parts[7])); perr == nil {
+					panePID = parsed
+				}
+			}
+			if len(parts) > 8 {
+				paneTTY = strings.TrimSpace(parts[8])
+			}
+			if len(parts) > 9 {
+				inCopyMode = strings.TrimSpace(parts[9]) == "1"
+			}
 		}
-		sessName := parts[0]
 		if filter != "" && sessName != filter {
 			continue
 		}
 		matchedSession = true
-		winIdx := parts[1]
-		paneIdx := parts[2]
-		paneID := parts[3]
-		curCmd := ""
-		curPath := ""
-		title := ""
-		if len(parts) > 4 {
-			curCmd = parts[4]
-		}
-		if len(parts) > 5 {
-			curPath = parts[5]
-		}
-		if len(parts) > 6 {
-			title = parts[6]
-		}
-		var panePID int
-		var paneTTY string
-		if len(parts) > 7 {
-			if parsed, perr := strconv.Atoi(strings.TrimSpace(parts[7])); perr == nil {
-				panePID = parsed
-			}
-		}
-		if len(parts) > 8 {
-			paneTTY = strings.TrimSpace(parts[8])
-		}
 		label := title
 		if label == "" {
 			label = curCmd
 		}
+		isSelf := (selfPane != "" && paneID == selfPane) || (panePID > 0 && isSelfDescendantOf(panePID))
 		panes = append(panes, Pane{
 			ID:             paneID,
 			Session:        sessName,
@@ -102,7 +137,8 @@ func (t *Tmux) ListPanes(ctx context.Context, sessionFilter string) ([]Pane, err
 			CurrentPath:    curPath,
 			PID:            panePID,
 			TTY:            paneTTY,
-			IsSelf:         selfPane != "" && paneID == selfPane,
+			IsSelf:         isSelf,
+			InCopyMode:     inCopyMode,
 		})
 	}
 

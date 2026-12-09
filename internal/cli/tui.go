@@ -79,28 +79,50 @@ func parseKeyEvents(data []byte) []keyEvent {
 	for i := 0; i < len(data); {
 		b := data[i]
 		if b == 0x1b {
-			if i+2 < len(data) && (data[i+1] == '[' || data[i+1] == 'O') {
+			if i+1 < len(data) && data[i+1] == '[' {
+				// Parse full CSI sequence: ESC [ (0x30..0x3f)* (0x20..0x2f)* (0x40..0x7e)
+				// so multi-byte sequences (PageUp \x1b[5~, Shift+Arrow \x1b[1;2A, mouse)
+				// never spill trailing digits into keyJump.
+				j := i + 2
+				for j < len(data) && data[j] >= 0x30 && data[j] <= 0x3f {
+					j++
+				}
+				for j < len(data) && data[j] >= 0x20 && data[j] <= 0x2f {
+					j++
+				}
+				if j < len(data) && data[j] >= 0x40 && data[j] <= 0x7e {
+					finalByte := data[j]
+					if j == i+2 {
+						switch finalByte {
+						case 'A':
+							events = append(events, keyEvent{kind: keyUp})
+						case 'B':
+							events = append(events, keyEvent{kind: keyDown})
+						case 'C':
+							events = append(events, keyEvent{kind: keyTab})
+						case 'D', 'Z':
+							events = append(events, keyEvent{kind: keyShiftTab})
+						}
+					}
+					i = j + 1
+					continue
+				}
+				i = j
+				continue
+			}
+			if i+2 < len(data) && data[i+1] == 'O' {
 				switch data[i+2] {
 				case 'A':
 					events = append(events, keyEvent{kind: keyUp})
-					i += 3
-					continue
 				case 'B':
 					events = append(events, keyEvent{kind: keyDown})
-					i += 3
-					continue
 				case 'C':
 					events = append(events, keyEvent{kind: keyTab})
-					i += 3
-					continue
-				case 'D', 'Z':
+				case 'D':
 					events = append(events, keyEvent{kind: keyShiftTab})
-					i += 3
-					continue
-				default:
-					i += 3
-					continue
 				}
+				i += 3
+				continue
 			}
 			events = append(events, keyEvent{kind: keyCancel})
 			i++
@@ -437,35 +459,61 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	drawLocked(statusMsg)
 	drawMu.Unlock()
 
-	bgCtx, bgCancel := context.WithCancel(ctx)
-	var bgWG sync.WaitGroup
-	defer func() {
-		bgCancel()
-		bgWG.Wait()
-	}()
-
-	if opts.InitialFetch != nil {
+	var (
+		bgWG        sync.WaitGroup
+		fetchGen    uint64
+		fetchCancel context.CancelFunc
+	)
+	cancelActiveFetchLocked := func() {
+		if fetchCancel != nil {
+			fetchCancel()
+			fetchCancel = nil
+		}
+	}
+	startFetchLocked := func(fn func(context.Context) ([]provider.Slot, error), loadingMsg, doneMsg, failPrefix string) {
+		cancelActiveFetchLocked()
+		fetchGen++
+		gen := fetchGen
+		fctx, fcancel := context.WithCancel(ctx)
+		fetchCancel = fcancel
+		statusMsg = loadingMsg
+		drawLocked(statusMsg)
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			updated, ferr := opts.InitialFetch(bgCtx)
+			defer fcancel()
+			updated, ferr := fn(fctx)
 			drawMu.Lock()
 			defer drawMu.Unlock()
-			if closed {
+			if closed || gen != fetchGen {
 				return
 			}
 			if ferr != nil {
-				statusMsg = "Quota fetch failed: " + ScrubError(ferr)
+				statusMsg = failPrefix + ScrubError(ferr)
 			} else if len(updated) > 0 {
 				slots = updated
 				vis := filterSlotsByProvider(slots, filters[filterIdx].key)
 				if cursor >= len(vis) {
 					cursor = 0
 				}
-				statusMsg = ""
+				statusMsg = doneMsg
+			} else {
+				statusMsg = doneMsg
 			}
 			drawLocked(statusMsg)
 		}()
+	}
+	defer func() {
+		drawMu.Lock()
+		cancelActiveFetchLocked()
+		drawMu.Unlock()
+		bgWG.Wait()
+	}()
+
+	if opts.InitialFetch != nil {
+		drawMu.Lock()
+		startFetchLocked(opts.InitialFetch, "Loading live quotas...", "", "Quota fetch failed: ")
+		drawMu.Unlock()
 	}
 
 	buf := make([]byte, 32)
@@ -537,25 +585,9 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				drawMu.Unlock()
 			case keyRefresh:
 				if opts.Refresh != nil {
-					drawLocked("Refreshing live quotas...")
-					drawMu.Unlock()
-					updated, rerr := opts.Refresh(ctx)
-					drawMu.Lock()
-					if rerr != nil {
-						statusMsg = "Refresh failed: " + ScrubError(rerr)
-					} else {
-						slots = updated
-						visible = filterSlotsByProvider(slots, filters[filterIdx].key)
-						if cursor >= len(visible) {
-							cursor = 0
-						}
-						statusMsg = "Live quotas refreshed"
-					}
-					drawLocked(statusMsg)
-					drawMu.Unlock()
-				} else {
-					drawMu.Unlock()
+					startFetchLocked(opts.Refresh, "Refreshing live quotas...", "Live quotas refreshed", "Refresh failed: ")
 				}
+				drawMu.Unlock()
 			case keyEnter:
 				if len(visible) > 0 && cursor >= 0 && cursor < len(visible) {
 					picked := visible[cursor]

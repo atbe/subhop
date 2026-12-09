@@ -44,9 +44,16 @@ func isLinuxKeyringUnavailable(stderr string) bool {
 		"org.freedesktop.secrets",
 		"not provided by any .service files",
 		"cannot autolaunch d-bus",
+		"cannot spawn",
 		"failed to connect to socket",
+		"connection refused",
+		"no such file or directory",
 		"serviceunknown",
 		"dbus_session_bus_address",
+		"collection is locked",
+		"locked collection",
+		"prompt was dismissed",
+		"no such interface",
 	}
 	for _, m := range markers {
 		if strings.Contains(low, m) {
@@ -67,6 +74,9 @@ func (k *linuxKeyring) Get(ctx context.Context) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(cctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: secret-tool lookup timed out", ErrKeyringUnavailable)
+		}
 		errMsg := strings.TrimSpace(stderr.String())
 		if stdout.Len() == 0 && errMsg == "" {
 			return nil, ErrKeyringNotFound
@@ -96,6 +106,9 @@ func (k *linuxKeyring) Set(ctx context.Context, payload []byte) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(cctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: secret-tool store timed out", ErrKeyringUnavailable)
+		}
 		msg := provider.RedactString(strings.TrimSpace(stderr.String()), string(payload))
 		if isLinuxKeyringUnavailable(msg) {
 			return fmt.Errorf("%w: %s", ErrKeyringUnavailable, msg)
@@ -118,6 +131,9 @@ func (k *linuxKeyring) Delete(ctx context.Context) error {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if errors.Is(cctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: secret-tool clear timed out", ErrKeyringUnavailable)
+		}
 		errMsg := strings.TrimSpace(stderr.String())
 		if isLinuxKeyringUnavailable(errMsg) {
 			return fmt.Errorf("%w: %s", ErrKeyringUnavailable, errMsg)

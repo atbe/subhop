@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/mux"
 )
 
@@ -85,6 +86,16 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	if req.Timeout > 0 {
 		opts.Timeout = req.Timeout
 	}
+	if opts.BeforeRelaunch == nil && a.Paths.ToolLock != "" && !opts.DryRun {
+		opts.BeforeRelaunch = func(bctx context.Context) error {
+			h, lerr := lock.AcquireFile(bctx, a.Paths.ToolLock, 5*time.Second)
+			if lerr != nil {
+				return lerr
+			}
+			_ = h.Unlock()
+			return nil
+		}
+	}
 
 	rep, err := mux.ReloadAll(ctx, m, opts)
 	if err != nil {
@@ -94,6 +105,22 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 		Provider: "agy",
 		Report:   &rep,
 	}, nil
+}
+
+// probeReloadableAgyPanes performs a fast read-only dry-run discovery to count
+// live idle/stalled agy panes that can be reloaded inline after an interactive switch.
+func (a *App) probeReloadableAgyPanes(ctx context.Context) int {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := a.executeReload(probeCtx, reloadRequest{
+		Provider: "agy",
+		MuxKind:  "auto",
+		DryRun:   true,
+	})
+	if err != nil || out.Report == nil {
+		return 0
+	}
+	return out.Report.Summary.WouldReload
 }
 
 func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {

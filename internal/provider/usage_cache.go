@@ -150,8 +150,8 @@ func (c *UsageCache) Reserve(ctx context.Context, keys []string, freshnessFloor 
 			cached[key] = snap
 		}
 
-		// Active lease held by another collector: never double-fetch.
-		if entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
+		// Active lease held by another collector: never double-fetch unless explicitly forced.
+		if !force && entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
 			continue
 		}
 		// Active backoff window: honor Retry-After / AIMD unless explicitly forced.

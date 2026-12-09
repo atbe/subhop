@@ -392,6 +392,13 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, fmt.Errorf("claude account %q is disabled", targetID)
 	}
 	if targetRec.Quarantined && !opts.Force {
+		// Self-heal false quarantine if live credentials currently hold a newer
+		// verified non-spent token belonging to targetID.
+		if p.reconcileLiveForAccountWithToolLock(ctx, cp, reg, &targetRec, preLockProof) {
+			_ = p.vault.SaveRegistry(reg)
+		}
+	}
+	if targetRec.Quarantined && !opts.Force {
 		return provider.SwitchResult{}, fmt.Errorf("claude account %q is quarantined (%s); re-login or pass --force", targetID, targetRec.QuarantineMsg)
 	}
 
@@ -679,7 +686,15 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	reg.UpsertAccount(targetRec)
 	reg.Activate(ProviderName, targetRec.ID)
 	if err := p.vault.SaveRegistry(reg); err != nil {
-		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("save registry after switch: %w", err), secrets...)
+		rbErr := p.rollbackSurfacesLocked(ctx, entry)
+		if rbErr == nil {
+			_ = p.commitClaudeJournal()
+		}
+		combined := fmt.Errorf("save registry after switch: %w", err)
+		if rbErr != nil {
+			combined = fmt.Errorf("%w (rollback also failed: %w)", combined, rbErr)
+		}
+		return provider.SwitchResult{}, redactSecrets(combined, secrets...)
 	}
 	if err := p.commitClaudeJournal(); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("switch succeeded but clearing journal failed: %v", err))
@@ -798,10 +813,169 @@ func (p *Provider) recoverJournalWithToolLock(ctx context.Context, entry store.J
 	}
 	defer func() { _ = triad.Unlock() }()
 
+	// If SaveRegistry already committed TargetID and live credentials match the
+	// expected post-switch fingerprint, the switch succeeded and only journal
+	// cleanup was interrupted: roll forward instead of reverting live to OutgoingID.
+	reg, regErr := p.vault.LoadRegistry()
+	if regErr == nil && reg != nil && entry.TargetID != "" && reg.Providers[ProviderName].ActiveID == entry.TargetID {
+		if p.liveMatchesJournalTarget(ctx, cp, entry) {
+			return p.commitClaudeJournal()
+		}
+	}
+
 	if err := p.rollbackSurfacesLocked(ctx, entry); err != nil {
 		return err
 	}
+	// Keep registry active pointer consistent if it had advanced to TargetID before rollback.
+	if regErr == nil && reg != nil && entry.OutgoingID != "" && reg.Providers[ProviderName].ActiveID == entry.TargetID {
+		reg.SetActive(ProviderName, entry.OutgoingID)
+		_ = p.vault.SaveRegistry(reg)
+	}
 	return p.commitClaudeJournal()
+}
+
+func (p *Provider) liveMatchesJournalTarget(ctx context.Context, cp ClaudePaths, entry store.JournalEntry) bool {
+	expectedFP := ""
+	for _, s := range entry.Surfaces {
+		if (s.Surface == surfaceCreds || s.Surface == surfaceKeychain) && s.ExpectedAfterFingerprint != "" {
+			expectedFP = s.ExpectedAfterFingerprint
+			break
+		}
+	}
+	if expectedFP == "" {
+		return false
+	}
+	live, err := p.readLiveCredentials(ctx, cp)
+	if err != nil || !live.Found || live.Corrupt || live.IsWiped() || live.KeyringFileDrift {
+		return false
+	}
+	return live.Fingerprint == expectedFP
+}
+
+// reconcileLiveForAccount checks whether live Claude credentials hold a verified
+// newer (non-spent) token for acctID (e.g. after native Claude Code rotated its
+// single-use refresh token). When verified, it persists the newer token to the
+// vault snapshot, bumps generation, records the prior fingerprint as a spent
+// ancestor, clears any false quarantine/refresh intent, and returns the updated snapshot.
+func (p *Provider) reconcileLiveForAccount(ctx context.Context, acctID string) (*Snapshot, bool) {
+	cp := p.claudePaths()
+	preLive, err := p.readLiveCredentials(ctx, cp)
+	if err != nil || !preLive.Found || preLive.Corrupt || preLive.IsWiped() || preLive.Fingerprint == "" {
+		return nil, false
+	}
+	snapCheck, err := p.readSnapshot(acctID)
+	if err != nil || snapCheck == nil {
+		return nil, false
+	}
+	if preLive.Fingerprint == snapCheck.Fingerprint() || snapCheck.IsSpentAncestor(preLive.Fingerprint) {
+		return nil, false
+	}
+
+	var preProof *ProfileProof
+	if preLive.OAuth.AccountUUID == "" && strings.TrimSpace(preLive.OAuth.AccessToken) != "" {
+		exp := preLive.OAuth.AccessExpiresAtTime()
+		if exp == nil || exp.After(p.clock()) {
+			if proof, profErr := p.FetchProfile(ctx, preLive.OAuth.AccessToken, preLive.RawCredHash); profErr == nil {
+				preProof = proof
+			}
+		}
+	}
+
+	tl, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = tl.Unlock() }()
+
+	reg, err := p.vault.LoadRegistry()
+	if err != nil || reg == nil {
+		return nil, false
+	}
+	rec, ok := reg.FindAccount(ProviderName, acctID)
+	if !ok {
+		return nil, false
+	}
+	if !p.reconcileLiveForAccountWithToolLock(ctx, cp, reg, &rec, preProof) {
+		return nil, false
+	}
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		return nil, false
+	}
+	updated, err := p.readSnapshot(acctID)
+	if err != nil {
+		return nil, false
+	}
+	return updated, true
+}
+
+func (p *Provider) reconcileLiveForAccountWithToolLock(
+	ctx context.Context,
+	cp ClaudePaths,
+	reg *store.Registry,
+	rec *store.AccountRecord,
+	preProof *ProfileProof,
+) bool {
+	if rec == nil || reg == nil {
+		return false
+	}
+	triad, err := lock.AcquireClaudeTriad(ctx, cp.ConfigHome, cp.GlobalConfig, p.lockTimeout)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = triad.Unlock() }()
+
+	live, err := p.readLiveCredentials(ctx, cp)
+	if err != nil || !live.Found || live.Corrupt || live.IsWiped() || live.Fingerprint == "" {
+		return false
+	}
+	snap, err := p.readSnapshot(rec.ID)
+	if err != nil || snap == nil {
+		return false
+	}
+	oldFP := snap.Fingerprint()
+	if live.Fingerprint == oldFP || snap.IsSpentAncestor(live.Fingerprint) {
+		return false
+	}
+
+	allClaude := reg.AccountsForProvider(ProviderName)
+	class := ClassifyOutgoing(live, rec, snap, allClaude, preProof)
+	owned := class.SafeToCapture()
+	if !owned && class.Class == ClassUnverified {
+		// Native Claude Code frequently omits accountUuid inside claudeAiOauth
+		// while keeping oauthAccount intact in ~/.claude.json. When offline or
+		// /api/oauth/profile is unavailable, accept reconciliation only if
+		// oauthAccount proves ownership, this slot is the active registry slot,
+		// and live carries a non-empty refresh token distinct from all other slots.
+		if reg.Providers[ProviderName].ActiveID == rec.ID &&
+			strings.TrimSpace(live.OAuth.RefreshToken) != "" &&
+			oauthAccountsMatch(live.Account, live.RawAccount, snap) &&
+			(live.Account.AccountUUID != "" || live.Account.EmailAddress != "") {
+			owned = true
+		}
+	}
+	if !owned {
+		return false
+	}
+
+	snap.ClaudeAiOAuth = live.RawOAuth
+	if len(bytes.TrimSpace(live.RawAccount)) > 0 && oauthAccountsMatch(live.Account, live.RawAccount, snap) {
+		snap.OAuthAccount = live.RawAccount
+	}
+	snap.Generation++
+	snap.RecordSpentAncestor(oldFP)
+	snap.UpdatedAt = p.clock()
+	if err := p.writeSnapshot(snap); err != nil {
+		return false
+	}
+	_ = p.vault.ClearRefreshIntent(ProviderName, rec.ID)
+
+	rec.Fingerprint = live.Fingerprint
+	rec.Generation = snap.Generation
+	rec.Quarantined = false
+	rec.QuarantineMsg = ""
+	rec.QuarantineAt = nil
+	reg.UpsertAccount(*rec)
+	return true
 }
 
 func (p *Provider) pendingClaudeJournal() (*store.JournalEntry, *store.JournalEntry, error) {
@@ -926,7 +1100,10 @@ func (p *Provider) rollbackKeychainSurface(ctx context.Context, cp ClaudePaths, 
 		service = cp.KeychainService
 	}
 	if !s.Existed {
-		return p.keychain.Delete(ctx, service, cp.KeychainAccount)
+		if err := p.keychain.Delete(ctx, service, cp.KeychainAccount); err != nil && !errors.Is(err, ErrKeychainUnavailable) {
+			return err
+		}
+		return nil
 	}
 
 	var desiredOAuth json.RawMessage
@@ -939,7 +1116,10 @@ func (p *Provider) rollbackKeychainSurface(ctx context.Context, cp ClaudePaths, 
 		}
 		_, rawOAuth, parseErr := extractClaudeAiOAuth(bakBytes)
 		if parseErr != nil {
-			return p.keychain.Write(ctx, service, cp.KeychainAccount, bakBytes)
+			if err := p.keychain.Write(ctx, service, cp.KeychainAccount, bakBytes); err != nil && !errors.Is(err, ErrKeychainUnavailable) {
+				return err
+			}
+			return nil
 		}
 		desiredOAuth = rawOAuth
 	}
@@ -949,7 +1129,10 @@ func (p *Provider) rollbackKeychainSurface(ctx context.Context, cp ClaudePaths, 
 	if err != nil {
 		return err
 	}
-	return p.keychain.Write(ctx, service, cp.KeychainAccount, merged)
+	if err := p.keychain.Write(ctx, service, cp.KeychainAccount, merged); err != nil && !errors.Is(err, ErrKeychainUnavailable) {
+		return err
+	}
+	return nil
 }
 
 func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snapshot) error {
@@ -1185,9 +1368,23 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 	}
 
 	// 9. Refresh intents & quarantine status across registered accounts.
+	// Auto-heal false quarantine on the live-matching account if live holds a
+	// verified newer non-spent token rotated by native Claude Code.
 	var accounts []store.AccountRecord
 	if reg != nil {
 		accounts = reg.AccountsForProvider(ProviderName)
+		if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() {
+			matchedID := matchAccountID(live, accounts)
+			if matchedID != "" {
+				if rec, ok := reg.FindAccount(ProviderName, matchedID); ok && rec.Quarantined {
+					if _, healed := p.reconcileLiveForAccount(ctx, matchedID); healed {
+						if freshReg, rerr := p.vault.LoadRegistry(); rerr == nil && freshReg != nil {
+							accounts = freshReg.AccountsForProvider(ProviderName)
+						}
+					}
+				}
+			}
+		}
 	}
 	checks = append(checks, p.checkRefreshIntentsAndExpiry(accounts)...)
 
@@ -1437,7 +1634,13 @@ func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*Li
 	if p.keychain != nil && p.keychain.Available() {
 		kcBytes, kcExisted, err = p.keychain.Read(ctx, cp.KeychainService, cp.KeychainAccount)
 		if err != nil {
-			return nil, fmt.Errorf("read live keychain credentials: %w", err)
+			if errors.Is(err, ErrKeychainUnavailable) && fileExisted {
+				// Locked macOS keychain over SSH: fall back to readable .credentials.json.
+				kcBytes = nil
+				kcExisted = false
+			} else {
+				return nil, fmt.Errorf("read live keychain credentials: %w", err)
+			}
 		}
 		live.KeychainExisted = kcExisted
 		live.RawKeychainBytes = kcBytes

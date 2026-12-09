@@ -65,7 +65,7 @@ tasks:
         awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
 
   model:
-    desc: Run everystate TLA+ verification (red counterexamples on all 4 Buggy configs, exhaustive pass on Fixed)
+    desc: Run everystate TLA+ verification across all 4 protocol specs (13 Buggy counterexamples + 4 Fixed passes)
     cmds:
       - |
         if command -v everystate >/dev/null 2>&1; then
@@ -76,17 +76,11 @@ tasks:
           echo "everystate not installed (https://github.com/mattzcarey/everystate); skipping TLA+ check"
           exit 0
         fi
-        if [ ! -f specs/SwitchProtocol.tla ]; then
-          echo "specs/SwitchProtocol.tla not found"
-          exit 1
-        fi
-        for cfg in \
-          specs/SwitchProtocolBuggy.cfg \
-          specs/SwitchProtocolBuggyRefresh.cfg \
-          specs/SwitchProtocolBuggyJournal.cfg \
-          specs/SwitchProtocolBuggyTakeover.cfg; do
+        check_buggy() {
+          spec="$1"
+          cfg="$2"
           set +e
-          $EVERYSTATE -config "$cfg" specs/SwitchProtocol.tla >/dev/null
+          $EVERYSTATE -config "$cfg" "$spec" >/dev/null
           rc=$?
           set -e
           if [ "$rc" -ne 12 ]; then
@@ -94,8 +88,39 @@ tasks:
             exit 1
           fi
           echo "counterexample verified (exit 12): ${cfg}"
+        }
+        for cfg in \
+          specs/SwitchProtocolBuggy.cfg \
+          specs/SwitchProtocolBuggyRefresh.cfg \
+          specs/SwitchProtocolBuggyJournal.cfg \
+          specs/SwitchProtocolBuggyTakeover.cfg; do
+          check_buggy specs/SwitchProtocol.tla "$cfg"
         done
         $EVERYSTATE -config specs/SwitchProtocol.cfg specs/SwitchProtocol.tla
+
+        for cfg in \
+          specs/KeyringFallbackAndRecoveryBuggyRollback.cfg \
+          specs/KeyringFallbackAndRecoveryBuggySplitBrain.cfg \
+          specs/KeyringFallbackAndRecoveryBuggyAutoDegrade.cfg; do
+          check_buggy specs/KeyringFallbackAndRecovery.tla "$cfg"
+        done
+        $EVERYSTATE -config specs/KeyringFallbackAndRecovery.cfg specs/KeyringFallbackAndRecovery.tla
+
+        for cfg in \
+          specs/ReloadHandoffBuggyKillBusyOrSelf.cfg \
+          specs/ReloadHandoffBuggyDropFlags.cfg \
+          specs/ReloadHandoffBuggyShellInject.cfg \
+          specs/ReloadHandoffBuggyOrphanedPane.cfg; do
+          check_buggy specs/ReloadHandoff.tla "$cfg"
+        done
+        $EVERYSTATE -config specs/ReloadHandoff.cfg specs/ReloadHandoff.tla
+
+        for cfg in \
+          specs/LiveTokenReconcileBuggyNoReconcile.cfg \
+          specs/LiveTokenReconcileBuggyCancelQuarantine.cfg; do
+          check_buggy specs/LiveTokenReconcile.tla "$cfg"
+        done
+        $EVERYSTATE -config specs/LiveTokenReconcile.cfg specs/LiveTokenReconcile.tla
 
   build:
     desc: Build subhop for the current platform
@@ -111,7 +136,7 @@ tasks:
       - '"{{.INSTALL_DIR}}/{{.BIN_NAME}}" version --verbose'
 
   cross:
-    desc: Cross-compile subhop for linux/darwin amd64/arm64
+    desc: Cross-compile subhop and verify cross-OS vet/test compilation (linux, darwin, windows)
     cmds:
       - |
         for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
@@ -119,6 +144,11 @@ tasks:
           arch="${target#*/}"
           echo "Building ${os}/${arch}..."
           CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "/tmp/subhop-${os}-${arch}" .
+        done
+        for os in darwin windows; do
+          echo "Cross-OS vet + test compilation (${os}/amd64)..."
+          CGO_ENABLED=0 GOOS="$os" GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS="$os" GOARCH=amd64 go test -run=^$ -exec=true ./...
         done
 
   dist:

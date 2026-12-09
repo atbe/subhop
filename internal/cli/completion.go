@@ -163,9 +163,6 @@ _subhop_completions() {
         COMPREPLY=( $(compgen -W "${dyn}" -- "${cur}") )
       fi
       ;;
-    whoami|current|active)
-      _arguments '--provider[Provider (claude|agy)]:provider:(claude agy)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
-      ;;
     reload)
       COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-self --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
       ;;

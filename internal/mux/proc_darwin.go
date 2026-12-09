@@ -5,20 +5,18 @@ package mux
 import (
 	"bytes"
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-// inspectPaneProcess resolves the running interactive agy argv on macOS via ps (args only, never env).
+// inspectPaneProcess resolves the running interactive agy argv on macOS via ps (args only, never env),
+// detects subhop-managed sessions and confirmed non-agy foreground processes (such as Claude Code).
 func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, error) {
-	if pane.ForegroundPID > 0 {
-		if argv, ok := psArgsForPID(ctx, pane.ForegroundPID); ok && IsInteractiveAgyArgv(argv) {
-			return ProcInfo{PID: pane.ForegroundPID, Argv: argv}, nil
-		}
-	}
-	if pane.PID <= 0 && strings.TrimSpace(pane.TTY) == "" {
-		return ProcInfo{}, nil
+	if err := ctx.Err(); err != nil {
+		return ProcInfo{}, err
 	}
 
 	cmd := exec.CommandContext(ctx, "ps", "-ww", "-eo", "pid=,ppid=,tty=,args=")
@@ -32,32 +30,63 @@ func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, err
 		pid  int
 		ppid int
 		tty  string
-		args string
+		argv []string
 	}
 	var rows []procRow
-	ppidMap := make(map[int]int)
+	byPID := make(map[int]procRow)
 	for _, line := range strings.Split(stdout.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		pid, ppid, tty, argsStr, ok := parseDarwinPSLine(line)
+		if !ok {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
+		r := procRow{pid: pid, ppid: ppid, tty: tty, argv: splitDarwinArgs(argsStr)}
+		rows = append(rows, r)
+		byPID[pid] = r
+	}
+
+	isManagedParent := func(pid int) bool {
+		r, ok := byPID[pid]
+		if !ok || r.ppid <= 1 {
+			return false
 		}
-		pid, err1 := strconv.Atoi(fields[0])
-		ppid, err2 := strconv.Atoi(fields[1])
-		if err1 != nil || err2 != nil {
-			continue
+		parent, ok := byPID[r.ppid]
+		if !ok || len(parent.argv) < 2 {
+			return false
 		}
-		tty := fields[2]
-		idx := strings.Index(line, tty)
-		argsStr := ""
-		if idx >= 0 {
-			argsStr = strings.TrimSpace(line[idx+len(tty):])
+		base := strings.ToLower(filepath.Base(parent.argv[0]))
+		return (base == "subhop" || base == "subhop.exe") && parent.argv[1] == "run"
+	}
+
+	// Fast path when multiplexer reported a concrete foreground PID.
+	if pane.ForegroundPID > 0 {
+		if r, ok := byPID[pane.ForegroundPID]; ok && len(r.argv) > 0 {
+			if IsInteractiveAgyArgv(r.argv) {
+				return ProcInfo{PID: r.pid, Argv: r.argv, ManagedByRun: isManagedParent(r.pid)}, nil
+			}
+			// Walk pane ancestors in case agy is currently running a tool subprocess.
+			cur := r.ppid
+			for depth := 0; depth < 16 && cur > 1; depth++ {
+				if pane.PID > 0 && cur == pane.PID {
+					break
+				}
+				anc, exists := byPID[cur]
+				if !exists {
+					break
+				}
+				if IsInteractiveAgyArgv(anc.argv) {
+					return ProcInfo{PID: anc.pid, Argv: anc.argv, ManagedByRun: isManagedParent(anc.pid)}, nil
+				}
+				if anc.ppid == cur {
+					break
+				}
+				cur = anc.ppid
+			}
+			return ProcInfo{ConfirmedNonA: true}, nil
 		}
-		rows = append(rows, procRow{pid: pid, ppid: ppid, tty: tty, args: argsStr})
-		ppidMap[pid] = ppid
+	}
+
+	if pane.PID <= 0 && strings.TrimSpace(pane.TTY) == "" {
+		return ProcInfo{}, nil
 	}
 
 	wantTTY := strings.TrimPrefix(strings.TrimSpace(pane.TTY), "/dev/")
@@ -67,41 +96,132 @@ func inspectPaneProcess(ctx context.Context, _ string, pane Pane) (ProcInfo, err
 			if cur == anc {
 				return true
 			}
-			next := ppidMap[cur]
-			if next <= 0 || next == cur {
+			r, ok := byPID[cur]
+			if !ok || r.ppid <= 0 || r.ppid == cur {
 				break
 			}
-			cur = next
+			cur = r.ppid
 		}
 		return false
 	}
 
+	paneHasAnyNonShellChild := false
 	for _, r := range rows {
-		argv := splitDarwinArgs(r.args)
-		if !IsInteractiveAgyArgv(argv) {
+		matchesPane := (pane.PID > 0 && isDesc(r.pid, pane.PID)) || (wantTTY != "" && r.tty == wantTTY)
+		if !matchesPane {
 			continue
 		}
-		if pane.PID > 0 && isDesc(r.pid, pane.PID) {
-			return ProcInfo{PID: r.pid, Argv: argv}, nil
+		if IsInteractiveAgyArgv(r.argv) {
+			return ProcInfo{PID: r.pid, Argv: r.argv, ManagedByRun: isManagedParent(r.pid)}, nil
 		}
-		if wantTTY != "" && r.tty == wantTTY {
-			return ProcInfo{PID: r.pid, Argv: argv}, nil
+		if r.pid != pane.PID && len(r.argv) > 0 {
+			paneHasAnyNonShellChild = true
 		}
+	}
+	if paneHasAnyNonShellChild {
+		return ProcInfo{ConfirmedNonA: true}, nil
 	}
 	return ProcInfo{}, nil
 }
 
-func psArgsForPID(ctx context.Context, pid int) ([]string, bool) {
-	cmd := exec.CommandContext(ctx, "ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid))
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
-		return nil, false
+func isSelfDescendantOf(ancestorPID int) bool {
+	if ancestorPID <= 0 {
+		return false
 	}
-	argv := splitDarwinArgs(strings.TrimSpace(stdout.String()))
-	return argv, len(argv) > 0
+	cur := os.Getpid()
+	for depth := 0; depth < 32 && cur > 1; depth++ {
+		if cur == ancestorPID {
+			return true
+		}
+		out, err := exec.Command("ps", "-o", "ppid=", "-p", strconv.Itoa(cur)).Output()
+		if err != nil {
+			return false
+		}
+		next, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || next <= 0 || next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
 }
 
+// parseDarwinPSLine extracts (pid, ppid, tty, args) cleanly without matching
+// substrings of tty inside pid or ppid.
+func parseDarwinPSLine(line string) (int, int, string, string, bool) {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return 0, 0, "", "", false
+	}
+	takeToken := func(in string) (string, string, bool) {
+		in = strings.TrimLeft(in, " \t")
+		if in == "" {
+			return "", "", false
+		}
+		idx := strings.IndexAny(in, " \t")
+		if idx < 0 {
+			return in, "", true
+		}
+		return in[:idx], in[idx:], true
+	}
+	pidStr, rest, ok := takeToken(s)
+	if !ok {
+		return 0, 0, "", "", false
+	}
+	ppidStr, rest, ok := takeToken(rest)
+	if !ok {
+		return 0, 0, "", "", false
+	}
+	tty, rest, ok := takeToken(rest)
+	if !ok {
+		return 0, 0, "", "", false
+	}
+	argsStr := strings.TrimLeft(rest, " \t")
+	if argsStr == "" {
+		return 0, 0, "", "", false
+	}
+	pid, err1 := strconv.Atoi(pidStr)
+	ppid, err2 := strconv.Atoi(ppidStr)
+	if err1 != nil || err2 != nil {
+		return 0, 0, "", "", false
+	}
+	return pid, ppid, tty, argsStr, true
+}
+
+// splitDarwinArgs splits macOS ps args output while reassembling space-bearing
+// values passed to known value flags (e.g. --add-dir /Users/me/My Project) up to
+// the next flag token so paths with spaces are not corrupted.
 func splitDarwinArgs(s string) []string {
-	return strings.Fields(s)
+	tokens := strings.Fields(s)
+	if len(tokens) <= 1 {
+		return tokens
+	}
+	valueFlagWithSpacePath := map[string]bool{
+		"--add-dir":          true,
+		"--settings":         true,
+		"--agent":            true,
+		"--model":            true,
+		"--mode":             true,
+		"--effort":           true,
+		"--project":          true,
+		"--mcp-config":       true,
+		"--system-prompt":    true,
+		"--append-sysprompt": true,
+	}
+	out := make([]string, 0, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		out = append(out, tok)
+		if valueFlagWithSpacePath[tok] && i+1 < len(tokens) && !strings.HasPrefix(tokens[i+1], "-") {
+			var parts []string
+			j := i + 1
+			for j < len(tokens) && !strings.HasPrefix(tokens[j], "-") {
+				parts = append(parts, tokens[j])
+				j++
+			}
+			out = append(out, strings.Join(parts, " "))
+			i = j - 1
+		}
+	}
+	return out
 }

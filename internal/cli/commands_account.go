@@ -341,9 +341,9 @@ func (a *App) cmdInteractiveDashboard(ctx context.Context, g GlobalFlags) int {
 		}
 		return a.fail(g, 1, err)
 	}
-	return a.executeSwitch(ctx, g, picked.Record, provider.SwitchOptions{
+	return a.executeSwitchWithReload(ctx, g, picked.Record, provider.SwitchOptions{
 		Target: a.defaultSwitchTarget(),
-	})
+	}, nil, true)
 }
 
 func (a *App) defaultSwitchTarget() string {
@@ -353,16 +353,13 @@ func (a *App) defaultSwitchTarget() string {
 	return "cli"
 }
 
-func (a *App) executeSwitch(ctx context.Context, g GlobalFlags, rec store.AccountRecord, opts provider.SwitchOptions) int {
-	return a.executeSwitchWithReload(ctx, g, rec, opts, nil)
-}
-
 func (a *App) executeSwitchWithReload(
 	ctx context.Context,
 	g GlobalFlags,
 	rec store.AccountRecord,
 	opts provider.SwitchOptions,
 	reloadReq *reloadRequest,
+	offerInteractiveReload bool,
 ) int {
 	p, err := a.providerByName(rec.Provider)
 	if err != nil {
@@ -371,6 +368,37 @@ func (a *App) executeSwitchWithReload(
 	res, err := p.Switch(ctx, rec.ID, opts)
 	if err != nil {
 		return a.fail(g, 1, err)
+	}
+
+	// Honor persisted auto_reload setting on real agy switches when --reload wasn't explicitly set.
+	if reloadReq == nil && rec.Provider == "agy" && a.Settings.AutoReload && (res.Switched || opts.Force) && !opts.DryRun {
+		reloadReq = &reloadRequest{
+			Provider: "agy",
+			MuxKind:  "auto",
+			Prompt:   mux.DefaultContinuationPrompt,
+		}
+	}
+
+	printedSwitch := false
+	// Interactive one-flow reload UX for agy switches in TUI/interactive `subhop use`:
+	// probe live idle/stalled agy panes and offer inline [Y/n] reload without a second command.
+	if reloadReq == nil && offerInteractiveReload && rec.Provider == "agy" && (res.Switched || opts.Force) &&
+		!opts.DryRun && !g.JSON && !g.Quiet && a.IsTTY() {
+		if n := a.probeReloadableAgyPanes(ctx); n > 0 {
+			a.printSwitchResultText(g, rec, res, opts, true)
+			printedSwitch = true
+			prompt := fmt.Sprintf("Reload %d idle/stalled agy session(s) now?", n)
+			ok, cerr := ConfirmDefaultYes(a.Stdin, a.Stdout, prompt, true)
+			if cerr == nil && ok {
+				reloadReq = &reloadRequest{
+					Provider: "agy",
+					MuxKind:  "auto",
+					Prompt:   mux.DefaultContinuationPrompt,
+				}
+			} else {
+				a.printSwitchAdoptionNote(res.Provider)
+			}
+		}
 	}
 
 	var reloadOut *reloadOutcome
@@ -390,7 +418,9 @@ func (a *App) executeSwitchWithReload(
 				})
 				return 1
 			}
-			a.printSwitchResultText(g, rec, res, opts, true)
+			if !printedSwitch {
+				a.printSwitchResultText(g, rec, res, opts, true)
+			}
 			_, _ = fmt.Fprintf(a.Stderr, "error: reload failed after switch: %s\n", ScrubError(rerr))
 			return 1
 		}
@@ -419,7 +449,9 @@ func (a *App) executeSwitchWithReload(
 		return 0
 	}
 
-	a.printSwitchResultText(g, rec, res, opts, reloadOut != nil)
+	if !printedSwitch {
+		a.printSwitchResultText(g, rec, res, opts, reloadOut != nil)
+	}
 	if reloadOut != nil {
 		if reloadOut.Skipped {
 			if !g.Quiet {
@@ -517,6 +549,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
 	pos := fs.Args()
 	var target string
+	pickedInteractively := false
 	switch len(pos) {
 	case 0:
 		if !a.IsTTY() {
@@ -533,6 +566,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 		}
 		provFilter = picked.Record.Provider
 		target = picked.Record.ID
+		pickedInteractively = true
 	case 1:
 		if provFilter == "" && a.isProviderName(pos[0]) {
 			if !a.IsTTY() {
@@ -548,6 +582,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 			}
 			provFilter = picked.Record.Provider
 			target = picked.Record.ID
+			pickedInteractively = true
 		} else {
 			target = pos[0]
 		}
@@ -594,7 +629,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 			Timeout:     *timeoutFlag,
 		}
 	}
-	return a.executeSwitchWithReload(ctx, g, rec, opts, reloadReq)
+	return a.executeSwitchWithReload(ctx, g, rec, opts, reloadReq, pickedInteractively)
 }
 
 func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {

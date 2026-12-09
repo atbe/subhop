@@ -123,14 +123,41 @@ func extractExecTarget(script, baseDir string) string {
 	scanner := bufio.NewScanner(strings.NewReader(script))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "exec ") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(strings.TrimPrefix(line, "exec "))
-		if len(fields) == 0 {
+		words := splitShellWords(line)
+		idx := 0
+		// Skip leading shell env assignments such as:
+		// AGY_CLI_DISABLE_AUTO_UPDATE="true" exec "/home/linuxbrew/.../antigravity" "$@"
+		for idx < len(words) && isShellEnvAssign(words[idx]) {
+			idx++
+		}
+		if idx >= len(words) || words[idx] != "exec" {
 			continue
 		}
-		target := strings.Trim(fields[0], `"'`)
+		idx++
+		// Skip exec options (-c, -l, --, -a <name>).
+		for idx < len(words) {
+			w := words[idx]
+			if w == "--" {
+				idx++
+				break
+			}
+			if w == "-a" {
+				idx += 2
+				continue
+			}
+			if strings.HasPrefix(w, "-") && len(w) > 1 {
+				idx++
+				continue
+			}
+			break
+		}
+		if idx >= len(words) {
+			continue
+		}
+		target := words[idx]
 		if target == "" || strings.HasPrefix(target, "$") {
 			continue
 		}
@@ -142,6 +169,94 @@ func extractExecTarget(script, baseDir string) string {
 		}
 	}
 	return ""
+}
+
+func isShellEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func splitShellWords(line string) []string {
+	var words []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+	escaped := false
+
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			cur.WriteByte(ch)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(ch)
+				inToken = true
+			}
+			continue
+		}
+		if quote == '"' {
+			if ch == '\\' && i+1 < len(line) {
+				next := line[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					escaped = true
+					continue
+				}
+			}
+			if ch == '"' {
+				quote = 0
+			} else {
+				cur.WriteByte(ch)
+				inToken = true
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+			inToken = true
+		case '\'', '"':
+			quote = ch
+			inToken = true
+		case ' ', '\t':
+			if inToken {
+				words = append(words, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case '#':
+			if !inToken {
+				return words
+			}
+			cur.WriteByte(ch)
+		default:
+			cur.WriteByte(ch)
+			inToken = true
+		}
+	}
+	if inToken {
+		words = append(words, cur.String())
+	}
+	return words
 }
 
 func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool) (OAuthClient, error) {
@@ -371,15 +486,20 @@ func IsolatedNativeLogin(ctx context.Context, agyBin string, stdin io.Reader, st
 
 func filteredIsolatedEnv(base []string, tmpHome string) []string {
 	drop := map[string]bool{
-		"HOME":                     true,
-		"XDG_CONFIG_HOME":          true,
-		"XDG_DATA_HOME":            true,
-		"XDG_CACHE_HOME":           true,
-		"XDG_RUNTIME_DIR":          true,
-		"DBUS_SESSION_BUS_ADDRESS": true,
-		"ANTIGRAVITY_APP_DATA_DIR": true,
+		"HOME":                             true,
+		"GEMINI_HOME":                      true,
+		"XDG_CONFIG_HOME":                  true,
+		"XDG_DATA_HOME":                    true,
+		"XDG_CACHE_HOME":                   true,
+		"XDG_RUNTIME_DIR":                  true,
+		"DBUS_SESSION_BUS_ADDRESS":         true,
+		"ANTIGRAVITY_APP_DATA_DIR":         true,
+		"JETSKI_APP_DATA_DIR":              true,
+		"JETSKI_OAUTH_TOKEN":               true,
+		"SUBHOP_AGY_TOKEN_FILE":            true,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": true,
 	}
-	out := make([]string, 0, len(base)+4)
+	out := make([]string, 0, len(base)+6)
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
 		if drop[k] {
@@ -389,9 +509,11 @@ func filteredIsolatedEnv(base []string, tmpHome string) []string {
 	}
 	out = append(out,
 		"HOME="+tmpHome,
+		"GEMINI_HOME="+filepath.Join(tmpHome, ".gemini"),
 		"XDG_CONFIG_HOME="+filepath.Join(tmpHome, ".config"),
 		"XDG_DATA_HOME="+filepath.Join(tmpHome, ".local", "share"),
 		"XDG_CACHE_HOME="+filepath.Join(tmpHome, ".cache"),
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 	)
 	return out
 }
