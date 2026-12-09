@@ -31,17 +31,30 @@ func platformEnableRawMode(in io.Reader) (func(), error) {
 	return enableFileRawMode(f.Fd())
 }
 
-// PickOptions configures the interactive raw-mode account picker.
+// PickOptions configures the interactive raw-mode account picker and persistent watch dashboard.
 type PickOptions struct {
 	Title         string
-	InitialFilter string // "" (All), "claude", or "agy"
+	HeaderTitle   string // defaults to "subhop" ("subhop watch" in Persistent mode)
+	InitialFilter string // "" (All), "claude", "agy", "codex", ...
+	ProviderNames []string
 	Slots         []provider.Slot
 	UseColor      bool
 	Now           func() time.Time
 	// InitialFetch runs asynchronously right after the instant cached first frame renders.
 	InitialFetch func(ctx context.Context) ([]provider.Slot, error)
-	// Refresh runs on-demand when the user presses 'r' inside the TUI.
+	// Refresh runs on-demand when the user presses 'r' inside the TUI (honoring 429 backoff).
 	Refresh func(ctx context.Context) ([]provider.Slot, error)
+	// ProbePanes runs asynchronously in the background to show live rex/tmux pane badges.
+	ProbePanes func(ctx context.Context) PaneSummary
+	// ReloadPanes runs asynchronously when the user presses 'R' to reload idle/stalled panes inline.
+	ReloadPanes func(ctx context.Context) (string, PaneSummary, error)
+
+	// Persistent enables `subhop watch` dashboard mode (Enter/b act in-place, ticker refreshes on cache cadence).
+	Persistent   bool
+	TickInterval time.Duration
+	AutoRefresh  func(ctx context.Context) ([]provider.Slot, bool, error)
+	OnSwitch     func(ctx context.Context, slot provider.Slot) (string, []provider.Slot, error)
+	OnBest       func(ctx context.Context, provName string) (string, []provider.Slot, error)
 }
 
 type tuiFilter struct {
@@ -55,6 +68,47 @@ var defaultTUIFilters = []tuiFilter{
 	{key: "agy", label: "Antigravity"},
 }
 
+func providerDisplayLabel(prov string) string {
+	switch strings.ToLower(strings.TrimSpace(prov)) {
+	case "claude":
+		return "Claude"
+	case "agy":
+		return "Antigravity"
+	case "codex":
+		return "Codex"
+	default:
+		if prov == "" {
+			return "All"
+		}
+		return strings.ToUpper(prov[:1]) + prov[1:]
+	}
+}
+
+func buildTUIFilters(providerNames []string, slots []provider.Slot) []tuiFilter {
+	filters := make([]tuiFilter, 0, len(defaultTUIFilters)+2)
+	filters = append(filters, defaultTUIFilters...)
+	seen := map[string]bool{
+		"":       true,
+		"claude": true,
+		"agy":    true,
+	}
+	add := func(name string) {
+		k := strings.ToLower(strings.TrimSpace(name))
+		if k == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		filters = append(filters, tuiFilter{key: k, label: providerDisplayLabel(k)})
+	}
+	for _, n := range providerNames {
+		add(n)
+	}
+	for _, s := range slots {
+		add(s.Record.Provider)
+	}
+	return filters
+}
+
 type keyKind int
 
 const (
@@ -65,6 +119,8 @@ const (
 	keyTab
 	keyShiftTab
 	keyRefresh
+	keyReload
+	keyBest
 	keyCancel
 	keyJump
 )
@@ -139,8 +195,12 @@ func parseKeyEvents(data []byte) []keyEvent {
 			events = append(events, keyEvent{kind: keyUp})
 		case b == 'j' || b == 'J':
 			events = append(events, keyEvent{kind: keyDown})
-		case b == 'r' || b == 'R':
+		case b == 'r':
 			events = append(events, keyEvent{kind: keyRefresh})
+		case b == 'R':
+			events = append(events, keyEvent{kind: keyReload})
+		case b == 'b' || b == 'B':
+			events = append(events, keyEvent{kind: keyBest})
 		case b >= '1' && b <= '9':
 			events = append(events, keyEvent{kind: keyJump, num: int(b - '0')})
 		}
@@ -162,12 +222,20 @@ func filterSlotsByProvider(slots []provider.Slot, provKey string) []provider.Slo
 	return out
 }
 
+type tuiFrameMeta struct {
+	HeaderTitle string
+	PaneSummary PaneSummary
+	Persistent  bool
+	HasReload   bool
+}
+
 func renderTUIFrame(
 	slots []provider.Slot,
 	filters []tuiFilter,
 	filterIdx int,
 	cursor int,
 	statusMsg string,
+	meta tuiFrameMeta,
 	p palette,
 	now time.Time,
 	termWidth int,
@@ -182,6 +250,15 @@ func renderTUIFrame(
 		ruleWidth = 40
 	}
 	rule := fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", ruleWidth), p.reset)
+
+	title := strings.TrimSpace(meta.HeaderTitle)
+	if title == "" {
+		if meta.Persistent {
+			title = "subhop watch"
+		} else {
+			title = "subhop"
+		}
+	}
 
 	var headerLines []string
 	var tabParts []string
@@ -200,8 +277,8 @@ func renderTUIFrame(
 	if len(visible) == 1 {
 		acctWord = "account"
 	}
-	header := fmt.Sprintf("%ssubhop%s  %s  %s(%d %s)%s",
-		p.bold+p.cyan, p.reset,
+	header := fmt.Sprintf("%s%s%s  %s  %s(%d %s)%s",
+		p.bold+p.cyan, title, p.reset,
 		strings.Join(tabParts, " "),
 		p.dim, len(visible), acctWord, p.reset,
 	)
@@ -209,10 +286,24 @@ func renderTUIFrame(
 
 	var footerLines []string
 	footerLines = append(footerLines, rule)
+	if badge := FormatPaneBadge(meta.PaneSummary, p); badge != "" {
+		muxTag := ""
+		if meta.PaneSummary.MuxName != "" {
+			muxTag = fmt.Sprintf("%s[%s]%s ", p.dim, meta.PaneSummary.MuxName, p.reset)
+		}
+		footerLines = append(footerLines, fmt.Sprintf("%ssessions:%s %s%s", p.dim, p.reset, muxTag, badge))
+	}
 	if statusMsg != "" {
 		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
 	}
-	footerLines = append(footerLines, fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · r refresh · Tab filter · 1-9 jump · q/Esc cancel%s", p.dim, p.reset))
+	switch {
+	case meta.Persistent:
+		footerLines = append(footerLines, fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · b best · r refresh · R reload · Tab filter · q/Esc quit%s", p.dim, p.reset))
+	case meta.HasReload:
+		footerLines = append(footerLines, fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · r refresh · R reload · Tab filter · 1-9 jump · q/Esc cancel%s", p.dim, p.reset))
+	default:
+		footerLines = append(footerLines, fmt.Sprintf("%s↑/↓ (j/k) move · Enter switch · r refresh · Tab filter · 1-9 jump · q/Esc cancel%s", p.dim, p.reset))
+	}
 
 	// Build each account block so we can window cleanly around cursor when terminal height is tight.
 	blocks := make([][]string, len(visible))
@@ -353,11 +444,24 @@ func markMissingSlotsLoading(slots []provider.Slot) []provider.Slot {
 	return out
 }
 
+// RunWatchTUI runs the persistent alt-screen watch dashboard until the user quits (q/Esc/Ctrl+C).
+func RunWatchTUI(ctx context.Context, in io.Reader, out io.Writer, opts PickOptions) error {
+	opts.Persistent = true
+	if opts.HeaderTitle == "" {
+		opts.HeaderTitle = "subhop watch"
+	}
+	_, err := PickAccountInteractive(ctx, in, out, opts)
+	if errors.Is(err, ErrSelectionCancelled) {
+		return nil
+	}
+	return err
+}
+
 // PickAccountInteractive launches a raw-mode arrow-key TUI on capable terminals,
 // restoring terminal state unconditionally on exit/signal, and falls back to the
-// numbered prompt on non-TTY readers.
+// numbered prompt on non-TTY readers (except Persistent watch mode, which returns ErrRawModeUnsupported).
 func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, opts PickOptions) (provider.Slot, error) {
-	if len(opts.Slots) == 0 {
+	if len(opts.Slots) == 0 && !opts.Persistent {
 		return provider.Slot{}, errors.New("no accounts available to select")
 	}
 	nowFn := opts.Now
@@ -367,6 +471,9 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	restoreRaw, err := enableRawMode(in)
 	if err != nil {
+		if opts.Persistent {
+			return provider.Slot{}, err
+		}
 		slots := opts.Slots
 		if opts.InitialFetch != nil {
 			if fetched, ferr := opts.InitialFetch(ctx); ferr == nil && len(fetched) > 0 {
@@ -404,7 +511,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		}
 	}()
 
-	filters := defaultTUIFilters
+	filters := buildTUIFilters(opts.ProviderNames, opts.Slots)
 	filterIdx := 0
 	initProv := strings.ToLower(strings.TrimSpace(opts.InitialFilter))
 	for i, f := range filters {
@@ -432,8 +539,9 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	pal := makePalette(opts.UseColor)
 	var (
-		drawMu sync.Mutex
-		closed bool
+		drawMu      sync.Mutex
+		closed      bool
+		paneSummary PaneSummary
 	)
 
 	drawLocked := func(msg string) {
@@ -443,7 +551,13 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		var sb strings.Builder
 		sb.WriteString("\x1b[H\x1b[J")
 		tw, th := terminalSize(out, in)
-		frame, _ := renderTUIFrame(slots, filters, filterIdx, cursor, msg, pal, nowFn().UTC(), tw, th)
+		meta := tuiFrameMeta{
+			HeaderTitle: opts.HeaderTitle,
+			PaneSummary: paneSummary,
+			Persistent:  opts.Persistent,
+			HasReload:   opts.ReloadPanes != nil,
+		}
+		frame, _ := renderTUIFrame(slots, filters, filterIdx, cursor, msg, meta, pal, nowFn().UTC(), tw, th)
 		sb.WriteString(frame)
 		_, _ = io.WriteString(out, sb.String())
 	}
@@ -459,10 +573,12 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	drawLocked(statusMsg)
 	drawMu.Unlock()
 
+	bgCtx, bgCancel := context.WithCancel(ctx)
 	var (
 		bgWG        sync.WaitGroup
 		fetchGen    uint64
 		fetchCancel context.CancelFunc
+		actionBusy  bool
 	)
 	cancelActiveFetchLocked := func() {
 		if fetchCancel != nil {
@@ -474,10 +590,12 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		cancelActiveFetchLocked()
 		fetchGen++
 		gen := fetchGen
-		fctx, fcancel := context.WithCancel(ctx)
+		fctx, fcancel := context.WithCancel(bgCtx)
 		fetchCancel = fcancel
-		statusMsg = loadingMsg
-		drawLocked(statusMsg)
+		if loadingMsg != "" {
+			statusMsg = loadingMsg
+			drawLocked(statusMsg)
+		}
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -490,20 +608,78 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			}
 			if ferr != nil {
 				statusMsg = failPrefix + ScrubError(ferr)
-			} else if len(updated) > 0 {
-				slots = updated
-				vis := filterSlotsByProvider(slots, filters[filterIdx].key)
-				if cursor >= len(vis) {
-					cursor = 0
-				}
-				statusMsg = doneMsg
 			} else {
+				if len(updated) > 0 {
+					slots = updated
+					vis := filterSlotsByProvider(slots, filters[filterIdx].key)
+					if cursor >= len(vis) {
+						cursor = 0
+					}
+				}
 				statusMsg = doneMsg
 			}
 			drawLocked(statusMsg)
 		}()
 	}
+
+	startPaneProbe := func() {
+		if opts.ProbePanes == nil {
+			return
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			sum := opts.ProbePanes(bgCtx)
+			drawMu.Lock()
+			defer drawMu.Unlock()
+			if closed {
+				return
+			}
+			if sum != paneSummary {
+				paneSummary = sum
+				drawLocked(statusMsg)
+			}
+		}()
+	}
+
+	startActionLocked := func(loadingMsg string, fn func(context.Context) (string, []provider.Slot, *PaneSummary, error)) {
+		if actionBusy {
+			return
+		}
+		actionBusy = true
+		statusMsg = loadingMsg
+		drawLocked(statusMsg)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			msg, updatedSlots, updatedPanes, aerr := fn(bgCtx)
+			drawMu.Lock()
+			defer drawMu.Unlock()
+			actionBusy = false
+			if closed {
+				return
+			}
+			if len(updatedSlots) > 0 {
+				slots = updatedSlots
+				vis := filterSlotsByProvider(slots, filters[filterIdx].key)
+				if cursor >= len(vis) {
+					cursor = 0
+				}
+			}
+			if updatedPanes != nil {
+				paneSummary = *updatedPanes
+			}
+			if aerr != nil {
+				statusMsg = "Action failed: " + ScrubError(aerr)
+			} else if msg != "" {
+				statusMsg = msg
+			}
+			drawLocked(statusMsg)
+		}()
+	}
+
 	defer func() {
+		bgCancel()
 		drawMu.Lock()
 		cancelActiveFetchLocked()
 		drawMu.Unlock()
@@ -514,6 +690,62 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		drawMu.Lock()
 		startFetchLocked(opts.InitialFetch, "Loading live quotas...", "", "Quota fetch failed: ")
 		drawMu.Unlock()
+	}
+	startPaneProbe()
+
+	// Persistent watch mode: periodic ticker updates countdowns and checks UsageCache cadence
+	// without ever busting freshness floors or active 429 backoffs.
+	if opts.Persistent {
+		tickInterval := opts.TickInterval
+		if tickInterval <= 0 {
+			tickInterval = 5 * time.Second
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			ticker := time.NewTicker(tickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-ticker.C:
+					var (
+						updated  []provider.Slot
+						didFetch bool
+						aerr     error
+					)
+					if opts.AutoRefresh != nil {
+						updated, didFetch, aerr = opts.AutoRefresh(bgCtx)
+					}
+					var probed *PaneSummary
+					if opts.ProbePanes != nil {
+						s := opts.ProbePanes(bgCtx)
+						probed = &s
+					}
+					drawMu.Lock()
+					if closed {
+						drawMu.Unlock()
+						return
+					}
+					if aerr == nil && len(updated) > 0 {
+						slots = updated
+						vis := filterSlotsByProvider(slots, filters[filterIdx].key)
+						if cursor >= len(vis) {
+							cursor = 0
+						}
+						if didFetch {
+							statusMsg = "Updated quotas at " + nowFn().Local().Format("15:04:05")
+						}
+					}
+					if probed != nil {
+						paneSummary = *probed
+					}
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+				}
+			}
+		}()
 	}
 
 	buf := make([]byte, 32)
@@ -588,14 +820,47 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					startFetchLocked(opts.Refresh, "Refreshing live quotas...", "Live quotas refreshed", "Refresh failed: ")
 				}
 				drawMu.Unlock()
+			case keyReload:
+				if opts.ReloadPanes != nil {
+					startActionLocked("Reloading idle/stalled agy panes...", func(actx context.Context) (string, []provider.Slot, *PaneSummary, error) {
+						msg, sum, rerr := opts.ReloadPanes(actx)
+						return msg, nil, &sum, rerr
+					})
+				}
+				drawMu.Unlock()
+			case keyBest:
+				if opts.Persistent && opts.OnBest != nil {
+					targetProv := filters[filterIdx].key
+					if targetProv == "" && len(visible) > 0 && cursor >= 0 && cursor < len(visible) {
+						targetProv = visible[cursor].Record.Provider
+					}
+					if targetProv != "" {
+						prov := targetProv
+						startActionLocked("Selecting best "+prov+" account...", func(actx context.Context) (string, []provider.Slot, *PaneSummary, error) {
+							msg, updated, berr := opts.OnBest(actx, prov)
+							return msg, updated, nil, berr
+						})
+					}
+				}
+				drawMu.Unlock()
 			case keyEnter:
 				if len(visible) > 0 && cursor >= 0 && cursor < len(visible) {
 					picked := visible[cursor]
-					clearAndCloseLocked()
+					if opts.Persistent && opts.OnSwitch != nil {
+						target := picked
+						startActionLocked("Switching "+target.Record.Provider+"...", func(actx context.Context) (string, []provider.Slot, *PaneSummary, error) {
+							msg, updated, serr := opts.OnSwitch(actx, target)
+							return msg, updated, nil, serr
+						})
+						drawMu.Unlock()
+					} else {
+						clearAndCloseLocked()
+						drawMu.Unlock()
+						return picked, nil
+					}
+				} else {
 					drawMu.Unlock()
-					return picked, nil
 				}
-				drawMu.Unlock()
 			default:
 				drawMu.Unlock()
 			}

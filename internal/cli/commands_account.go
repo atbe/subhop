@@ -11,6 +11,7 @@ import (
 	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/rank"
 	"github.com/atbe/subhop/internal/store"
 )
 
@@ -284,10 +285,13 @@ func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *stor
 	return PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
 		Title:         title,
 		InitialFilter: initialFilter,
+		ProviderNames: a.Registry.Names(),
 		Slots:         cachedSlots,
 		UseColor:      a.useColor(g),
 		Now:           a.Now,
 		InitialFetch:  initialFetch,
+		ProbePanes:    a.probePaneSummary,
+		ReloadPanes:   a.reloadIdleAgyPanesInline,
 		Refresh: func(rctx context.Context) ([]provider.Slot, error) {
 			latestReg, rerr := a.Vault.LoadRegistry()
 			if rerr != nil {
@@ -506,7 +510,11 @@ func (a *App) printSwitchAdoptionNote(prov string) {
 
 func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("use")
-	provFlag := fs.String("provider", "", "target provider (claude|agy)")
+	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
+	bestFlag := fs.Bool("best", false, "select and switch to the best healthy account")
+	strategyFlag := fs.String("strategy", string(rank.StrategyMostHeadroom), "with --best, ranking strategy (most-headroom|weekly-first|5h-first)")
+	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
 	dryRun := fs.Bool("dry-run", false, "preview switch without mutating live credentials")
 	force := fs.Bool("force", false, "quarantine corrupt/foreign live credentials and (with --reload) interrupt busy panes")
 	syncDesktop := fs.Bool("sync-desktop", false, "sync Antigravity Desktop profile in addition to CLI")
@@ -528,6 +536,9 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{
 		"provider": true,
+		"strategy": true,
+		"bucket":   true,
+		"min-pct":  true,
 		"mux":      true,
 		"session":  true,
 		"pane":     true,
@@ -541,13 +552,64 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	g.NoColor = *noColor
 	g.Color = *forceColor
 
+	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
+	pos := fs.Args()
+
+	if *bestFlag {
+		switch len(pos) {
+		case 0:
+		case 1:
+			if provFilter != "" {
+				return a.fail(g, 2, errors.New("cannot specify an account target with --best"))
+			}
+			if !a.isProviderName(pos[0]) {
+				return a.fail(g, 2, fmt.Errorf("cannot specify target %q with --best (expected provider name or no positional arg)", pos[0]))
+			}
+			provFilter = strings.ToLower(pos[0])
+		default:
+			return a.fail(g, 2, errors.New("usage: subhop use [provider] --best [--strategy ...] [--bucket ...] [--min-pct ...] [--dry-run] [--reload]"))
+		}
+		swOpts := provider.SwitchOptions{
+			Force:        *force,
+			CloseDesktop: *closeDesktop,
+			Relaunch:     *relaunch,
+			DryRun:       *dryRun,
+			Target:       a.defaultSwitchTarget(),
+		}
+		if *syncDesktop {
+			swOpts.Target = "all"
+		}
+		var reloadReq *reloadRequest
+		if *reloadFlag {
+			reloadReq = &reloadRequest{
+				MuxKind:     *muxFlag,
+				Session:     *sessionFlag,
+				PaneIDs:     paneFlags,
+				Force:       *force || *allFlag,
+				IncludeSelf: *includeSelf,
+				Prompt:      *promptFlag,
+				NoPrompt:    *noPrompt,
+				DryRun:      *dryRun,
+				Timeout:     *timeoutFlag,
+			}
+		}
+		return a.executeBest(ctx, g, bestCommandOptions{
+			Provider:   provFilter,
+			Strategy:   *strategyFlag,
+			Bucket:     *bucketFlag,
+			MinPct:     *minPctFlag,
+			HasMinPct:  flagWasSet(fs, "min-pct"),
+			DryRun:     *dryRun,
+			SwitchOpts: swOpts,
+			ReloadReq:  reloadReq,
+		})
+	}
+
 	reg, err := a.Vault.LoadRegistry()
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
 
-	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
-	pos := fs.Args()
 	var target string
 	pickedInteractively := false
 	switch len(pos) {

@@ -148,6 +148,12 @@ func Run(ctx context.Context, app *App, args []string) int {
 		return app.cmdList(ctx, g, rest)
 	case "use", "switch":
 		return app.cmdUse(ctx, g, rest)
+	case "best":
+		return app.cmdBest(ctx, g, rest)
+	case "statusline":
+		return app.cmdStatusline(ctx, g, rest)
+	case "watch":
+		return app.cmdWatch(ctx, g, rest)
 	case "add":
 		return app.cmdAdd(ctx, g, rest)
 	case "login":
@@ -246,7 +252,10 @@ Account Commands:
   status         Show active accounts, normalized quota headroom, and warnings
   whoami         Instant summary of currently active live account per provider (aliases: current, active)
   list, ls       List saved accounts across providers with quota and reset timers
-  use, switch    Switch active account ([provider] <alias|email|id|-> or interactive picker)
+  use, switch    Switch active account ([provider] <alias|email|id|->, --best, or interactive picker)
+  best           Select and switch to the best healthy account (--strategy, --bucket, --min-pct, --dry-run, --reload)
+  statusline     0ms strictly cache-only status bar snippet (--format compact|short|json, --warn-pct)
+  watch          Persistent alt-screen live quota dashboard (Enter switch, b best, r refresh, R reload)
   add            Adopt the currently logged-in CLI account into the vault
   login          Run an isolated login flow for a new account
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
@@ -279,6 +288,10 @@ Examples:
   subhop list --provider claude
   subhop use claude work
   subhop use agy main --reload
+  subhop best agy --strategy weekly-first --dry-run
+  subhop use agy --best --reload
+  subhop statusline --format compact
+  subhop watch
   subhop reload --session work --dry-run
   subhop use -
   subhop rotate --provider agy --family gemini --dry-run
