@@ -304,4 +304,31 @@ func TestSelectBestHealthyPreferredOverStaleAndDeterministicTieBreak(t *testing.
 			t.Fatalf("expected Found=false, got %+v", res)
 		}
 	})
+
+	t.Run("claude bucket filter respects exhausted account-wide 5h limit", func(t *testing.T) {
+		accts := []store.AccountRecord{
+			{ID: "c_blocked", Provider: "claude", Email: "a@example.com"},
+			{ID: "c_usable", Provider: "claude", Email: "b@example.com"},
+		}
+		quotas := map[string]provider.QuotaSnapshot{
+			"c_blocked": {
+				Provider: "claude", AccountID: "c_blocked",
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 0},
+					{ID: "7d-fable", Group: "Fable", Window: "weekly", RemainingPct: 90},
+				},
+			},
+			"c_usable": {
+				Provider: "claude", AccountID: "c_usable",
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 50},
+					{ID: "7d-fable", Group: "Fable", Window: "weekly", RemainingPct: 40},
+				},
+			},
+		}
+		res := SelectBest("claude", accts, quotas, "", Options{Bucket: "fable"})
+		if !res.Found || res.Best.Record.ID != "c_usable" {
+			t.Fatalf("expected c_usable when c_blocked has 0%% account-wide 5h, got %+v", res)
+		}
+	})
 }

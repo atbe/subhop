@@ -4,6 +4,16 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.3.0
+
+- Added OpenAI Codex (`codex`) provider (`internal/codex`) with ChatGPT OAuth and API-key mode support, `CODEX_HOME` and cross-OS keyring sync (macOS Keychain, Linux `secret-tool`, Windows CredMan), atomic journaled switching (`.journal-codex.json`), isolated per-account `subhop run codex`, isolated `subhop login --provider codex`, `wham/usage` quota polling with 180s freshness floor + 300ms stagger + strict HTTP 429 backoff, `doctor` checks, and `internal/mux` live `codex` pane reload (`subhop reload --provider codex`).
+- Added pure deterministic account ranking (`internal/rank`) and `specs/BestSelection.tla` (+ 2 buggy counterexamples verified with `everystate`), powering `subhop best [provider]` and `subhop use [provider] --best` with `--strategy most-headroom|weekly-first|5h-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`, and zero-churn `already_best: true` detection.
+- Added `subhop statusline`: 0ms strictly cache-only (`UsageCache.Peek` + local `whoami` identity, zero network calls) status bar snippet supporting `--provider`, `--format compact|short|json`, `--warn-pct`, and `--no-color`.
+- Added `subhop watch`: persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting 180s Claude/Codex floors, 60s Agy floor, or active HTTP 429 backoffs) with `j/k`, `Enter` in-place switch, `b` switch-to-best, `r` manual refresh, `R` inline pane reload, `Tab` provider filter, and immediate clean TTY restore on `q`/`Esc`/`SIGTERM`.
+- Added non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`) and inline `R` pane reload hotkey across `subhop`, `subhop use`, and `subhop watch`, plus updated `bash`/`zsh`/`fish` completions.
+- Added TLA+ trace-driven chaos conformance suite (`internal/chaos`, `task test:chaos`) replaying `SwitchProtocol`, `KeyringFallbackAndRecovery`, `ReloadHandoff`, and `LiveTokenReconcile` fault matrices against real providers and fake `secret-tool`/`rex`/`tmux` harnesses.
+- Added SLSA build provenance (`actions/attest-build-provenance`), SPDX 2.3 SBOM generation and attestation (`packaging/sbom/generate-spdx.sh`), and automated Homebrew tap formula publishing (`atbe/homebrew-tap` `Formula/subhop.rb`) to `.github/workflows/release.yml`.
+
 ## v0.2.3
 
 - Replaced spoofed `claude-code/2.1.0` `User-Agent` with honest `subhop/<version>` (`subhop/dev` fallback) across all Claude OAuth, profile, usage, and opt-in probe requests.

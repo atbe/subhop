@@ -115,6 +115,18 @@ func TestBestCommandAndUseBestFlag(t *testing.T) {
 		if !strings.Contains(out, `"already_best": true`) || !strings.Contains(out, `"switched": false`) {
 			t.Fatalf("expected already_best=true json, got:\n%s", out)
 		}
+
+		// After native logout (live wiped/absent while registry still names ag_alt),
+		// best MUST NOT report already_best and MUST invoke Switch to restore live credentials.
+		h.agy.switchErr = nil
+		h.agy.live = provider.LiveIdentity{Found: false, Wiped: true}
+		code, out, errOut = h.run("best", "--json")
+		if code != 0 || errOut != "" {
+			t.Fatalf("best after logout failed: code=%d err=%q out=%q", code, errOut, out)
+		}
+		if !strings.Contains(out, `"already_best": false`) || !strings.Contains(out, `"to_id": "ag_alt"`) {
+			t.Fatalf("expected best to switch (not already_best) when live is logged out, got:\n%s", out)
+		}
 	})
 
 	t.Run("use_best_with_strategy_bucket_and_reload", func(t *testing.T) {

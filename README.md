@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>Hop between Claude Code and Antigravity accounts in one keypress.</strong><br/>
+  <strong>Hop between Claude Code, Antigravity, and OpenAI Codex accounts in one keypress.</strong><br/>
   Live remaining-quota bars, exact local reset times, TLA+ verified crash recovery, and zero Go dependencies.
 </p>
 
@@ -116,14 +116,14 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `best` | Rank and switch to the best healthy account (`--strategy most-headroom\|weekly-first\|5h-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`) |
 | `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--no-color`) |
 | `watch` | Persistent alt-screen live quota dashboard with inline switch, `b` best, `r` refresh, `R` reload, and live pane badges |
-| `reload` | Reload live `agy` panes in `rex`/`tmux` with exact conversation-ID & startup-flag preservation (`--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
-| `add` | Adopt the currently logged-in `claude` or `agy` account into the vault (`--provider`, `--alias`) |
+| `reload` | Reload live `agy` or `codex` panes in `rex`/`tmux` with conversation-ID & startup-flag preservation (`--provider`, `--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
+| `add` | Adopt the currently logged-in `claude`, `agy`, or `codex` account into the vault (`--provider`, `--alias`) |
 | `login` | Run isolated login for a new account (`--activate` commits & switches immediately) |
 | `usage` | Show normalized remaining % and local reset times (`--refresh` to bypass cache floor) |
 | `rotate` | Switch to the highest-headroom eligible account (`--provider`, `--family gemini\|3p`, `--dry-run`) |
-| `run` | Launch an isolated parallel `claude` or `agy` session (`--follow-active`, `--cross-account-resume`, `--resume <id>`) |
+| `run` | Launch an isolated parallel `claude`, `agy`, or `codex` session (`--follow-active`, `--cross-account-resume`, `--resume <id>`) |
 | `alias` / `remove` (`rm`) | Manage aliases or remove saved vault slots (`--yes` required in non-TTY) |
-| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--provider claude\|agy`, `--passphrase-file` / `--passphrase-stdin` / env) |
+| `export` / `import` | Encrypted PBKDF2-SHA256 (600k) + AES-256-GCM archive (`--provider claude\|agy\|codex`, `--passphrase-file` / `--passphrase-stdin` / env) |
 | `backup` / `restore` / `rebuild` | Manage vault backups, reconstruct `registry.json`, or recover crash journals |
 | `init` / `doctor` / `config` | One-step onboarding, read-only health audit, and `config.json` inspection |
 | `completion` | Dynamic `bash`, `zsh`, and `fish` completions with live saved-account lookup |
@@ -135,16 +135,17 @@ See [docs/cli.md](docs/cli.md) for every flag, environment variable, and trouble
 
 ## Formally verified protocols (TLA+)
 
-Four critical state machines are modeled in TLA+ under [`specs/`](specs/) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit:
+Five critical state machines are modeled in TLA+ under [`specs/`](specs/) and exhaustively verified with [`everystate`](https://github.com/mattzcarey/everystate) on every commit, paired with executable trace-driven chaos conformance tests under [`internal/chaos/`](internal/chaos/):
 
 - **[`SwitchProtocol.tla`](specs/SwitchProtocol.tla)**: 6 safety invariants (`MutualExclusion`, `NoSlotPoisoning`, `NoLostRefreshToken`, `LiveCredentialFresh`, `NoFreshLockStolen`, `NoUnjournaledSplitBrain`) across **71,439 generated / 24,424 distinct states** + 4 buggy counterexamples.
 - **[`KeyringFallbackAndRecovery.tla`](specs/KeyringFallbackAndRecovery.tla)**: OS keyring outage fallback, split-brain prevention, and non-wedging journal recovery across **3,930 generated / 996 distinct states** + 3 buggy counterexamples.
 - **[`ReloadHandoff.tla`](specs/ReloadHandoff.tla)**: `rex`/`tmux` pane reload safety, flag preservation, shell-injection rejection, and orphaned-pane prevention across **5,428 generated / 3,582 distinct states** + 4 buggy counterexamples.
 - **[`LiveTokenReconcile.tla`](specs/LiveTokenReconcile.tla)**: Single-use refresh-token live reconciliation and false-quarantine self-healing across **50 generated / 20 distinct states** + 2 buggy counterexamples.
-- **13 Buggy counterexample configs total**: Each fails deterministically with exit 12, proving every invariant catches real races.
+- **[`BestSelection.tla`](specs/BestSelection.tla)**: Strategy optimality, quarantined/exhausted/errored hard safety filters, and zero-churn `already_best` invariant across **3,710 generated / 2,414 distinct states** + 2 buggy counterexamples.
+- **15 Buggy counterexample configs total**: Each fails deterministically with exit 12, proving every invariant catches real races.
 
 ```sh
-task check   # fmt, golangci-lint, vet, race tests (>=70% cover), cross-compile, everystate TLA+
+task check   # fmt, golangci-lint, vet, chaos conformance, race tests (>=70% cover), cross-compile, everystate TLA+
 ```
 
 ---

@@ -387,7 +387,10 @@ func (p *Provider) syncRefreshedToLive(ctx context.Context, snap *Snapshot, befo
 	if !liveOwnsSlot {
 		return nil
 	}
-	writeFile, writeKeyring := p.resolveWriteTargets(cp, live)
+	writeFile, writeKeyring, err := p.resolveWriteTargets(cp, live)
+	if err != nil {
+		return err
+	}
 	return p.applyLiveWrites(ctx, cp, live, snap.AuthJSON, writeFile, writeKeyring)
 }
 
@@ -523,10 +526,18 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 
 	qSnap, statusCode, retryAfter, fetchErr := p.fetchUsageAPI(ctx, acct, plan, snapDoc, auth)
 	if fetchErr != nil && statusCode == http.StatusUnauthorized && !refreshedThisCall && auth.RefreshToken != "" && !acct.Quarantined {
-		if updated, refErr := p.RefreshAccount(ctx, acct.ID, isActive); refErr == nil {
+		updated, refErr := p.RefreshAccount(ctx, acct.ID, isActive)
+		if refErr == nil {
 			snapDoc = updated
 			auth, _ = snapDoc.ParseAuth()
 			qSnap, statusCode, retryAfter, fetchErr = p.fetchUsageAPI(ctx, acct, plan, snapDoc, auth)
+		} else {
+			var rle *RateLimitError
+			if errors.As(refErr, &rle) {
+				redacted := redactSecrets(refErr, CollectSecrets(auth)...)
+				_ = p.usageCache.RecordFailure(ctx, key, lease, redacted.Error(), true, rle.RetryAfter)
+				return p.staleWithBackoff(ctx, key, cached[key], acct, redacted), redacted
+			}
 		}
 	}
 

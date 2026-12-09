@@ -277,6 +277,18 @@ func evaluateCandidate(
 	c.LimitingGroup = limGrp
 	c.NextReset, c.FiveHReset, c.WeeklyReset = extractResets(buckets)
 
+	// On Claude, account-wide 5h/7d buckets gate model-specific buckets (e.g. Fable/Opus/Sonnet):
+	// an account with 0% on account-wide 5h cannot serve even if the model bucket is 80%.
+	if bucketFilter != "" && strings.EqualFold(acct.Provider, "claude") {
+		for _, b := range q.Buckets {
+			idLow := strings.ToLower(strings.TrimSpace(b.ID))
+			if (idLow == "5h" || idLow == "7d") && b.RemainingPct <= minPct {
+				c.SkipReason = fmt.Sprintf("account-wide %s limit exhausted (%.0f%% <= %.0f%%)", b.ID, b.RemainingPct, minPct)
+				return c
+			}
+		}
+	}
+
 	if rem <= minPct {
 		c.SkipReason = fmt.Sprintf("exhausted (%.0f%% <= %.0f%%)", rem, minPct)
 		return c

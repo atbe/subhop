@@ -684,11 +684,19 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 
 	qSnap, statusCode, retryAfter, fetchErr := p.fetchUsageAPI(ctx, acct, cliPlan, oauth, loginExp)
 	if fetchErr != nil && statusCode == http.StatusUnauthorized && !refreshedThisCall && oauth.RefreshToken != "" && !acct.Quarantined {
-		if updated, refErr := p.RefreshAccount(ctx, acct.ID, isActive); refErr == nil {
+		updated, refErr := p.RefreshAccount(ctx, acct.ID, isActive)
+		if refErr == nil {
 			snapDoc = updated
 			oauth, _ = snapDoc.ParseOAuth()
 			loginExp = oauth.RefreshExpiresAtTime()
 			qSnap, statusCode, retryAfter, fetchErr = p.fetchUsageAPI(ctx, acct, cliPlan, oauth, loginExp)
+		} else {
+			var rle *RateLimitError
+			if errors.As(refErr, &rle) {
+				redacted := redactSecrets(refErr, collectOAuthSecrets(oauth)...)
+				_ = p.usageCache.RecordFailure(ctx, key, lease, redacted.Error(), true, rle.RetryAfter)
+				return p.staleWithBackoff(ctx, key, cached[key], acct, redacted), redacted
+			}
 		}
 	}
 

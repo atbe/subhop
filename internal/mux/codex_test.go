@@ -254,3 +254,18 @@ func TestReloadAllCodexWithUUIDAndLastFallback(t *testing.T) {
 		t.Fatalf("expected busy pane %%3 skipped, got %+v", rep.Results[2])
 	}
 }
+
+func TestCodexUnsentNaturalLanguageDraftProtected(t *testing.T) {
+	screen := "OpenAI Codex (v0.174.0)\n› write tests for oauth refresh\n  100% context left · ? for shortcuts\n"
+	if !hasUnsentCodexDraftInput(screen) {
+		t.Fatal("expected 'write tests for oauth refresh' to be protected as an unsent user draft")
+	}
+	screen2 := "OpenAI Codex (v0.174.0)\n› find and fix the memory leak in worker.go\n  100% context left · ? for shortcuts\n"
+	if !hasUnsentCodexDraftInput(screen2) {
+		t.Fatal("expected 'find and fix...' to be protected as an unsent user draft")
+	}
+	placeholder := "OpenAI Codex (v0.174.0)\n› Ask Codex anything\n  100% context left · ? for shortcuts\n"
+	if hasUnsentCodexDraftInput(placeholder) {
+		t.Fatal("expected 'Ask Codex anything' placeholder not to be treated as an unsent draft")
+	}
+}

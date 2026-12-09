@@ -160,26 +160,26 @@ func (a *App) loadQuotas(
 		}(t)
 	}
 
-	var claudeTasks []quotaFetchTask
+	var staggeredTasks []quotaFetchTask
 	for _, task := range tasks {
-		if task.prov.Name() == "claude" {
-			claudeTasks = append(claudeTasks, task)
+		if task.prov.Name() == "claude" || task.prov.Name() == "codex" {
+			staggeredTasks = append(staggeredTasks, task)
 			continue
 		}
 		launchTask(task)
 	}
 
-	// Stagger consecutive Claude usage requests so multi-account setups never
-	// burst /api/oauth/usage from one IP in the same millisecond.
-	staggeredLive := 0
-	for _, task := range claudeTasks {
+	// Stagger consecutive Claude and Codex usage requests per provider so multi-account
+	// setups never burst usage endpoints from one IP in the same millisecond.
+	staggeredLiveByProv := make(map[string]int, 2)
+	for _, task := range staggeredTasks {
 		willFetch := true
 		if a.Cache != nil {
 			if nf, err := a.Cache.NeedsFetch(fetchCtx, []string{task.key}, task.floor, opts.ForceRefresh); err == nil {
 				willFetch = nf
 			}
 		}
-		if willFetch && staggeredLive > 0 && claudeFetchStagger > 0 {
+		if willFetch && staggeredLiveByProv[task.prov.Name()] > 0 && claudeFetchStagger > 0 {
 			timer := time.NewTimer(claudeFetchStagger)
 			select {
 			case <-fetchCtx.Done():
@@ -188,7 +188,7 @@ func (a *App) loadQuotas(
 			}
 		}
 		if willFetch {
-			staggeredLive++
+			staggeredLiveByProv[task.prov.Name()]++
 		}
 		launchTask(task)
 	}

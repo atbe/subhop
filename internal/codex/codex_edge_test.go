@@ -619,3 +619,51 @@ func TestP1FixesRefreshIntentRecoveryForceSwitchAndJournalGenRollForward(t *test
 		t.Fatalf("API-key login inside isolated session replaced OAuth snapshot!")
 	}
 }
+
+func TestAuditP1FixesWorkspaceCollisionSpentCaptureAndStorageModes(t *testing.T) {
+	p, _, _, codexHome := newTestCodexProvider(t)
+	p.keyring = nil
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	p.now = func() time.Time { return now }
+
+	// 1. Two ChatGPT workspaces sharing one email but different chatgpt_account_id must NOT collide.
+	authFile := filepath.Join(codexHome, "auth.json")
+	rawWS1 := makeCodexAuthJSON("shared@example.com", "org-workspace-1", "sub-1", "plus", "", "rt-ws1", now.Add(time.Hour))
+	_ = os.WriteFile(authFile, rawWS1, 0o600)
+	rec1, err := p.CaptureLive(ctx, "ws1")
+	if err != nil {
+		t.Fatalf("CaptureLive ws1: %v", err)
+	}
+	rawWS2 := makeCodexAuthJSON("shared@example.com", "org-workspace-2", "sub-1", "team", "", "rt-ws2", now.Add(time.Hour))
+	_ = os.WriteFile(authFile, rawWS2, 0o600)
+	rec2, err := p.CaptureLive(ctx, "ws2")
+	if err != nil {
+		t.Fatalf("CaptureLive ws2: %v", err)
+	}
+	if rec1.ID == rec2.ID {
+		t.Fatalf("two workspaces sharing email collided onto the same slot %q", rec1.ID)
+	}
+
+	// 2. Recapturing a known spent ancestor token must be rejected instead of overwriting the successor.
+	rawWS2New := makeCodexAuthJSON("shared@example.com", "org-workspace-2", "sub-1", "team", "", "rt-ws2-rotated", now.Add(2*time.Hour))
+	_ = os.WriteFile(authFile, rawWS2New, 0o600)
+	if _, err := p.CaptureLive(ctx, ""); err != nil {
+		t.Fatalf("CaptureLive rotated ws2: %v", err)
+	}
+	_ = os.WriteFile(authFile, rawWS2, 0o600)
+	if _, err := p.CaptureLive(ctx, ""); err == nil || !strings.Contains(err.Error(), "spent ancestor") {
+		t.Fatalf("expected spent ancestor rejection, got err=%v", err)
+	}
+
+	// 3. Explicit keyring mode with unavailable keyring and explicit ephemeral mode must refuse persistent switch.
+	cfgFile := filepath.Join(codexHome, "config.toml")
+	_ = os.WriteFile(cfgFile, []byte("cli_auth_credentials_store = \"keyring\"\n"), 0o600)
+	if _, err := p.Switch(ctx, rec1.ID, provider.SwitchOptions{}); err == nil || !strings.Contains(err.Error(), "keyring is unavailable") {
+		t.Fatalf("expected keyring-unavailable error in explicit keyring mode, got %v", err)
+	}
+	_ = os.WriteFile(cfgFile, []byte("cli_auth_credentials_store = \"ephemeral\"\n"), 0o600)
+	if _, err := p.Switch(ctx, rec1.ID, provider.SwitchOptions{}); err == nil || !strings.Contains(err.Error(), "ephemeral") {
+		t.Fatalf("expected ephemeral refusal error, got %v", err)
+	}
+}

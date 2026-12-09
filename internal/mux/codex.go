@@ -531,11 +531,6 @@ func hasUnsentCodexDraftInput(capture string) bool {
 		low := strings.ToLower(draft)
 		if draft == "" ||
 			strings.HasPrefix(low, "ask codex") ||
-			strings.HasPrefix(low, "improve documentation") ||
-			strings.HasPrefix(low, "explain this codebase") ||
-			strings.HasPrefix(low, "find and fix") ||
-			strings.HasPrefix(low, "summarize recent") ||
-			strings.HasPrefix(low, "write tests") ||
 			strings.HasPrefix(low, "try \"") {
 			continue
 		}

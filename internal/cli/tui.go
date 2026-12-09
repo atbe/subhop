@@ -500,18 +500,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	doneSig := make(chan struct{})
-	defer func() {
-		signal.Stop(sigCh)
-		close(doneSig)
-	}()
-	go func() {
-		select {
-		case <-sigCh:
-			restoreTerm()
-		case <-doneSig:
-		}
-	}()
+	defer signal.Stop(sigCh)
 
 	filters := buildTUIFilters(opts.ProviderNames, opts.Slots)
 	filterIdx := 0
@@ -577,16 +566,18 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var (
-		bgWG        sync.WaitGroup
-		fetchGen    uint64
-		fetchCancel context.CancelFunc
-		actionBusy  bool
+		bgWG          sync.WaitGroup
+		fetchGen      uint64
+		fetchCancel   context.CancelFunc
+		fetchInFlight bool
+		actionBusy    bool
 	)
 	cancelActiveFetchLocked := func() {
 		if fetchCancel != nil {
 			fetchCancel()
 			fetchCancel = nil
 		}
+		fetchInFlight = false
 	}
 	startFetchLocked := func(fn func(context.Context) ([]provider.Slot, error), loadingMsg, doneMsg, failPrefix string) {
 		cancelActiveFetchLocked()
@@ -594,6 +585,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		gen := fetchGen
 		fctx, fcancel := context.WithCancel(bgCtx)
 		fetchCancel = fcancel
+		fetchInFlight = true
 		if loadingMsg != "" {
 			statusMsg = loadingMsg
 			drawLocked(statusMsg)
@@ -608,6 +600,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			if closed || gen != fetchGen {
 				return
 			}
+			fetchInFlight = false
 			if ferr != nil {
 				statusMsg = failPrefix + ScrubError(ferr)
 			} else {
@@ -750,32 +743,64 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		}()
 	}
 
-	buf := make([]byte, 32)
+	type inputChunk struct {
+		data []byte
+		err  error
+	}
+	inputCh := make(chan inputChunk, 4)
+	go func() {
+		buf := make([]byte, 32)
+		for {
+			n, readErr := in.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case inputCh <- inputChunk{data: cp}:
+				case <-bgCtx.Done():
+					return
+				}
+			}
+			if readErr != nil {
+				select {
+				case inputCh <- inputChunk{err: readErr}:
+				case <-bgCtx.Done():
+				}
+				return
+			}
+		}
+	}()
+
 	for {
+		var chunk inputChunk
 		select {
 		case <-ctx.Done():
 			drawMu.Lock()
 			clearAndCloseLocked()
 			drawMu.Unlock()
 			return provider.Slot{}, ErrSelectionCancelled
-		default:
-		}
-
-		n, readErr := in.Read(buf)
-		if readErr != nil {
+		case <-sigCh:
 			drawMu.Lock()
 			clearAndCloseLocked()
 			drawMu.Unlock()
-			if errors.Is(readErr, io.EOF) {
+			return provider.Slot{}, ErrSelectionCancelled
+		case chunk = <-inputCh:
+		}
+
+		if chunk.err != nil {
+			drawMu.Lock()
+			clearAndCloseLocked()
+			drawMu.Unlock()
+			if errors.Is(chunk.err, io.EOF) {
 				return provider.Slot{}, ErrSelectionCancelled
 			}
-			return provider.Slot{}, fmt.Errorf("read input: %w", readErr)
+			return provider.Slot{}, fmt.Errorf("read input: %w", chunk.err)
 		}
-		if n == 0 {
+		if len(chunk.data) == 0 {
 			continue
 		}
 
-		events := parseKeyEvents(buf[:n])
+		events := parseKeyEvents(chunk.data)
 		for _, ev := range events {
 			drawMu.Lock()
 			visible = filterSlotsByProvider(slots, filters[filterIdx].key)
@@ -818,7 +843,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyRefresh:
-				if opts.Refresh != nil {
+				if opts.Refresh != nil && !fetchInFlight {
 					startFetchLocked(opts.Refresh, "Refreshing live quotas...", "Live quotas refreshed", "Refresh failed: ")
 				}
 				drawMu.Unlock()

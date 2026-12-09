@@ -266,3 +266,35 @@ func TestWatchModeKeysAndCacheCadenceOnLinuxPTY(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchExitsImmediatelyOnContextCancelWithoutKeypressOnLinuxPTY(t *testing.T) {
+	_, slave := openLinuxPTY(t)
+	before := getTermios(t, slave)
+	before.Lflag |= syscall.ECHO | syscall.ICANON
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	ctx, cancel := context.WithCancel(context.Background())
+	var out syncBuffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunWatchTUI(ctx, slave, &out, PickOptions{
+			Slots:        sampleTUISlots(now),
+			Now:          func() time.Time { return now },
+			TickInterval: 200 * time.Millisecond,
+		})
+	}()
+
+	waitForRawMode(t, slave)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected nil on context cancel in watch, got %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("idle watch remained blocked in stdin Read after context cancellation")
+	}
+	assertTTYRestored(t, slave)
+}

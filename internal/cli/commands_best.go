@@ -354,9 +354,12 @@ func (a *App) rankProviderSlots(
 	opts rank.Options,
 ) rank.Result {
 	accts := reg.AccountsForProvider(provName)
-	activeID := liveByProv[provName].MatchedID
-	if activeID == "" {
-		activeID = reg.Providers[provName].ActiveID
+	// Require a clean, verified live credential match for AlreadyBest so native logouts,
+	// wiped credentials, unmanaged logins, or keyring/file drift are never skipped as no-ops.
+	live := liveByProv[provName]
+	activeID := ""
+	if live.Found && !live.Wiped && !live.KeyringFileDrift && live.MatchedID != "" {
+		activeID = live.MatchedID
 	}
 	quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
 	for _, s := range slots {

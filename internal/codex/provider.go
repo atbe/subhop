@@ -262,6 +262,9 @@ func (p *Provider) saveCapturedAccountLocked(in captureInput) (store.AccountReco
 		UpdatedAt:        now,
 	}
 	if prevSnap != nil {
+		if prevSnap.IsSpentAncestor(fp) {
+			return store.AccountRecord{}, fmt.Errorf("refusing to capture spent ancestor credential over newer vault snapshot for %s", acctID)
+		}
 		snap.CapturedAt = prevSnap.CapturedAt
 		snap.LineageHashes = append([]string(nil), prevSnap.LineageHashes...)
 		snap.SpentAncestorHashes = append([]string(nil), prevSnap.SpentAncestorHashes...)
@@ -563,7 +566,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		}
 	}
 
-	writeFile, writeKeyring := p.resolveWriteTargets(cp, live)
+	writeFile, writeKeyring, err := p.resolveWriteTargets(cp, live)
+	if err != nil {
+		return provider.SwitchResult{}, err
+	}
 	expectedCommitGen := int64(reg.ActiveGen(ProviderName) + 1)
 	entry := store.JournalEntry{
 		Provider:   ProviderName,
@@ -657,23 +663,25 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	return res, nil
 }
 
-func (p *Provider) resolveWriteTargets(cp CodexPaths, live *LiveCredentials) (writeFile, writeKeyring bool) {
+func (p *Provider) resolveWriteTargets(cp CodexPaths, live *LiveCredentials) (writeFile, writeKeyring bool, err error) {
 	krAvail := p.keyring != nil && p.keyring.Available()
 	switch cp.StorageMode {
+	case storageModeEphemeral:
+		return false, false, errors.New("codex cli_auth_credentials_store is set to ephemeral; refusing persistent credential switch")
 	case storageModeKeyring:
-		if krAvail {
-			return live.FileExisted, true
+		if !krAvail {
+			return false, false, errors.New("codex cli_auth_credentials_store is set to keyring, but OS keyring is unavailable; refusing plaintext auth.json fallback")
 		}
-		return true, false
+		return live.FileExisted, true, nil
 	case storageModeAuto:
 		if krAvail && (live.KeyringExisted || !live.FileExisted) {
-			return live.FileExisted, true
+			return live.FileExisted, true, nil
 		}
-		return true, krAvail && live.KeyringExisted
+		return true, krAvail && live.KeyringExisted, nil
 	default:
 		// File mode (Codex CLI default): always write auth.json; keep keyring in sync
 		// only if an existing keyring entry was already present.
-		return true, krAvail && live.KeyringExisted
+		return true, krAvail && live.KeyringExisted, nil
 	}
 }
 
@@ -768,6 +776,7 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, cp CodexPaths, en
 			}
 		case surfaceKeyring:
 			if p.keyring == nil || !p.keyring.Available() {
+				errs = append(errs, "codex keyring unavailable during rollback; retaining journal until keyring is accessible")
 				continue
 			}
 			acct := sj.Path
@@ -1535,11 +1544,13 @@ func matchAccountID(live *LiveCredentials, accounts []store.AccountRecord) strin
 			}
 		}
 	}
-	// 4. Case-insensitive email match.
+	// 4. Case-insensitive email match (only when non-empty org/subject IDs do not conflict).
 	email := strings.TrimSpace(live.Auth.Email)
 	if email != "" {
 		for _, a := range accounts {
-			if strings.EqualFold(a.Email, email) {
+			if strings.EqualFold(a.Email, email) &&
+				(a.OrgID == "" || acctID == "" || a.OrgID == acctID) &&
+				(a.Subject == "" || sub == "" || a.Subject == sub) {
 				return a.ID
 			}
 		}
@@ -1564,7 +1575,9 @@ func findExistingAccount(accounts []store.AccountRecord, subject, chatgptAccount
 	}
 	if email != "" {
 		for _, a := range accounts {
-			if strings.EqualFold(a.Email, email) {
+			if strings.EqualFold(a.Email, email) &&
+				(a.OrgID == "" || chatgptAccountID == "" || a.OrgID == chatgptAccountID) &&
+				(a.Subject == "" || subject == "" || a.Subject == subject) {
 				return a, true
 			}
 		}
