@@ -168,7 +168,8 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 				return fmt.Sprintf("%s already on best: %s (%.0f%%)", p.Name(), name, *bestRes.Best.RemainingPct), slots, nil
 			}
 			swRes, serr := p.Switch(bctx, bestRes.Best.Record.ID, provider.SwitchOptions{
-				Target: a.defaultSwitchTarget(),
+				Target:       a.defaultSwitchTarget(),
+				SkipDisabled: true,
 			})
 			if serr != nil {
 				return "", slots, serr

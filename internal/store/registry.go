@@ -223,6 +223,80 @@ func OpenVault(paths config.Paths, settings config.Settings) (*Vault, error) {
 	}, nil
 }
 
+// OpenVaultReadOnly opens an existing vault strictly read-only without creating
+// directories, changing permissions, or generating encryption.key.
+func OpenVaultReadOnly(paths config.Paths, settings config.Settings) (*Vault, error) {
+	settings = settings.Normalize()
+	var root *os.Root
+	if info, err := os.Lstat(paths.DataDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		r, rerr := os.OpenRoot(paths.DataDir)
+		if rerr != nil {
+			return nil, fmt.Errorf("open vault root %s: %w", paths.DataDir, rerr)
+		}
+		root = r
+	}
+	hasEnc := vaultHasEncryptedFiles(paths.AccountsDir) || vaultHasEncryptedFiles(paths.BackupsDir)
+	var key []byte
+	if raw, err := ReadFileNoFollow(paths.EncryptionKey, 256); err == nil {
+		k, perr := parseVaultKey(raw)
+		if perr != nil {
+			if root != nil {
+				_ = root.Close()
+			}
+			return nil, perr
+		}
+		key = k
+	} else if !errors.Is(err, os.ErrNotExist) {
+		if root != nil {
+			_ = root.Close()
+		}
+		return nil, fmt.Errorf("read encryption key: %w", err)
+	} else if hasEnc {
+		if root != nil {
+			_ = root.Close()
+		}
+		return nil, ErrMissingEncryptionKey
+	}
+	return &Vault{
+		paths:          paths,
+		settings:       settings,
+		root:           root,
+		key:            key,
+		allowPlaintext: !settings.EncryptSnapshots,
+	}, nil
+}
+
+// VaultHasPlaintextFiles reports whether any unencrypted snapshot or backup JSON files exist.
+func VaultHasPlaintextFiles(paths config.Paths) bool {
+	for _, dir := range []string{paths.AccountsDir, paths.BackupsDir} {
+		if dir == "" {
+			continue
+		}
+		found := false
+		_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d == nil || d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".enc") {
+				return nil
+			}
+			if strings.HasSuffix(name, ".json") {
+				found = true
+				return io.EOF
+			}
+			return nil
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
 // Close releases the anchored os.Root file descriptor.
 func (v *Vault) Close() error {
 	if v == nil || v.root == nil {
@@ -304,6 +378,9 @@ func vaultHasEncryptedFiles(dir string) bool {
 
 // readRootFile reads a regular file strictly inside the anchored os.Root.
 func (v *Vault) readRootFile(relPath string) ([]byte, error) {
+	if v == nil || v.root == nil {
+		return nil, os.ErrNotExist
+	}
 	f, err := v.root.Open(relPath)
 	if err != nil {
 		return nil, err

@@ -423,11 +423,22 @@ func (p *Provider) FetchQuota(ctx context.Context, acct store.AccountRecord, isA
 	return p.FetchQuotaWithForce(ctx, acct, isActive, false)
 }
 
+func (p *Provider) freshnessFloor() time.Duration {
+	floor := DefaultCodexFreshness
+	if p.settings.UsageFreshnessSec > 0 {
+		if custom := time.Duration(p.settings.UsageFreshnessSec) * time.Second; custom > floor {
+			floor = custom
+		}
+	}
+	return floor
+}
+
 // FetchQuotaWithForce allows callers to bypass the freshness floor on explicit refresh
 // while still strictly honoring active HTTP 429 backoffs.
 func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (provider.QuotaSnapshot, error) {
 	key := provider.CacheKey(ProviderName, acct.ID)
-	toFetch, cached, lease, err := p.usageCache.Reserve(ctx, []string{key}, DefaultCodexFreshness, force)
+	floor := p.freshnessFloor()
+	toFetch, cached, lease, err := p.usageCache.Reserve(ctx, []string{key}, floor, force)
 	if err != nil {
 		return provider.QuotaSnapshot{
 			Provider:  ProviderName,
@@ -548,7 +559,7 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		return p.staleWithBackoff(ctx, key, cached[key], acct, redacted), redacted
 	}
 
-	_ = p.usageCache.RecordSuccess(ctx, key, lease, qSnap, DefaultCodexFreshness)
+	_ = p.usageCache.RecordSuccess(ctx, key, lease, qSnap, floor)
 	return qSnap, nil
 }
 

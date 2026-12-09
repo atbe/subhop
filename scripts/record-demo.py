@@ -202,7 +202,10 @@ def seed_synthetic_environment(binary: Path, root: Path) -> dict[str, str]:
     subhop_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     install_fake_rex(bin_dir)
 
-    env = os.environ.copy()
+    env: dict[str, str] = {}
+    for keep in ("PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR"):
+        if keep in os.environ:
+            env[keep] = os.environ[keep]
     env.update(
         {
             "HOME": str(home),
@@ -210,6 +213,7 @@ def seed_synthetic_environment(binary: Path, root: Path) -> dict[str, str]:
             "XDG_CONFIG_HOME": str(home / ".config"),
             "CLAUDE_CONFIG_DIR": str(home / ".claude"),
             "CODEX_HOME": str(home / ".codex"),
+            "SUBHOP_AGY_TOKEN_FILE": str(home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"),
             "SUBHOP_AGY_STORAGE": "file",
             "SUBHOP_NO_UPDATE_CHECK": "1",
             "TERM": "xterm-256color",
@@ -219,8 +223,6 @@ def seed_synthetic_environment(binary: Path, root: Path) -> dict[str, str]:
             "NO_COLOR": "",
         }
     )
-    for drop in ("TMUX", "TMUX_PANE", "REX_BLOCK", "DBUS_SESSION_BUS_ADDRESS", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
-        env.pop(drop, None)
 
     write_private_json(
         subhop_home / "config.json",
@@ -777,6 +779,7 @@ def run_command_in_pty(
     )
     os.close(slave_fd)
     answered_reload = False
+    cmd_output = ""
     try:
         while True:
             rlist, _, _ = select.select([master_fd], [], [], 0.05)
@@ -787,8 +790,10 @@ def run_command_in_pty(
                     break
                 if not chunk:
                     break
-                term.feed_text(chunk.decode("utf-8", errors="replace"))
-            if not answered_reload and "[Y/n]" in term.text():
+                decoded = chunk.decode("utf-8", errors="replace")
+                cmd_output += decoded
+                term.feed_text(decoded)
+            if not answered_reload and "[Y/n]" in cmd_output:
                 answered_reload = True
                 if renderer is not None and frames is not None:
                     frames.append((renderer.render(term), 600))

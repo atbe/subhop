@@ -536,7 +536,7 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 		return 0
 	}
 
-	res, err := p.Switch(ctx, decision.TargetID, provider.SwitchOptions{Target: "cli"})
+	res, err := p.Switch(ctx, decision.TargetID, provider.SwitchOptions{Target: "cli", SkipDisabled: true})
 	if err != nil {
 		return a.fail(g, 1, err)
 	}

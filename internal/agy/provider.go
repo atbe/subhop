@@ -418,6 +418,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, fmt.Errorf("agy account %q is quarantined (%s); re-login first", targetID, targetRec.QuarantineMsg)
 	}
 
+	if targetRec.Disabled && opts.SkipDisabled {
+		return provider.SwitchResult{}, fmt.Errorf("agy account %q is disabled", targetID)
+	}
+
 	// Desktop safety guard.
 	var warnings []string
 	if targetRec.Disabled {
@@ -771,8 +775,32 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 		}
 	}
 
+	isAllowedSurfacePath := func(surface, path string) bool {
+		clean := filepath.Clean(strings.TrimSpace(path))
+		if clean == "" {
+			return false
+		}
+		switch surface {
+		case "agy_file":
+			return clean == filepath.Clean(p.agyPaths.CLITokenFile)
+		case "agy_mirror":
+			return (p.agyPaths.IDETokenFile != "" && clean == filepath.Clean(p.agyPaths.IDETokenFile)) ||
+				(p.agyPaths.JetskiTokenFile != "" && clean == filepath.Clean(p.agyPaths.JetskiTokenFile))
+		case "agy_install_id":
+			return clean == filepath.Clean(p.agyPaths.InstallIDFile)
+		case "agy_settings":
+			return clean == filepath.Clean(p.agyPaths.SettingsFile)
+		default:
+			return false
+		}
+	}
+
 	var restoreErrs []error
 	restoreFileSurface := func(surf store.SurfaceJournal, reconciled []byte) {
+		if !isAllowedSurfacePath(surf.Surface, surf.Path) {
+			restoreErrs = append(restoreErrs, fmt.Errorf("refuse journal recovery for unexpected %s path %q", surf.Surface, surf.Path))
+			return
+		}
 		if len(reconciled) > 0 {
 			if err := store.WriteFileAtomic(surf.Path, reconciled, 0o600); err != nil {
 				restoreErrs = append(restoreErrs, fmt.Errorf("restore %s (%s): %w", surf.Surface, surf.Path, err))
@@ -983,10 +1011,21 @@ func (p *Provider) FetchQuota(ctx context.Context, acct store.AccountRecord, isA
 	return p.FetchQuotaWithForce(ctx, acct, isActive, false)
 }
 
+func (p *Provider) freshnessFloor() time.Duration {
+	floor := provider.DefaultAgyFreshness
+	if p.settings.UsageFreshnessSec > 0 {
+		if custom := time.Duration(p.settings.UsageFreshnessSec) * time.Second; custom > floor {
+			floor = custom
+		}
+	}
+	return floor
+}
+
 // FetchQuotaWithForce allows callers to bypass the freshness and backoff floors on explicit refresh.
 func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (provider.QuotaSnapshot, error) {
 	key := provider.CacheKey("agy", acct.ID)
-	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, provider.DefaultAgyFreshness, force)
+	floor := p.freshnessFloor()
+	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, floor, force)
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
@@ -1062,7 +1101,7 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
 	}
 
-	_ = p.cache.RecordSuccess(ctx, key, lease, snap, provider.DefaultAgyFreshness)
+	_ = p.cache.RecordSuccess(ctx, key, lease, snap, floor)
 	return snap, nil
 }
 
@@ -1199,6 +1238,7 @@ func (p *Provider) DoctorLockTargets() []provider.DoctorLockTarget {
 }
 
 // ReconcileQuarantinedLive reconciles healthy live agy credentials and clears false quarantine.
+// It never clears quarantine when live credentials are unchanged and access token is expired.
 func (p *Provider) ReconcileQuarantinedLive(ctx context.Context, accountID string) (bool, error) {
 	liveTF, _, drift, found, err := p.readLiveRaw(ctx)
 	if err != nil || !found || drift || liveTF.IsWiped() {
@@ -1225,6 +1265,11 @@ func (p *Provider) ReconcileQuarantinedLive(ctx context.Context, accountID strin
 	}
 	if updated, ok := after.FindAccount("agy", accountID); ok && !updated.Quarantined {
 		return true, nil
+	}
+	// If live token matched saved bytes unchanged, only clear quarantine when live holds
+	// a provably valid, unexpired access token.
+	if liveTF.IsExpired(p.clock()) || strings.TrimSpace(liveTF.Token.AccessToken) == "" {
+		return false, nil
 	}
 
 	toolLock, sessLock, err := p.acquireLocks(ctx)

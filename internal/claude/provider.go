@@ -548,6 +548,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		ToID:     targetRec.ID,
 		ToDesc:   accountDesc(targetRec),
 	}
+	if targetRec.Disabled && opts.SkipDisabled {
+		return provider.SwitchResult{}, fmt.Errorf("claude account %q is disabled", targetID)
+	}
 	if targetRec.Disabled {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("claude account %q is disabled (skipped by best/rotate; run 'subhop enable claude %s' to re-enable)", targetID, targetID))
 	}
@@ -1352,7 +1355,7 @@ func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
 	}
 }
 
-// DoctorLockTargets exposes Claude proper-lockfile dirs and .takeover dirs for `doctor --fix`.
+// DoctorLockTargets exposes Claude proper-lockfile dirs for `doctor --fix`.
 func (p *Provider) DoctorLockTargets() []provider.DoctorLockTarget {
 	cp := p.claudePaths()
 	oauthLock := lock.ClaudeOAuthRefreshLockDir(cp.ConfigHome)
@@ -1360,11 +1363,8 @@ func (p *Provider) DoctorLockTargets() []provider.DoctorLockTarget {
 	cfgLock := lock.ClaudeGlobalConfigLockDir(cp.GlobalConfig)
 	return []provider.DoctorLockTarget{
 		{Path: oauthLock, StaleAfter: lock.ClaudeCredentialsStaleness, IsDir: true},
-		{Path: oauthLock + ".takeover", StaleAfter: lock.TakeoverStaleness, IsDir: true},
 		{Path: legacyLock, StaleAfter: lock.ClaudeCredentialsStaleness, IsDir: true},
-		{Path: legacyLock + ".takeover", StaleAfter: lock.TakeoverStaleness, IsDir: true},
 		{Path: cfgLock, StaleAfter: lock.ClaudeConfigStaleness, IsDir: true},
-		{Path: cfgLock + ".takeover", StaleAfter: lock.TakeoverStaleness, IsDir: true},
 	}
 }
 

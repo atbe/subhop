@@ -450,12 +450,12 @@ func TestDoctorFixDryRunAndRepairs(t *testing.T) {
 			t.Fatalf("registry perm not tightened: %v err=%v", info.Mode().Perm(), err)
 		}
 	}
-	// Verify stale locks removed AND actively held lock preserved!
+	// Verify stale lock dir removed AND advisory flock anchor files preserved!
 	if _, err := os.Stat(staleLockDir); !os.IsNotExist(err) {
 		t.Fatalf("expected staleLockDir removed, err=%v", err)
 	}
-	if _, err := os.Stat(staleLockFile); !os.IsNotExist(err) {
-		t.Fatalf("expected staleLockFile removed, err=%v", err)
+	if _, err := os.Stat(staleLockFile); err != nil {
+		t.Fatalf("advisory flock anchor file MUST NOT be unlinked: %v", err)
 	}
 	if _, err := os.Stat(activeLockFile); err != nil {
 		t.Fatalf("actively held lock file MUST NOT be removed: %v", err)
@@ -718,4 +718,93 @@ func TestCompletionV040CommandsAndShellSyntax(t *testing.T) {
 			t.Fatalf("zsh -n failed: %v\n%s", err, string(out))
 		}
 	}
+	bashScript, _ := CompletionScript("bash")
+	if strings.Contains(bashScript, `compgen -W "${dyn}"`) {
+		t.Fatal("bash completion must not pass dynamic account output through compgen -W")
+	}
+}
+
+func TestFlagshipReviewP1SecurityRegressions(t *testing.T) {
+	t.Run("config_set_rejects_enabling_encryption_when_plaintext_snapshots_exist", func(t *testing.T) {
+		tmp := t.TempDir()
+		paths := config.ResolvePathsFor(tmp, filepath.Join(tmp, "vault"))
+		s := config.DefaultSettings()
+		s.EncryptSnapshots = false
+		if err := config.SaveSettings(paths.ConfigFile, s); err != nil {
+			t.Fatal(err)
+		}
+		v, err := store.OpenVault(paths, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		if err := v.WriteSnapshot("claude", "acc1", []byte(`{"test":1}`)); err != nil {
+			t.Fatal(err)
+		}
+		app := &App{
+			Paths:    paths,
+			Settings: s,
+			Vault:    v,
+			Registry: provider.NewRegistry(),
+			IsTTY:    func() bool { return false },
+		}
+		var out, errBuf strings.Builder
+		app.Stdout = &out
+		app.Stderr = &errBuf
+		rc := Run(context.Background(), app, []string{"config", "set", "encrypt_snapshots", "true"})
+		if rc != 2 || !strings.Contains(errBuf.String(), "plaintext vault snapshots exist") {
+			t.Fatalf("expected exit 2 refusing plaintext->encrypted stranding, got rc=%d err=%q", rc, errBuf.String())
+		}
+	})
+
+	t.Run("open_vault_read_only_never_mutates_dirs_or_creates_key", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX perm check")
+		}
+		tmp := t.TempDir()
+		dataDir := filepath.Join(tmp, "vault")
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dataDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		paths := config.ResolvePathsFor(tmp, dataDir)
+		v, err := store.OpenVaultReadOnly(paths, config.DefaultSettings())
+		if err != nil {
+			t.Fatalf("OpenVaultReadOnly: %v", err)
+		}
+		defer func() { _ = v.Close() }()
+		info, err := os.Stat(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("OpenVaultReadOnly mutated DataDir perm to %04o", info.Mode().Perm())
+		}
+		if _, err := os.Stat(paths.EncryptionKey); !os.IsNotExist(err) {
+			t.Fatalf("OpenVaultReadOnly created encryption.key: %v", err)
+		}
+	})
+
+	t.Run("chmod_no_follow_rejects_symlinks", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX O_NOFOLLOW check")
+		}
+		tmp := t.TempDir()
+		realFile := filepath.Join(tmp, "real")
+		if err := os.WriteFile(realFile, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(tmp, "link")
+		if err := os.Symlink(realFile, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := chmodNoFollow(link, 0o600, false); err == nil {
+			t.Fatal("expected chmodNoFollow to reject symlink")
+		}
+		if info, _ := os.Stat(realFile); info.Mode().Perm() != 0o644 {
+			t.Fatalf("symlink target perm changed to %04o", info.Mode().Perm())
+		}
+	})
 }

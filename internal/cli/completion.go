@@ -167,13 +167,16 @@ _subhop_completions() {
       if [[ "${cur}" == -* ]]; then
         COMPREPLY=( $(compgen -W "--provider --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
-        local prov=""
+        local prov="" cand=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
           prov="${COMP_WORDS[2]}"
         fi
-        local dyn
-        dyn="$(subhop __complete providers 2>/dev/null) $(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
-        COMPREPLY=( $(compgen -W "${dyn}" -- "${cur}") )
+        while IFS= read -r cand; do
+          [[ -n "${cand}" && "${cand}" == "${cur}"* ]] && COMPREPLY+=( "${cand}" )
+        done <<< "$(subhop __complete providers 2>/dev/null)"
+        while IFS= read -r cand; do
+          [[ -n "${cand}" && "${cand}" == "${cur}"* ]] && COMPREPLY+=( "${cand}" )
+        done <<< "$(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
       fi
       ;;
     best)

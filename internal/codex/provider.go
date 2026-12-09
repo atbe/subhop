@@ -449,6 +449,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		ToID:     targetRec.ID,
 		ToDesc:   accountDesc(targetRec),
 	}
+	if targetRec.Disabled && opts.SkipDisabled {
+		return provider.SwitchResult{}, fmt.Errorf("codex account %q is disabled", targetID)
+	}
 	if targetRec.Disabled {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("codex account %q is disabled (skipped by best/rotate; run 'subhop enable codex %s' to re-enable)", targetID, targetID))
 	}

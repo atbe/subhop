@@ -343,14 +343,15 @@ func (a *App) collectDoctorChecksWithOptions(ctx context.Context, provFilter str
 	return checks
 }
 
-const staleVaultFileLockAge = 5 * time.Minute
-
 type staleLockCandidate struct {
 	path       string
 	staleAfter time.Duration
 	isDir      bool
 }
 
+// findStaleVaultLocks returns verified empty, stale proper-lockfile directories in DataDir.
+// Advisory flock anchor files (.subhop.lock, .usage-cache.lock) and active .takeover dirs
+// are intentionally never unlinked so concurrent mutual exclusion is preserved.
 func (a *App) findStaleVaultLocks() []staleLockCandidate {
 	if a.Paths.DataDir == "" {
 		return nil
@@ -362,31 +363,18 @@ func (a *App) findStaleVaultLocks() []staleLockCandidate {
 	var out []staleLockCandidate
 	for _, ent := range entries {
 		name := ent.Name()
-		isTakeover := strings.HasSuffix(name, ".lock.takeover")
-		isLock := strings.HasSuffix(name, ".lock")
-		if !isLock && !isTakeover {
+		if !strings.HasSuffix(name, ".lock") {
 			continue
 		}
 		full := filepath.Join(a.Paths.DataDir, name)
 		info, lerr := os.Lstat(full)
-		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			continue
 		}
-		if info.IsDir() {
-			staleAfter := lock.ClaudeCredentialsStaleness
-			if isTakeover {
-				staleAfter = lock.TakeoverStaleness
-			}
-			if time.Since(info.ModTime()) > staleAfter {
-				if sub, rerr := os.ReadDir(full); rerr == nil && len(sub) == 0 {
-					out = append(out, staleLockCandidate{path: full, staleAfter: staleAfter, isDir: true})
-				}
-			}
-			continue
-		}
-		if info.Mode().IsRegular() && isLock {
-			if stale, serr := lock.TryRemoveStaleFileLock(full, staleVaultFileLockAge, true); serr == nil && stale {
-				out = append(out, staleLockCandidate{path: full, staleAfter: staleVaultFileLockAge, isDir: false})
+		staleAfter := lock.ClaudeCredentialsStaleness
+		if time.Since(info.ModTime()) > staleAfter {
+			if sub, rerr := os.ReadDir(full); rerr == nil && len(sub) == 0 {
+				out = append(out, staleLockCandidate{path: full, staleAfter: staleAfter, isDir: true})
 			}
 		}
 	}
@@ -467,7 +455,7 @@ func (a *App) runDoctorRepairs(ctx context.Context, provFilter string, dryRun bo
 				})
 				return
 			}
-			if cerr := os.Chmod(path, want); cerr != nil {
+			if cerr := chmodNoFollow(path, want, isDir); cerr != nil {
 				actions = append(actions, doctorRepairAction{
 					Category: "permissions",
 					Target:   path,
@@ -521,91 +509,48 @@ func (a *App) runDoctorRepairs(ctx context.Context, provFilter string, dryRun bo
 		}
 	}
 
-	// (b) Clean verified stale lock files and proper-lockfile directories.
+	// (b) Clean verified empty stale proper-lockfile directories via serialized .takeover protocol.
+	// Advisory flock anchor files are intentionally never unlinked so concurrent waiters never split inodes.
 	seenLocks := make(map[string]bool)
 	cleanLock := func(cand staleLockCandidate) {
-		if cand.path == "" || seenLocks[cand.path] {
+		if cand.path == "" || !cand.isDir || seenLocks[cand.path] {
 			return
 		}
 		seenLocks[cand.path] = true
 		info, lerr := os.Lstat(cand.path)
-		if lerr != nil || info.Mode()&os.ModeSymlink != 0 {
-			return
-		}
-		if cand.isDir {
-			if !info.IsDir() {
-				return
-			}
-			age := time.Since(info.ModTime()).Round(time.Second)
-			if age <= cand.staleAfter {
-				return
-			}
-			sub, rerr := os.ReadDir(cand.path)
-			if rerr != nil || len(sub) > 0 {
-				return
-			}
-			if dryRun {
-				actions = append(actions, doctorRepairAction{
-					Category: "locks",
-					Target:   cand.path,
-					Status:   "dry-run",
-					Detail:   fmt.Sprintf("would remove stale lock dir (age %s > %s)", age, cand.staleAfter),
-				})
-				return
-			}
-			var removed bool
-			if strings.HasSuffix(cand.path, ".takeover") {
-				removed = os.Remove(cand.path) == nil
-			} else {
-				removed = lock.RemoveStaleProperLock(cand.path, cand.staleAfter)
-			}
-			if removed {
-				actions = append(actions, doctorRepairAction{
-					Category: "locks",
-					Target:   cand.path,
-					Status:   "fixed",
-					Detail:   fmt.Sprintf("removed stale lock dir (age %s > %s)", age, cand.staleAfter),
-				})
-			} else {
-				actions = append(actions, doctorRepairAction{
-					Category: "locks",
-					Target:   cand.path,
-					Status:   "failed",
-					Detail:   "stale lock dir could not be removed cleanly",
-				})
-			}
-			return
-		}
-		if !info.Mode().IsRegular() {
-			return
-		}
-		removed, serr := lock.TryRemoveStaleFileLock(cand.path, cand.staleAfter, dryRun)
-		if serr != nil {
-			actions = append(actions, doctorRepairAction{
-				Category: "locks",
-				Target:   cand.path,
-				Status:   "failed",
-				Detail:   ScrubError(serr),
-			})
-			return
-		}
-		if !removed {
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return
 		}
 		age := time.Since(info.ModTime()).Round(time.Second)
+		if age <= cand.staleAfter {
+			return
+		}
+		sub, rerr := os.ReadDir(cand.path)
+		if rerr != nil || len(sub) > 0 {
+			return
+		}
 		if dryRun {
 			actions = append(actions, doctorRepairAction{
 				Category: "locks",
 				Target:   cand.path,
 				Status:   "dry-run",
-				Detail:   fmt.Sprintf("would remove stale unlocked lock file (age %s > %s)", age, cand.staleAfter),
+				Detail:   fmt.Sprintf("would remove stale lock dir (age %s > %s)", age, cand.staleAfter),
+			})
+			return
+		}
+		if lock.RemoveStaleProperLock(cand.path, cand.staleAfter) {
+			actions = append(actions, doctorRepairAction{
+				Category: "locks",
+				Target:   cand.path,
+				Status:   "fixed",
+				Detail:   fmt.Sprintf("removed stale lock dir (age %s > %s)", age, cand.staleAfter),
 			})
 		} else {
 			actions = append(actions, doctorRepairAction{
 				Category: "locks",
 				Target:   cand.path,
-				Status:   "fixed",
-				Detail:   fmt.Sprintf("removed stale unlocked lock file (age %s > %s)", age, cand.staleAfter),
+				Status:   "failed",
+				Detail:   "stale lock dir could not be removed cleanly",
 			})
 		}
 	}
@@ -1281,8 +1226,12 @@ func (a *App) cmdConfigSet(ctx context.Context, g GlobalFlags, args []string) in
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	wasEncrypted := stored.EncryptSnapshots
 	if err := applyConfigValue(&stored, key, rawVal); err != nil {
 		return a.fail(g, 2, err)
+	}
+	if key == "encrypt_snapshots" && !wasEncrypted && stored.EncryptSnapshots && store.VaultHasPlaintextFiles(a.Paths) {
+		return a.fail(g, 2, errors.New("cannot enable encrypt_snapshots while plaintext vault snapshots exist; export accounts, re-initialize encrypted vault, and import"))
 	}
 	if err := config.SaveSettings(a.Paths.ConfigFile, stored); err != nil {
 		return a.fail(g, 1, err)

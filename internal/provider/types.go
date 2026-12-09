@@ -70,6 +70,7 @@ type SwitchOptions struct {
 	Relaunch     bool
 	Target       string // agy: "cli" | "desktop" | "all"
 	DryRun       bool
+	SkipDisabled bool // reject accounts disabled concurrently under lock (used by best/rotate)
 }
 
 // SwitchResult reports the outcome of a switch operation.

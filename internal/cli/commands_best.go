@@ -130,6 +130,7 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 		Relaunch:     *relaunch,
 		DryRun:       *dryRun,
 		Target:       a.defaultSwitchTarget(),
+		SkipDisabled: true,
 	}
 	if *syncDesktop {
 		swOpts.Target = "all"
