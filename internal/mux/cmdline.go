@@ -1,0 +1,217 @@
+package mux
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+)
+
+var (
+	// Resume/prompt boolean flags stripped before relaunching with --conversation=<uuid>.
+	strippedBoolFlags = map[string]bool{
+		"-c":         true,
+		"--continue": true,
+		"-continue":  true,
+	}
+
+	// Resume/prompt flags that take a value argument (stripped along with their value).
+	strippedValueFlags = map[string]bool{
+		"-r":                   true,
+		"--resume":             true,
+		"-resume":              true,
+		"--conversation":       true,
+		"-conversation":        true,
+		"-i":                   true,
+		"--prompt-interactive": true,
+		"-prompt-interactive":  true,
+		"-p":                   true,
+		"--print":              true,
+		"-print":               true,
+		"--prompt":             true,
+		"-prompt":              true,
+	}
+
+	nonInteractiveAgySubcommands = map[string]bool{
+		"acp":            true,
+		"agent":          true,
+		"agents":         true,
+		"changelog":      true,
+		"conversations":  true,
+		"help":           true,
+		"install":        true,
+		"mcp":            true,
+		"mic-serve":      true,
+		"models":         true,
+		"plugin":         true,
+		"plugins":        true,
+		"remote-control": true,
+		"update":         true,
+		"usage":          true,
+	}
+)
+
+// IsInteractiveAgyArgv reports whether argv represents a live interactive agy TUI process
+// (excluding non-interactive subcommands and --hub background processes).
+func IsInteractiveAgyArgv(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	if !isAgyExecutable(argv[0]) {
+		return false
+	}
+	for _, a := range argv[1:] {
+		if a == "--hub" || strings.HasPrefix(a, "--hub=") || a == "-hub" {
+			return false
+		}
+	}
+	if len(argv) >= 2 && !strings.HasPrefix(argv[1], "-") {
+		if nonInteractiveAgySubcommands[strings.ToLower(strings.TrimSpace(argv[1]))] {
+			return false
+		}
+	}
+	return true
+}
+
+func isAgyExecutable(arg0 string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(arg0)))
+	return base == "agy" || base == "agy.exe"
+}
+
+// PreserveAgyArgs extracts the executable and all non-resume, non-initial-prompt flags from origArgv.
+func PreserveAgyArgs(origArgv []string) (bin string, preserved []string) {
+	bin = "agy"
+	if len(origArgv) == 0 {
+		return bin, nil
+	}
+	if cand := sanitizeArgControlChars(strings.TrimSpace(origArgv[0])); cand != "" && isAgyExecutable(cand) {
+		bin = cand
+	}
+
+	args := origArgv[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			// Preserve anything after -- verbatim.
+			for j := i; j < len(args); j++ {
+				preserved = append(preserved, sanitizeArgControlChars(args[j]))
+			}
+			break
+		}
+
+		// Check flag=value forms.
+		if eqIdx := strings.IndexByte(arg, '='); eqIdx > 0 && strings.HasPrefix(arg, "-") {
+			flagName := arg[:eqIdx]
+			if strippedBoolFlags[flagName] || strippedValueFlags[flagName] {
+				continue
+			}
+			preserved = append(preserved, sanitizeArgControlChars(arg))
+			continue
+		}
+
+		if strippedBoolFlags[arg] {
+			continue
+		}
+		if strippedValueFlags[arg] {
+			// Skip the following value token if present.
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		preserved = append(preserved, sanitizeArgControlChars(arg))
+	}
+	return bin, preserved
+}
+
+// BuildRelaunchCommand builds a POSIX-safe shell command preserving all non-resume flags
+// from origArgv and appending --conversation=<conversationID>.
+// conversationID MUST be a strict canonical UUID.
+func BuildRelaunchCommand(origArgv []string, conversationID string) (string, []string, error) {
+	if !IsValidUUID(conversationID) {
+		return "", nil, errors.New("refused non-UUID conversation ID")
+	}
+	bin, preserved := PreserveAgyArgs(origArgv)
+	return formatRelaunchCommand(bin, preserved, "--conversation="+conversationID), preserved, nil
+}
+
+// PreviewRelaunchCommand builds a dry-run preview of the relaunch command showing preserved flags.
+func PreviewRelaunchCommand(origArgv []string) (string, []string) {
+	bin, preserved := PreserveAgyArgs(origArgv)
+	return formatRelaunchCommand(bin, preserved, "--conversation=<conversation-id>"), preserved
+}
+
+func formatRelaunchCommand(bin string, preserved []string, convFlag string) string {
+	parts := make([]string, 0, len(preserved)+2)
+	parts = append(parts, ShellQuote(bin))
+	inserted := false
+	for _, arg := range preserved {
+		if !inserted && arg == "--" {
+			parts = append(parts, convFlag)
+			inserted = true
+		}
+		parts = append(parts, ShellQuote(arg))
+	}
+	if !inserted {
+		parts = append(parts, convFlag)
+	}
+	return strings.Join(parts, " ")
+}
+
+// ShellQuote quotes arg safely for POSIX shells (sh, bash, zsh) and fish.
+// Safe bare words are returned unquoted; all other values are single-quoted with
+// '\” for single quotes and '\\' for backslashes so quoting is identical in POSIX sh and fish.
+func ShellQuote(arg string) string {
+	clean := sanitizeArgControlChars(arg)
+	if clean == "" {
+		return "''"
+	}
+	if isSafeBareShellWord(clean) {
+		return clean
+	}
+	var b strings.Builder
+	b.Grow(len(clean) + 4)
+	b.WriteByte('\'')
+	for i := 0; i < len(clean); i++ {
+		switch clean[i] {
+		case '\'':
+			b.WriteString(`'\''`)
+		case '\\':
+			b.WriteString(`'\\'`)
+		default:
+			b.WriteByte(clean[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+func isSafeBareShellWord(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		case c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == '=' || c == ',' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeArgControlChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}

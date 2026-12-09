@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atbe/subhop/internal/lock"
+	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -353,6 +354,16 @@ func (a *App) defaultSwitchTarget() string {
 }
 
 func (a *App) executeSwitch(ctx context.Context, g GlobalFlags, rec store.AccountRecord, opts provider.SwitchOptions) int {
+	return a.executeSwitchWithReload(ctx, g, rec, opts, nil)
+}
+
+func (a *App) executeSwitchWithReload(
+	ctx context.Context,
+	g GlobalFlags,
+	rec store.AccountRecord,
+	opts provider.SwitchOptions,
+	reloadReq *reloadRequest,
+) int {
 	p, err := a.providerByName(rec.Provider)
 	if err != nil {
 		return a.fail(g, 1, err)
@@ -361,13 +372,70 @@ func (a *App) executeSwitch(ctx context.Context, g GlobalFlags, rec store.Accoun
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+
+	var reloadOut *reloadOutcome
+	reloadFailed := false
+	if reloadReq != nil {
+		req := *reloadReq
+		req.Provider = rec.Provider
+		req.DryRun = opts.DryRun
+		out, rerr := a.executeReload(ctx, req)
+		if rerr != nil {
+			if g.JSON {
+				_ = writeJSON(a.Stdout, map[string]any{
+					"ok":           false,
+					"dry_run":      opts.DryRun,
+					"result":       res,
+					"reload_error": ScrubError(rerr),
+				})
+				return 1
+			}
+			a.printSwitchResultText(g, rec, res, opts, true)
+			_, _ = fmt.Fprintf(a.Stderr, "error: reload failed after switch: %s\n", ScrubError(rerr))
+			return 1
+		}
+		reloadOut = &out
+		if out.Report != nil && out.Report.Summary.Failed > 0 {
+			reloadFailed = true
+		}
+	}
+
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{
-			"ok":      true,
+		payload := map[string]any{
+			"ok":      !reloadFailed,
 			"dry_run": opts.DryRun,
 			"result":  res,
-		})
+		}
+		if reloadOut != nil {
+			payload["reload"] = reloadOut
+		}
+		code := writeJSON(a.Stdout, payload)
+		if code != 0 {
+			return code
+		}
+		if reloadFailed {
+			return 1
+		}
+		return 0
 	}
+
+	a.printSwitchResultText(g, rec, res, opts, reloadOut != nil)
+	if reloadOut != nil {
+		if reloadOut.Skipped {
+			if !g.Quiet {
+				_, _ = fmt.Fprintln(a.Stdout, reloadOut.Note)
+			}
+		} else {
+			a.printReloadReport(g, reloadOut.Report)
+		}
+	}
+	if reloadFailed {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) printSwitchResultText(g GlobalFlags, rec store.AccountRecord, res provider.SwitchResult, opts provider.SwitchOptions, reloading bool) {
 	if !g.Quiet {
 		toLabel := res.ToDesc
 		if toLabel == "" {
@@ -380,16 +448,19 @@ func (a *App) executeSwitch(ctx context.Context, g GlobalFlags, rec store.Accoun
 			_, _ = fmt.Fprintf(a.Stdout, "%s already active: %s\n", res.Provider, toLabel)
 		case res.FromDesc != "":
 			_, _ = fmt.Fprintf(a.Stdout, "Switched %s: %s -> %s\n", res.Provider, res.FromDesc, toLabel)
-			a.printSwitchAdoptionNote(res.Provider)
+			if !reloading {
+				a.printSwitchAdoptionNote(res.Provider)
+			}
 		default:
 			_, _ = fmt.Fprintf(a.Stdout, "Switched %s -> %s\n", res.Provider, toLabel)
-			a.printSwitchAdoptionNote(res.Provider)
+			if !reloading {
+				a.printSwitchAdoptionNote(res.Provider)
+			}
 		}
 	}
 	for _, w := range res.Warnings {
 		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
 	}
-	return 0
 }
 
 func (a *App) printSwitchAdoptionNote(prov string) {
@@ -397,7 +468,7 @@ func (a *App) printSwitchAdoptionNote(prov string) {
 	case "claude":
 		_, _ = fmt.Fprintln(a.Stdout, "credentials committed (running claude sessions adopt automatically on next check)")
 	case "agy":
-		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; use 'subhop run agy' for managed handoff)")
+		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; run 'subhop reload', pass '--reload', or use 'subhop run agy' for managed handoff)")
 	}
 }
 
@@ -405,14 +476,33 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("use")
 	provFlag := fs.String("provider", "", "target provider (claude|agy)")
 	dryRun := fs.Bool("dry-run", false, "preview switch without mutating live credentials")
-	force := fs.Bool("force", false, "quarantine corrupt/foreign live credentials and proceed")
+	force := fs.Bool("force", false, "quarantine corrupt/foreign live credentials and (with --reload) interrupt busy panes")
 	syncDesktop := fs.Bool("sync-desktop", false, "sync Antigravity Desktop profile in addition to CLI")
 	closeDesktop := fs.Bool("close-desktop", false, "stop running Antigravity Desktop before switching")
 	relaunch := fs.Bool("relaunch", false, "relaunch Antigravity Desktop after switching")
+	reloadFlag := fs.Bool("reload", false, "after switching agy, reload live multiplexer panes with exact conversation resume")
+	muxFlag := fs.String("mux", "auto", "multiplexer backend for --reload (auto|rex|tmux)")
+	sessionFlag := fs.String("session", "", "restrict --reload to a specific multiplexer session")
+	var paneFlags stringSliceFlag
+	fs.Var(&paneFlags, "pane", "restrict --reload to specific pane/block ID (repeatable)")
+	fs.Var(&paneFlags, "block", "alias for --pane when using --reload (repeatable)")
+	allFlag := fs.Bool("all", false, "with --reload, also interrupt and reload busy panes")
+	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy")
+	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after --reload resume")
+	noPrompt := fs.Bool("no-prompt", false, "skip sending continuation prompt after --reload resume")
+	timeoutFlag := fs.Duration("timeout", 0, "per-pane timeout override for --reload")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"provider": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{
+		"provider": true,
+		"mux":      true,
+		"session":  true,
+		"pane":     true,
+		"block":    true,
+		"prompt":   true,
+		"timeout":  true,
+	})); err != nil {
 		return 2
 	}
 	g.JSON = *jsonOut
@@ -490,7 +580,21 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	} else {
 		opts.Target = "cli"
 	}
-	return a.executeSwitch(ctx, g, rec, opts)
+	var reloadReq *reloadRequest
+	if *reloadFlag {
+		reloadReq = &reloadRequest{
+			MuxKind:     *muxFlag,
+			Session:     *sessionFlag,
+			PaneIDs:     paneFlags,
+			Force:       *force || *allFlag,
+			IncludeSelf: *includeSelf,
+			Prompt:      *promptFlag,
+			NoPrompt:    *noPrompt,
+			DryRun:      *dryRun,
+			Timeout:     *timeoutFlag,
+		}
+	}
+	return a.executeSwitchWithReload(ctx, g, rec, opts, reloadReq)
 }
 
 func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {

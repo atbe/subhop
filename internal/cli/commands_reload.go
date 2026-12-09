@@ -1,0 +1,254 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/atbe/subhop/internal/mux"
+)
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			*s = append(*s, trimmed)
+		}
+	}
+	return nil
+}
+
+type reloadRequest struct {
+	Provider    string
+	MuxKind     string
+	Session     string
+	PaneIDs     []string
+	Force       bool
+	IncludeSelf bool
+	Prompt      string
+	NoPrompt    bool
+	DryRun      bool
+	Timeout     time.Duration
+}
+
+type reloadOutcome struct {
+	Provider string      `json:"provider"`
+	Skipped  bool        `json:"skipped,omitempty"`
+	Note     string      `json:"note,omitempty"`
+	Report   *mux.Report `json:"report,omitempty"`
+}
+
+func (a *App) openMux(ctx context.Context, kind string) (mux.Multiplexer, error) {
+	if a.OpenMux != nil {
+		return a.OpenMux(ctx, kind)
+	}
+	return mux.Open(ctx, kind, a.Getenv)
+}
+
+func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutcome, error) {
+	prov := strings.ToLower(strings.TrimSpace(req.Provider))
+	if prov == "" {
+		prov = "agy"
+	}
+	switch prov {
+	case "claude":
+		return reloadOutcome{
+			Provider: "claude",
+			Skipped:  true,
+			Note:     "claude reloads credentials natively without restarting sessions",
+		}, nil
+	case "agy":
+		// Supported below.
+	default:
+		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy or claude)", prov)
+	}
+
+	m, err := a.openMux(ctx, req.MuxKind)
+	if err != nil {
+		return reloadOutcome{}, err
+	}
+
+	opts := a.ReloadDefaults
+	opts.Session = strings.TrimSpace(req.Session)
+	opts.PaneIDs = req.PaneIDs
+	opts.Force = req.Force
+	opts.IncludeSelf = req.IncludeSelf
+	opts.Prompt = req.Prompt
+	opts.NoPrompt = req.NoPrompt
+	opts.DryRun = req.DryRun
+	if req.Timeout > 0 {
+		opts.Timeout = req.Timeout
+	}
+
+	rep, err := mux.ReloadAll(ctx, m, opts)
+	if err != nil {
+		return reloadOutcome{}, err
+	}
+	return reloadOutcome{
+		Provider: "agy",
+		Report:   &rep,
+	}, nil
+}
+
+func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("reload")
+	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|claude)")
+	muxFlag := fs.String("mux", "auto", "terminal multiplexer backend (auto|rex|tmux)")
+	sessionFlag := fs.String("session", "", "restrict reload to a specific multiplexer session")
+	var paneFlags stringSliceFlag
+	fs.Var(&paneFlags, "pane", "target specific pane/block ID (repeatable)")
+	fs.Var(&paneFlags, "block", "alias for --pane (repeatable)")
+	allFlag := fs.Bool("all", false, "also interrupt and reload busy panes")
+	forceFlag := fs.Bool("force", false, "also interrupt and reload busy panes")
+	includeSelf := fs.Bool("include-self", false, "include caller's own block/pane if running agy")
+	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after resume")
+	noPrompt := fs.Bool("no-prompt", false, "skip sending a continuation prompt after resume")
+	dryRun := fs.Bool("dry-run", false, "discover and classify panes without sending any terminal input")
+	timeoutFlag := fs.Duration("timeout", 0, "per-pane reload timeout override (e.g. 30s)")
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
+	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
+
+	valueFlags := map[string]bool{
+		"provider": true,
+		"mux":      true,
+		"session":  true,
+		"pane":     true,
+		"block":    true,
+		"prompt":   true,
+		"timeout":  true,
+	}
+	if err := fs.Parse(reorderFlags(args, valueFlags)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	g.NoColor = *noColor
+	g.Color = *forceColor
+
+	if fs.NArg() > 0 {
+		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+
+	out, err := a.executeReload(ctx, reloadRequest{
+		Provider:    *provFlag,
+		MuxKind:     *muxFlag,
+		Session:     *sessionFlag,
+		PaneIDs:     paneFlags,
+		Force:       *forceFlag || *allFlag,
+		IncludeSelf: *includeSelf,
+		Prompt:      *promptFlag,
+		NoPrompt:    *noPrompt,
+		DryRun:      *dryRun,
+		Timeout:     *timeoutFlag,
+	})
+	if err != nil {
+		return a.fail(g, 1, err)
+	}
+
+	if out.Skipped {
+		if g.JSON {
+			return writeJSON(a.Stdout, map[string]any{
+				"ok":       true,
+				"provider": out.Provider,
+				"skipped":  true,
+				"note":     out.Note,
+			})
+		}
+		if !g.Quiet {
+			_, _ = fmt.Fprintln(a.Stdout, out.Note)
+		}
+		return 0
+	}
+
+	rep := out.Report
+	ok := rep.Summary.Failed == 0
+	if g.JSON {
+		code := writeJSON(a.Stdout, map[string]any{
+			"ok":       ok,
+			"provider": out.Provider,
+			"mux":      rep.Mux,
+			"dry_run":  rep.DryRun,
+			"summary":  rep.Summary,
+			"results":  rep.Results,
+		})
+		if code != 0 {
+			return code
+		}
+		if !ok {
+			return 1
+		}
+		return 0
+	}
+
+	a.printReloadReport(g, rep)
+	if !ok {
+		return 1
+	}
+	return 0
+}
+
+func (a *App) printReloadReport(g GlobalFlags, rep *mux.Report) {
+	if g.Quiet || rep == nil {
+		return
+	}
+	pal := makePalette(a.useColor(g))
+	prefix := ""
+	if rep.DryRun {
+		prefix = "[dry-run] "
+	}
+	_, _ = fmt.Fprintf(
+		a.Stdout,
+		"%sReload (%s): %d agy panes (%d reloaded, %d would reload, %d skipped, %d failed; %d total panes)\n",
+		prefix,
+		rep.Mux,
+		rep.Summary.AgyPanes,
+		rep.Summary.Reloaded,
+		rep.Summary.WouldReload,
+		rep.Summary.Skipped,
+		rep.Summary.Failed,
+		rep.Summary.TotalPanes,
+	)
+	for _, r := range rep.Results {
+		if r.State == mux.StateOther && r.Status == mux.StatusSkipped {
+			continue
+		}
+		statusColor := pal.dim
+		switch r.Status {
+		case mux.StatusReloaded:
+			statusColor = pal.green
+		case mux.StatusWouldReload:
+			statusColor = pal.cyan
+		case mux.StatusSkipped:
+			statusColor = pal.amber
+		case mux.StatusFailed:
+			statusColor = pal.red
+		}
+		loc := r.Session
+		if loc == "" {
+			loc = "-"
+		}
+		line := fmt.Sprintf("  %s%-12s%s %s (%s) state=%s", statusColor, r.Status, pal.reset, r.PaneID, loc, r.State)
+		if r.ConversationID != "" {
+			line += " conv=" + r.ConversationID
+		}
+		if r.RelaunchCommand != "" {
+			line += " cmd=" + r.RelaunchCommand
+		}
+		if r.PromptSent {
+			line += " prompt=sent"
+		}
+		if r.Reason != "" && r.Status != mux.StatusReloaded {
+			line += " (" + r.Reason + ")"
+		}
+		if r.Error != "" {
+			line += " error=" + ScrubSecrets(r.Error)
+		}
+		_, _ = fmt.Fprintln(a.Stdout, line)
+	}
+}

@@ -52,6 +52,7 @@ subhop
 
 # 3. Or hop directly by alias, email, ID, or "-" (toggle previous)
 subhop use claude personal
+subhop use agy main --reload
 subhop use claude -
 
 # 4. Auto-rotate to the highest-headroom account when a bucket runs low
@@ -94,7 +95,8 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `subhop` | Interactive arrow-key TUI dashboard & switcher on TTY (prints help on non-TTY) |
 | `status` | Active accounts per provider with live quota bars and local reset timestamps (`--no-usage`, `--json`) |
 | `list` (`ls`) | Grouped account view across providers with live quota headroom (`--provider`, `--no-usage`, `--json`) |
-| `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--dry-run`, `--sync-desktop`) |
+| `use` (`switch`) | Interactive TUI picker or direct swap (`[provider] <alias\|email\|id\|->`, `--reload`, `--dry-run`, `--sync-desktop`) |
+| `reload` | Reload live `agy` panes in `rex`/`tmux` with exact conversation-ID & startup-flag preservation (`--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
 | `add` | Adopt the currently logged-in `claude` or `agy` account into the vault (`--provider`, `--alias`) |
 | `login` | Run isolated login for a new account (`--activate` commits & switches immediately) |
 | `usage` | Show normalized remaining % and local reset times (`--refresh` to bypass cache floor) |

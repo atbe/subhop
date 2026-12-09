@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -35,6 +36,8 @@ type App struct {
 	HTTPClient     *http.Client
 	ReleaseBaseURL string
 	ExecutablePath func() (string, error)
+	OpenMux        func(ctx context.Context, kind string) (mux.Multiplexer, error)
+	ReloadDefaults mux.ReloadOptions
 }
 
 // GlobalFlags captures cross-command output and formatting toggles.
@@ -157,6 +160,8 @@ func Run(ctx context.Context, app *App, args []string) int {
 		return app.cmdRotate(ctx, g, rest)
 	case "run":
 		return app.cmdRun(ctx, g, rest)
+	case "reload":
+		return app.cmdReload(ctx, g, rest)
 	case "export":
 		return app.cmdExport(ctx, g, rest)
 	case "import":
@@ -244,6 +249,7 @@ Account Commands:
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
   alias          Set or update a short alias for a saved account
   run            Launch an isolated parallel CLI session (Claude CLAUDE_CONFIG_DIR or Agy anti-clobber profile)
+  reload         Reload live agy multiplexer panes (rex/tmux) with exact conversation & flag preservation
 
 Quota & Rotation Commands:
   usage          Show normalized remaining %% and reset countdowns (--refresh for live fetch)
@@ -268,6 +274,8 @@ Examples:
   subhop status
   subhop list --provider claude
   subhop use claude work
+  subhop use agy main --reload
+  subhop reload --session work --dry-run
   subhop use -
   subhop rotate --provider agy --family gemini --dry-run
   subhop run --provider claude work -- -p "hello"

@@ -52,11 +52,12 @@ When run on an interactive terminal without a target, `subhop use` (or bare `sub
 
 For `claude`, `subhop use` writes `.credentials.json` first and `~/.claude.json` second with strictly advancing mtime and bumped `profileFetchedAt` so already-running `claude` sessions adopt the new account automatically without restart (unless `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or a non-first-party `ANTHROPIC_BASE_URL` overrides disk credentials, which `subhop doctor` flags).
 
-For `agy`, `subhop use` updates the active account for all new `agy` launches; use `subhop run agy` for isolated anti-clobber sessions and generation-aware handoff.
+For `agy`, `subhop use` updates the active account for all new `agy` launches. Pass `--reload` (or run `subhop reload`) to restart already-running `agy` panes in `rex` or `tmux` with exact conversation-ID resume, original CLI flags preserved, and an automatic continuation prompt.
 
 ```sh
 subhop use                                # interactive TTY picker
 subhop use claude work                    # switch by provider + alias
+subhop use agy main --reload              # switch and live-reload idle agy panes
 subhop use personal@example.com           # unambiguous email across providers
 subhop use claude -                       # toggle back to previous Claude account
 subhop use agy paygo --dry-run            # preview without writing live files
@@ -65,12 +66,53 @@ subhop use agy main --sync-desktop --close-desktop --relaunch
 
 Flags:
 - `--provider <claude|agy>`: disambiguate target provider
-- `--dry-run`: preview without mutating live credentials
-- `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed
+- `--dry-run`: preview without mutating live credentials (also previews `--reload` without sending terminal input)
+- `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy `agy` panes)
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
 - `--close-desktop`: (`agy`) stop running Desktop / `agy --hub` before syncing
 - `--relaunch`: (`agy`) relaunch Desktop after syncing
+- `--reload`: (`agy`) reload running `agy` multiplexer panes (`rex`/`tmux`) after switching
+- `--mux <auto|rex|tmux>`: multiplexer backend for `--reload` (default `auto`)
+- `--session <name>`: restrict `--reload` to one multiplexer session
+- `--pane <id>` / `--block <id>`: restrict `--reload` to specific pane/block IDs (repeatable)
+- `--all`: with `--reload`, also interrupt and reload busy panes
+- `--include-self`: with `--reload`, include caller's own block/pane if running `agy`
+- `--prompt <text>` / `--no-prompt`: customize or disable the post-resume continuation prompt
+- `--timeout <duration>`: per-pane reload timeout override
 - `--json`: structured JSON result
+
+### `subhop reload`
+
+Reload running `agy` TUI panes in `rex` or `tmux` so they pick up newly switched credentials without losing conversation context or startup flags (`--dangerously-skip-permissions`, `--mode`, `--model`, `--effort`, `--add-dir`, `--agent`, `--project`, `--sandbox`, `--remote-control`, `--settings`, etc.).
+
+Before exiting each pane, `subhop reload`:
+1. Classifies panes as `idle` (including quota-stalled panes), `busy`, `self` (`REX_BLOCK` / `TMUX_PANE`), or `other` (non-`agy` shells, always ignored).
+2. Captures the live `agy` process argv (via `/proc/<pid>/cmdline` on Linux or `ps` on macOS) and strips only old resume/initial-prompt flags (`-c`, `--continue`, `-r`, `--resume`, `--conversation`, `-i`, `--prompt-interactive`, `-p`, `--print`, `--prompt`).
+3. Dismisses open modals (`Escape`), sends `/exit`, waits for shell return, and extracts the exact conversation UUID using a strict canonical UUID regex (rejecting any non-UUID text to prevent shell injection).
+4. Relaunches `agy <preserved-flags> --conversation=<uuid>` in the same pane (preserving cwd and environment), waits for `agy`'s prompt, dismisses any startup toast, and sends the continuation prompt.
+
+Note: `claude` adopts credential switches natively without restart (`subhop reload --provider claude` exits `0` with an informational note).
+
+```sh
+subhop reload --dry-run                   # preview detected agy panes and preserved flags
+subhop reload --session work              # reload idle & quota-stalled agy panes in session "work"
+subhop reload --block 01a25828 --force    # interrupt and reload a specific busy block
+subhop reload --no-prompt                 # resume without sending a continuation prompt
+subhop reload --prompt "resume task"      # custom continuation prompt
+```
+
+Flags:
+- `--provider <agy|claude>`: target provider (default `agy`)
+- `--mux <auto|rex|tmux>`: terminal multiplexer backend (default `auto`)
+- `--session <name>`: restrict to one multiplexer session
+- `--pane <id>` / `--block <id>`: target specific pane/block IDs (repeatable)
+- `--all` / `--force`: also interrupt and reload busy panes
+- `--include-self`: include caller's own block/pane if running `agy`
+- `--prompt <text>`: continuation prompt (default `"this session was restarted, please continue where you left off"`)
+- `--no-prompt`: skip sending a continuation prompt after resume
+- `--dry-run`: discover, classify, and preview relaunch commands without sending input
+- `--timeout <duration>`: per-pane timeout override (e.g. `30s`)
+- `--json`, `--no-color`, `--color`
 
 ### `subhop add`
 

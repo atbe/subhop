@@ -10,6 +10,7 @@
 - `internal/provider`: Provider abstraction, normalized quota model (remaining % + reset timestamps), and lease-based `usage-cache.json` with AIMD backoff.
 - `internal/claude`: Claude Code credential/metadata adapter, outgoing credential classification, single-use refresh-token consume serialization, `CLAUDE_CONFIG_DIR` isolated `run`, and scratch-dir login.
 - `internal/agy`: Antigravity credential/keyring/file sync adapter, per-account `installation_id` and `settings.json` `gcp` sync, runtime OAuth client discovery (no hardcoded secrets), local fast-path + isolated-TLS quota lookup, and Desktop guard.
+- `internal/mux`: Pure stdlib `rex` and `tmux` multiplexer integration for live `agy` session discovery, pane classification, process argv flag preservation, strict UUID conversation extraction, and safe reload.
 - `internal/cli`: Stdlib `flag` CLI commands, interactive TTY picker, JSON output, `NO_COLOR` support, `doctor`, `upgrade`, `verify`, and dynamic shell completions.
 - `specs/`: `everystate` TLA+ formal specification (`SwitchProtocol.tla`, `SwitchProtocol.cfg`, `SwitchProtocolBuggy.cfg`).
 - `docs/`: Architecture and user guides.

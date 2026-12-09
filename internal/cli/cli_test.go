@@ -1151,7 +1151,7 @@ func TestRunAgyManagedRunnerLoginActivateAndHonestSwitchMessages(t *testing.T) {
 		t.Fatalf("missing honest claude switch note: code=%d out=%q err=%q", code, out, errOut)
 	}
 	code, out, errOut = h.run("use", "agy", "alt")
-	if code != 0 || !strings.Contains(out, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; use 'subhop run agy' for managed handoff)") {
+	if code != 0 || !strings.Contains(out, "active account updated for new agy launches") || !strings.Contains(out, "subhop reload") || !strings.Contains(out, "subhop run agy") {
 		t.Fatalf("missing honest agy switch note: code=%d out=%q err=%q", code, out, errOut)
 	}
 

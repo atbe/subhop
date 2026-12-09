@@ -126,7 +126,7 @@ _subhop_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="status list ls use switch add login remove rm alias usage rotate run export import backup restore rebuild init doctor config completion upgrade update verify version help"
+  cmds="status list ls use switch add login remove rm alias usage rotate run reload export import backup restore rebuild init doctor config completion upgrade update verify version help"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -143,12 +143,16 @@ _subhop_completions() {
       COMPREPLY=( $(compgen -W "gemini 3p" -- "${cur}") )
       return 0
       ;;
+    --mux)
+      COMPREPLY=( $(compgen -W "auto rex tmux" -- "${cur}") )
+      return 0
+      ;;
   esac
 
   case "${cmd}" in
     use|switch|remove|rm|alias|run)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --dry-run --force --yes --sync-desktop --close-desktop --relaunch --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
         local prov=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
@@ -158,6 +162,9 @@ _subhop_completions() {
         dyn="$(subhop __complete providers 2>/dev/null) $(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
         COMPREPLY=( $(compgen -W "${dyn}" -- "${cur}") )
       fi
+      ;;
+    reload)
+      COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-self --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
       ;;
     status|list|ls)
       COMPREPLY=( $(compgen -W "--provider --no-usage --json" -- "${cur}") )
@@ -239,6 +246,7 @@ _subhop() {
     'usage:Show normalized remaining quota and reset timers'
     'rotate:Switch to the highest-headroom eligible account'
     'run:Launch an isolated parallel CLI session'
+    'reload:Reload live agy multiplexer panes with exact conversation resume'
     'export:Write an encrypted PBKDF2 + AES-256-GCM archive'
     'import:Restore accounts from an encrypted archive'
     'backup:List, create, or restore vault backups'
@@ -267,6 +275,9 @@ _subhop() {
     completion)
       _values 'shell' bash zsh fish
       ;;
+    reload)
+      _arguments '--provider[Provider (agy|claude)]:provider:(agy claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Also reload busy panes]' '--force[Also reload busy panes]' '--include-self[Include caller pane]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
+      ;;
     upgrade|update)
       _arguments '--check[Check without modifying binary]' '--version[Install specific tag]:tag:' '--json[Output JSON]'
       ;;
@@ -294,6 +305,7 @@ complete -c subhop -n "__fish_use_subcommand" -a "alias" -d "Set account alias"
 complete -c subhop -n "__fish_use_subcommand" -a "usage" -d "Show quota and reset timers"
 complete -c subhop -n "__fish_use_subcommand" -a "rotate" -d "Rotate to highest-headroom account"
 complete -c subhop -n "__fish_use_subcommand" -a "run" -d "Launch isolated parallel session"
+complete -c subhop -n "__fish_use_subcommand" -a "reload" -d "Reload live agy multiplexer panes"
 complete -c subhop -n "__fish_use_subcommand" -a "export" -d "Export encrypted account archive"
 complete -c subhop -n "__fish_use_subcommand" -a "import" -d "Import encrypted account archive"
 complete -c subhop -n "__fish_use_subcommand" -a "backup" -d "Manage vault backups"

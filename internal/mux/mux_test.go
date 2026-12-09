@@ -1,0 +1,927 @@
+package mux
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	sampleIdleScreen = `
+      ▄▀▀▄        Antigravity CLI 1.5.26
+     ▀▀▀▀▀▀       dev@example.com (Pro)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
+   ▄▀▀    ▀▀▄     /tmp/work
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                             Gemini 4 Neon · high
+`
+	sampleToastIdleScreen = `
+      ▄▀▀▄        Antigravity CLI 1.5.26
+ ┃ Auto is now the default agent mode
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                             Gemini 4 Neon · high
+`
+	sampleModalScreen = `
+      Usage Limits
+      Gemini Models: 84% remaining
+      esc Close                                             Gemini 4 Neon · high
+`
+	sampleBusyScreen = `
+────────────────────────────────────────────────────────────
+> Reply with OK.
+⡿  Generating...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                               Gemini 4 Neon · high
+`
+	sampleShellScreen = `
+dev@host /tmp/project [16:00:00]
+> $ ls -la
+README.md
+dev@host /tmp/project [16:00:01]
+> $
+`
+	sampleTrustScreen = `
+Accessing workspace:
+/tmp/new-folder
+Do you trust the contents of this project?
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+                                                            Gemini 4 Neon · high
+`
+	sampleValidUUID  = "ba1f1cee-789f-4184-aea3-e265bdbcfe96"
+	sampleSecondUUID = "11111111-2222-3333-4444-555555555555"
+)
+
+type recordedEvent struct {
+	paneID string
+	kind   string // "text" or "key"
+	value  string
+}
+
+type fakeMux struct {
+	mu      sync.Mutex
+	name    string
+	panes   []Pane
+	screens map[string][]string
+	capIdx  map[string]int
+	events  []recordedEvent
+	onText  func(paneID, text string)
+	onKey   func(paneID string, key Key)
+}
+
+func newFakeMux(name string, panes []Pane, screens map[string][]string) *fakeMux {
+	return &fakeMux{
+		name:    name,
+		panes:   panes,
+		screens: screens,
+		capIdx:  make(map[string]int),
+	}
+}
+
+func (f *fakeMux) Name() string { return f.name }
+
+func (f *fakeMux) ListPanes(_ context.Context, sessionFilter string) ([]Pane, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Pane
+	for _, p := range f.panes {
+		if sessionFilter != "" && p.Session != sessionFilter && p.SessionID != sessionFilter {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (f *fakeMux) Capture(_ context.Context, paneID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seq := f.screens[paneID]
+	if len(seq) == 0 {
+		return "", nil
+	}
+	idx := f.capIdx[paneID]
+	if idx >= len(seq) {
+		idx = len(seq) - 1
+	} else {
+		f.capIdx[paneID] = idx + 1
+	}
+	return seq[idx], nil
+}
+
+func (f *fakeMux) SendText(_ context.Context, paneID string, text string) error {
+	f.mu.Lock()
+	f.events = append(f.events, recordedEvent{paneID: paneID, kind: "text", value: text})
+	cb := f.onText
+	f.mu.Unlock()
+	if cb != nil {
+		cb(paneID, text)
+	}
+	return nil
+}
+
+func (f *fakeMux) SendKey(_ context.Context, paneID string, key Key) error {
+	f.mu.Lock()
+	f.events = append(f.events, recordedEvent{paneID: paneID, kind: "key", value: string(key)})
+	cb := f.onKey
+	f.mu.Unlock()
+	if cb != nil {
+		cb(paneID, key)
+	}
+	return nil
+}
+
+func (f *fakeMux) EventsFor(paneID string) []recordedEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []recordedEvent
+	for _, ev := range f.events {
+		if ev.paneID == paneID {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func fastOpts() ReloadOptions {
+	return ReloadOptions{
+		ExitTimeout:   800 * time.Millisecond,
+		ResumeTimeout: 800 * time.Millisecond,
+		PollInterval:  10 * time.Millisecond,
+		SettleDelay:   10 * time.Millisecond,
+		SendDelay:     5 * time.Millisecond,
+		InspectArgv: func(_ context.Context, _ string, _ Pane) ([]string, error) {
+			return nil, nil
+		},
+	}
+}
+
+func TestClassifyPane(t *testing.T) {
+	cases := []struct {
+		name      string
+		pane      Pane
+		capture   string
+		wantState PaneState
+		wantModal bool
+	}{
+		{"idle", Pane{ID: "p1"}, sampleIdleScreen, StateIdle, false},
+		{"idle_with_toast", Pane{ID: "p2"}, sampleToastIdleScreen, StateIdle, true},
+		{"modal_open", Pane{ID: "p3"}, sampleModalScreen, StateIdle, true},
+		{"busy_generating", Pane{ID: "p4"}, sampleBusyScreen, StateBusy, false},
+		{"self_idle", Pane{ID: "p5", IsSelf: true}, sampleIdleScreen, StateSelf, false},
+		{"self_shell_ignored", Pane{ID: "p6", IsSelf: true}, sampleShellScreen, StateOther, false},
+		{"plain_shell", Pane{ID: "p7"}, sampleShellScreen, StateOther, false},
+		{"trust_prompt", Pane{ID: "p8"}, sampleTrustScreen, StateOther, false},
+		{"empty", Pane{ID: "p9"}, "   \n\n ", StateOther, false},
+		{
+			"exited_agy_scrollback_only",
+			Pane{ID: "p10"},
+			sampleIdleScreen + "\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\ndev@host /tmp\n> $\n",
+			StateOther,
+			false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyPane(tc.pane, tc.capture)
+			if got.State != tc.wantState {
+				t.Fatalf("State = %q, want %q (reason=%q)", got.State, tc.wantState, got.Reason)
+			}
+			if got.ModalOpen != tc.wantModal {
+				t.Fatalf("ModalOpen = %v, want %v", got.ModalOpen, tc.wantModal)
+			}
+		})
+	}
+}
+
+func TestExtractConversationIDAndInjectionRejection(t *testing.T) {
+	t.Run("valid_uuid", func(t *testing.T) {
+		capText := "Resume with -c (or command below):\nagy --conversation=" + sampleValidUUID + "\n> $\n"
+		id, ok := ExtractConversationID(capText)
+		if !ok || id != sampleValidUUID {
+			t.Fatalf("got (%q, %v), want (%q, true)", id, ok, sampleValidUUID)
+		}
+	})
+
+	t.Run("takes_last_valid_uuid", func(t *testing.T) {
+		capText := "agy --conversation=" + sampleValidUUID + "\n...\nagy --conversation=" + sampleSecondUUID + "\n$ \n"
+		id, ok := ExtractConversationID(capText)
+		if !ok || id != sampleSecondUUID {
+			t.Fatalf("got (%q, %v), want (%q, true)", id, ok, sampleSecondUUID)
+		}
+	})
+
+	injections := []string{
+		"agy --conversation=" + sampleValidUUID + "; rm -rf /",
+		"agy --conversation=" + sampleValidUUID + " && id",
+		"agy --conversation=$(whoami)",
+		"agy --conversation=`id`",
+		"agy --conversation=not-a-uuid",
+		"echo agy --conversation=" + sampleValidUUID,
+		"agy --conversation=" + sampleValidUUID + " | cat",
+	}
+	for _, payload := range injections {
+		t.Run("reject_"+payload, func(t *testing.T) {
+			if id, ok := ExtractConversationID(payload + "\n$ "); ok {
+				t.Fatalf("expected injection payload %q to be rejected, got %q", payload, id)
+			}
+		})
+	}
+}
+
+func TestReloadPaneFullSequenceWithModalAndToast(t *testing.T) {
+	pane := Pane{ID: "block:1", Session: "dev", Label: "shell"}
+	exitedScreen := "────────────────────────────────────────────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\ndev@host /tmp\n> $\n"
+
+	fm := newFakeMux("rex", []Pane{pane}, nil)
+	fm.screens = map[string][]string{pane.ID: {sampleModalScreen}}
+	// Drive dynamic screen transitions as ReloadPane sends keys/text.
+	var stage int
+	fm.onKey = func(paneID string, key Key) {
+		fm.mu.Lock()
+		defer fm.mu.Unlock()
+		switch {
+		case stage == 0 && key == KeyEscape:
+			stage = 1
+			fm.screens[paneID] = []string{sampleIdleScreen}
+			fm.capIdx[paneID] = 0
+		case stage == 1 && key == KeyEnter:
+			stage = 2
+			fm.screens[paneID] = []string{exitedScreen}
+			fm.capIdx[paneID] = 0
+		case stage == 2 && key == KeyEnter:
+			stage = 3
+			fm.screens[paneID] = []string{sampleToastIdleScreen}
+			fm.capIdx[paneID] = 0
+		case stage == 3 && key == KeyEscape:
+			stage = 4
+			fm.screens[paneID] = []string{sampleIdleScreen}
+			fm.capIdx[paneID] = 0
+		}
+	}
+
+	opts := fastOpts()
+	res := ReloadPane(context.Background(), fm, pane, opts)
+	if res.Status != StatusReloaded {
+		t.Fatalf("Status = %q, want %q (err=%q, reason=%q)", res.Status, StatusReloaded, res.Error, res.Reason)
+	}
+	if res.ConversationID != sampleValidUUID {
+		t.Fatalf("ConversationID = %q, want %q", res.ConversationID, sampleValidUUID)
+	}
+	if !res.PromptSent {
+		t.Fatalf("expected PromptSent=true")
+	}
+
+	evs := fm.EventsFor(pane.ID)
+	want := []recordedEvent{
+		{paneID: pane.ID, kind: "key", value: "escape"},
+		{paneID: pane.ID, kind: "text", value: "/exit"},
+		{paneID: pane.ID, kind: "key", value: "enter"},
+		{paneID: pane.ID, kind: "text", value: "agy --conversation=" + sampleValidUUID},
+		{paneID: pane.ID, kind: "key", value: "enter"},
+		{paneID: pane.ID, kind: "key", value: "escape"},
+		{paneID: pane.ID, kind: "text", value: DefaultContinuationPrompt},
+		{paneID: pane.ID, kind: "key", value: "enter"},
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("events = %+v, want %+v", evs, want)
+	}
+	for i := range want {
+		if evs[i] != want[i] {
+			t.Fatalf("event[%d] = %+v, want %+v", i, evs[i], want[i])
+		}
+	}
+}
+
+func TestReloadPaneNoPromptAndCustomPromptSanitization(t *testing.T) {
+	pane := Pane{ID: "p1", Session: "s1"}
+	exitedScreen := "────────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n$ \n"
+
+	t.Run("no_prompt", func(t *testing.T) {
+		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		stage := 0
+		fm.onKey = func(paneID string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if key == KeyEnter {
+				stage++
+				if stage == 1 {
+					fm.screens[paneID] = []string{exitedScreen}
+				} else {
+					fm.screens[paneID] = []string{sampleIdleScreen}
+				}
+				fm.capIdx[paneID] = 0
+			}
+		}
+		opts := fastOpts()
+		opts.NoPrompt = true
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusReloaded || res.PromptSent {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		for _, ev := range fm.EventsFor(pane.ID) {
+			if ev.kind == "text" && ev.value == DefaultContinuationPrompt {
+				t.Fatalf("unexpected continuation prompt sent when NoPrompt=true")
+			}
+		}
+	})
+
+	t.Run("custom_prompt_sanitized", func(t *testing.T) {
+		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		stage := 0
+		fm.onKey = func(paneID string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if key == KeyEnter {
+				stage++
+				if stage == 1 {
+					fm.screens[paneID] = []string{exitedScreen}
+				} else {
+					fm.screens[paneID] = []string{sampleIdleScreen}
+				}
+				fm.capIdx[paneID] = 0
+			}
+		}
+		opts := fastOpts()
+		opts.Prompt = "keep going\nnow\x1b[31m\x03please"
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusReloaded || !res.PromptSent {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		evs := fm.EventsFor(pane.ID)
+		gotPrompt := evs[len(evs)-2].value
+		if strings.ContainsAny(gotPrompt, "\n\r\x1b\x03") {
+			t.Fatalf("sanitized prompt still has control chars: %q", gotPrompt)
+		}
+	})
+}
+
+func TestReloadAllDryRunAndFiltering(t *testing.T) {
+	panes := []Pane{
+		{ID: "b1", Session: "work", Label: "agy-idle"},
+		{ID: "b2", Session: "work", Label: "agy-busy"},
+		{ID: "b3", Session: "work", Label: "agy-self", IsSelf: true},
+		{ID: "b4", Session: "work", Label: "shell"},
+	}
+	fm := newFakeMux("rex", panes, map[string][]string{
+		"b1": {sampleIdleScreen},
+		"b2": {sampleBusyScreen},
+		"b3": {sampleIdleScreen},
+		"b4": {sampleShellScreen},
+	})
+
+	opts := fastOpts()
+	opts.DryRun = true
+	rep, err := ReloadAll(context.Background(), fm, opts)
+	if err != nil {
+		t.Fatalf("ReloadAll: %v", err)
+	}
+	if rep.Summary.TotalPanes != 4 || rep.Summary.AgyPanes != 3 || rep.Summary.WouldReload != 1 || rep.Summary.Skipped != 3 || rep.Summary.Failed != 0 {
+		t.Fatalf("unexpected summary: %+v", rep.Summary)
+	}
+	if len(fm.events) != 0 {
+		t.Fatalf("dry-run must not send any terminal input, got %+v", fm.events)
+	}
+
+	// IncludeSelf + Force should mark all 3 agy panes as would_reload, still skipping plain shell.
+	opts.IncludeSelf = true
+	opts.Force = true
+	rep2, err := ReloadAll(context.Background(), fm, opts)
+	if err != nil {
+		t.Fatalf("ReloadAll force+self: %v", err)
+	}
+	if rep2.Summary.WouldReload != 3 || rep2.Summary.Skipped != 1 {
+		t.Fatalf("unexpected summary with force+self: %+v", rep2.Summary)
+	}
+}
+
+func TestReloadPaneBusyForceAndTimeouts(t *testing.T) {
+	t.Run("force_interrupts_busy_pane", func(t *testing.T) {
+		pane := Pane{ID: "b-busy", Session: "s1"}
+		exited := "────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n$ \n"
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleBusyScreen}})
+		stage := 0
+		fm.onKey = func(paneID string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			switch {
+			case stage == 0 && key == KeyEscape:
+				stage = 1
+				fm.screens[paneID] = []string{sampleIdleScreen}
+				fm.capIdx[paneID] = 0
+			case stage == 1 && key == KeyEnter:
+				stage = 2
+				fm.screens[paneID] = []string{exited}
+				fm.capIdx[paneID] = 0
+			case stage == 2 && key == KeyEnter:
+				stage = 3
+				fm.screens[paneID] = []string{sampleIdleScreen}
+				fm.capIdx[paneID] = 0
+			}
+		}
+		opts := fastOpts()
+		opts.Force = true
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusReloaded {
+			t.Fatalf("Status = %q, err=%q", res.Status, res.Error)
+		}
+	})
+
+	t.Run("exit_timeout_fails_cleanly", func(t *testing.T) {
+		pane := Pane{ID: "b-stuck", Session: "s1"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		opts := fastOpts()
+		opts.ExitTimeout = 80 * time.Millisecond
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusFailed || !strings.Contains(res.Error, "timed out") {
+			t.Fatalf("expected timeout failure, got %+v", res)
+		}
+	})
+
+	t.Run("injection_output_after_exit_rejected", func(t *testing.T) {
+		pane := Pane{ID: "b-inj", Session: "s1"}
+		injectedExit := "────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "; touch /tmp/pwned\n$ \n"
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm.onKey = func(paneID string, key Key) {
+			if key == KeyEnter {
+				fm.mu.Lock()
+				fm.screens[paneID] = []string{injectedExit}
+				fm.capIdx[paneID] = 0
+				fm.mu.Unlock()
+			}
+		}
+		opts := fastOpts()
+		opts.ExitTimeout = 100 * time.Millisecond
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusFailed {
+			t.Fatalf("expected injected conversation line to fail, got %+v", res)
+		}
+		for _, ev := range fm.EventsFor(pane.ID) {
+			if strings.Contains(ev.value, "pwned") || strings.Contains(ev.value, "--conversation") {
+				t.Fatalf("must NEVER send injected relaunch command: %+v", ev)
+			}
+		}
+	})
+
+	t.Run("resume_timeout_fails_cleanly", func(t *testing.T) {
+		pane := Pane{ID: "b-noresume", Session: "s1"}
+		exited := "────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n$ \n"
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm.onKey = func(paneID string, key Key) {
+			if key == KeyEnter {
+				fm.mu.Lock()
+				fm.screens[paneID] = []string{exited}
+				fm.capIdx[paneID] = 0
+				fm.mu.Unlock()
+			}
+		}
+		opts := fastOpts()
+		opts.ResumeTimeout = 80 * time.Millisecond
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusFailed || !strings.Contains(res.Error, "timed out") {
+			t.Fatalf("expected resume timeout failure, got %+v", res)
+		}
+	})
+}
+
+func TestFakeRexAndTmuxCLIScripts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake scripts are Unix-only")
+	}
+
+	t.Run("fake_rex_cli", func(t *testing.T) {
+		dir := t.TempDir()
+		stateFile := filepath.Join(dir, "state")
+		logFile := filepath.Join(dir, "events.log")
+		if err := os.WriteFile(stateFile, []byte("idle"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		script := `#!/bin/sh
+STATE_FILE="` + stateFile + `"
+LOG_FILE="` + logFile + `"
+cmd="$1"
+shift
+case "$cmd" in
+  ls)
+    printf '{"sessions":[{"session_id":"session:s1","label":"e2e-demo"}]}\n'
+    ;;
+  block)
+    if [ "$1" = "ls" ]; then
+      printf '{"blocks":[{"block_id":"block:01a25828-0001","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w1"},{"block_id":"block:01a25828-self","label":"shell","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","window_id":"window:w1"}]}\n'
+    fi
+    ;;
+  capture)
+    blk=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-b" ]; then blk="$2"; shift 2; else shift; fi
+    done
+    st=$(cat "$STATE_FILE")
+    if [ "$blk" = "block:01a25828-self" ]; then
+      printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+      exit 0
+    fi
+    case "$st" in
+      idle)
+        printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+        ;;
+      exited)
+        printf '────────────────────────────────────\nResume with -c:\nagy --conversation=` + sampleValidUUID + `\n\nuser@host /tmp\n> $\n'
+        ;;
+      resumed)
+        printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+        ;;
+    esac
+    ;;
+  send)
+    blk=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-b" ]; then blk="$2"; shift 2; else shift; fi
+    done
+    txt=$(cat)
+    printf 'SEND %s %s\n' "$blk" "$txt" >> "$LOG_FILE"
+    if [ "$txt" = "/exit" ]; then
+      printf 'pending-exit' > "$STATE_FILE"
+    elif [ "$txt" = "agy --conversation=` + sampleValidUUID + `" ]; then
+      printf 'pending-resume' > "$STATE_FILE"
+    fi
+    ;;
+  send-key)
+    blk=""
+    sess=""
+    key=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -b) blk="$2"; shift 2 ;;
+        -s) sess="$2"; shift 2 ;;
+        *) key="$1"; shift ;;
+      esac
+    done
+    if [ -z "$sess" ]; then
+      echo "missing -s session on send-key" >&2
+      exit 3
+    fi
+    printf 'KEY %s %s\n' "$blk" "$key" >> "$LOG_FILE"
+    st=$(cat "$STATE_FILE")
+    if [ "$key" = "enter" ] && [ "$st" = "pending-exit" ]; then
+      printf 'exited' > "$STATE_FILE"
+    elif [ "$key" = "enter" ] && [ "$st" = "pending-resume" ]; then
+      printf 'resumed' > "$STATE_FILE"
+    fi
+    ;;
+esac
+`
+		rexBin := filepath.Join(dir, "rex")
+		if err := os.WriteFile(rexBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		r := NewRex(rexBin, func(k string) string {
+			if k == "REX_BLOCK" {
+				return "block:01a25828-self"
+			}
+			return ""
+		})
+
+		opts := fastOpts()
+		opts.Session = "e2e-demo"
+		rep, err := ReloadAll(context.Background(), r, opts)
+		if err != nil {
+			t.Fatalf("ReloadAll(rex): %v", err)
+		}
+		if rep.Summary.Reloaded != 1 || rep.Summary.Skipped != 1 || rep.Summary.Failed != 0 {
+			t.Fatalf("unexpected rex report: %+v", rep)
+		}
+		logBytes, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "SEND block:01a25828-0001 /exit") ||
+			!strings.Contains(logStr, "SEND block:01a25828-0001 agy --conversation="+sampleValidUUID) ||
+			!strings.Contains(logStr, "SEND block:01a25828-0001 "+DefaultContinuationPrompt) {
+			t.Fatalf("unexpected rex event log:\n%s", logStr)
+		}
+	})
+
+	t.Run("fake_tmux_cli", func(t *testing.T) {
+		dir := t.TempDir()
+		stateFile := filepath.Join(dir, "state")
+		logFile := filepath.Join(dir, "events.log")
+		if err := os.WriteFile(stateFile, []byte("idle"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		script := `#!/bin/sh
+STATE_FILE="` + stateFile + `"
+LOG_FILE="` + logFile + `"
+cmd="$1"
+shift
+case "$cmd" in
+  list-panes)
+    printf 'main\t0\t0\t%%1\tagy\t/tmp/repo\tagy\n'
+    printf 'main\t0\t1\t%%2\tzsh\t/tmp/repo\tzsh\n'
+    ;;
+  capture-pane)
+    pane=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-t" ]; then pane="$2"; shift 2; else shift; fi
+    done
+    if [ "$pane" = "%2" ]; then
+      printf 'user@host /tmp\n$ \n'
+      exit 0
+    fi
+    st=$(cat "$STATE_FILE")
+    case "$st" in
+      idle)
+        printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+        ;;
+      exited)
+        printf '────────────────────────────────────\nResume with -c:\nagy --conversation=` + sampleSecondUUID + `\n\nuser@host /tmp\n$ \n'
+        ;;
+      resumed)
+        printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+        ;;
+    esac
+    ;;
+  send-keys)
+    pane=""
+    literal=0
+    val=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) pane="$2"; shift 2 ;;
+        -l) literal=1; shift ;;
+        --) shift; val="$1"; shift ;;
+        *) val="$1"; shift ;;
+      esac
+    done
+    printf 'TMUX %s literal=%d %s\n' "$pane" "$literal" "$val" >> "$LOG_FILE"
+    if [ "$val" = "/exit" ]; then
+      printf 'pending-exit' > "$STATE_FILE"
+    elif [ "$val" = "agy --conversation=` + sampleSecondUUID + `" ]; then
+      printf 'pending-resume' > "$STATE_FILE"
+    elif [ "$val" = "Enter" ]; then
+      st=$(cat "$STATE_FILE")
+      if [ "$st" = "pending-exit" ]; then printf 'exited' > "$STATE_FILE"; fi
+      if [ "$st" = "pending-resume" ]; then printf 'resumed' > "$STATE_FILE"; fi
+    fi
+    ;;
+esac
+`
+		tmuxBin := filepath.Join(dir, "tmux")
+		if err := os.WriteFile(tmuxBin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		tm := NewTmux(tmuxBin, func(k string) string {
+			if k == "TMUX_PANE" {
+				return "%2"
+			}
+			return ""
+		})
+
+		opts := fastOpts()
+		opts.Session = "main"
+		rep, err := ReloadAll(context.Background(), tm, opts)
+		if err != nil {
+			t.Fatalf("ReloadAll(tmux): %v", err)
+		}
+		if rep.Summary.Reloaded != 1 || rep.Summary.Skipped != 1 || rep.Summary.Failed != 0 {
+			t.Fatalf("unexpected tmux report: %+v", rep)
+		}
+		logBytes, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logStr := string(logBytes)
+		if !strings.Contains(logStr, "TMUX %1 literal=1 /exit") ||
+			!strings.Contains(logStr, "TMUX %1 literal=1 agy --conversation="+sampleSecondUUID) ||
+			!strings.Contains(logStr, "TMUX %1 literal=1 "+DefaultContinuationPrompt) {
+			t.Fatalf("unexpected tmux event log:\n%s", logStr)
+		}
+	})
+}
+
+func TestOpenAutoDetection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake scripts are Unix-only")
+	}
+	dir := t.TempDir()
+	fakeBin := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(fakeBin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(fakeBin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	m, err := Open(context.Background(), "auto", func(k string) string {
+		if k == "REX_BLOCK" {
+			return "block:123"
+		}
+		return ""
+	})
+	if err != nil || m.Name() != "rex" {
+		t.Fatalf("expected rex from REX_BLOCK, got (%v, %v)", m, err)
+	}
+
+	m, err = Open(context.Background(), "auto", func(k string) string {
+		if k == "TMUX_PANE" {
+			return "%1"
+		}
+		return ""
+	})
+	if err != nil || m.Name() != "tmux" {
+		t.Fatalf("expected tmux from TMUX_PANE, got (%v, %v)", m, err)
+	}
+
+	if _, err := Open(context.Background(), "screen", nil); err == nil {
+		t.Fatalf("expected error for unsupported mux kind")
+	}
+}
+
+func TestBuildRelaunchCommandFlagPreservation(t *testing.T) {
+	orig := []string{
+		"agy",
+		"--dangerously-skip-permissions",
+		"--model", "gemini-4-neon",
+		"--mode=auto",
+		"--effort", "high",
+		"--add-dir", "/path with space",
+		"--settings", `{"foo":"it's bar"}`,
+		"-c",
+		"--continue",
+		"-r", "old-id-1",
+		"--resume=old-id-2",
+		"--conversation", "old-id-3",
+		"--conversation=old-id-4",
+		"-i", "initial interactive prompt",
+		"--prompt-interactive=another prompt",
+		"-p", "print prompt",
+		"--prompt", "alias prompt",
+	}
+
+	got, preserved, err := BuildRelaunchCommand(orig, sampleValidUUID)
+	if err != nil {
+		t.Fatalf("BuildRelaunchCommand: %v", err)
+	}
+	want := "agy --dangerously-skip-permissions --model gemini-4-neon --mode=auto --effort high --add-dir '/path with space' --settings '{\"foo\":\"it'\\''s bar\"}' --conversation=" + sampleValidUUID
+	if got != want {
+		t.Fatalf("got:\n  %s\nwant:\n  %s", got, want)
+	}
+	if len(preserved) != 10 {
+		t.Fatalf("preserved len = %d (%v), want 10", len(preserved), preserved)
+	}
+
+	if _, _, err := BuildRelaunchCommand(orig, "not-a-uuid; id"); err == nil {
+		t.Fatalf("expected error for non-UUID conversation ID")
+	}
+
+	preview, prevFlags := PreviewRelaunchCommand(orig)
+	if !strings.Contains(preview, "--dangerously-skip-permissions") || !strings.Contains(preview, "'/path with space'") || !strings.HasSuffix(preview, "--conversation=<conversation-id>") {
+		t.Fatalf("unexpected preview: %q", preview)
+	}
+	if len(prevFlags) != 10 {
+		t.Fatalf("preview preserved flags len = %d, want 10", len(prevFlags))
+	}
+}
+
+func TestReloadPanePreservesFlagsAndHandlesQuotaStalled(t *testing.T) {
+	quotaStalledScreen := `
+────────────────────────────────────────────────────────────
+> Continue building
+Error: Quota exceeded for Gemini Models (RESOURCE_EXHAUSTED). Retrying in 45s...
+⡿  Retrying...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                               Gemini 4 Neon · high
+`
+	pane := Pane{ID: "block:q1", Session: "fleet", Label: "shell"}
+	an := ClassifyPane(pane, quotaStalledScreen)
+	if an.State != StateIdle || !an.ModalOpen {
+		t.Fatalf("expected quota-stalled pane to classify as reloadable idle with modalOpen=true, got %+v", an)
+	}
+
+	exitedScreen := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {quotaStalledScreen}})
+	stage := 0
+	fm.onKey = func(paneID string, key Key) {
+		fm.mu.Lock()
+		defer fm.mu.Unlock()
+		switch {
+		case stage == 0 && key == KeyEscape:
+			stage = 1
+			fm.screens[paneID] = []string{sampleIdleScreen}
+			fm.capIdx[paneID] = 0
+		case stage == 1 && key == KeyEnter:
+			stage = 2
+			fm.screens[paneID] = []string{exitedScreen}
+			fm.capIdx[paneID] = 0
+		case stage == 2 && key == KeyEnter:
+			stage = 3
+			fm.screens[paneID] = []string{sampleIdleScreen}
+			fm.capIdx[paneID] = 0
+		}
+	}
+
+	opts := fastOpts()
+	opts.InspectArgv = func(_ context.Context, _ string, _ Pane) ([]string, error) {
+		return []string{"agy", "--dangerously-skip-permissions", "--add-dir", "/tmp/my dir", "-c"}, nil
+	}
+
+	// First check dry-run exposes preserved flags & preview command.
+	dryOpts := opts
+	dryOpts.DryRun = true
+	dryRes := ReloadPane(context.Background(), fm, pane, dryOpts)
+	if dryRes.Status != StatusWouldReload {
+		t.Fatalf("dry-run status = %q, want would_reload", dryRes.Status)
+	}
+	if !strings.Contains(dryRes.RelaunchCommand, "--dangerously-skip-permissions") || !strings.Contains(dryRes.RelaunchCommand, "'/tmp/my dir'") {
+		t.Fatalf("dry-run relaunch command missing preserved flags: %q", dryRes.RelaunchCommand)
+	}
+
+	// Now run live reload without --force (quota-stalled must be reloadable by default).
+	res := ReloadPane(context.Background(), fm, pane, opts)
+	if res.Status != StatusReloaded {
+		t.Fatalf("Status = %q, err=%q, reason=%q", res.Status, res.Error, res.Reason)
+	}
+	wantCmd := "agy --dangerously-skip-permissions --add-dir '/tmp/my dir' --conversation=" + sampleValidUUID
+	if res.RelaunchCommand != wantCmd {
+		t.Fatalf("RelaunchCommand = %q, want %q", res.RelaunchCommand, wantCmd)
+	}
+	foundRelaunch := false
+	for _, ev := range fm.EventsFor(pane.ID) {
+		if ev.kind == "text" && ev.value == wantCmd {
+			foundRelaunch = true
+		}
+	}
+	if !foundRelaunch {
+		t.Fatalf("expected relaunch command %q to be sent, got events %+v", wantCmd, fm.EventsFor(pane.ID))
+	}
+}
+
+func TestP1RegressionGuards(t *testing.T) {
+	t.Run("tmux_exact_id_and_dedupe", func(t *testing.T) {
+		panes := []Pane{
+			{ID: "%1", Session: "s1"},
+			{ID: "%1", Session: "s2"}, // linked window duplicate
+			{ID: "%10", Session: "s1"},
+		}
+		fm := newFakeMux("tmux", panes, map[string][]string{
+			"%1":  {sampleIdleScreen},
+			"%10": {sampleIdleScreen},
+		})
+		opts := fastOpts()
+		opts.DryRun = true
+		opts.PaneIDs = []string{"%1"}
+		rep, err := ReloadAll(context.Background(), fm, opts)
+		if err != nil {
+			t.Fatalf("ReloadAll: %v", err)
+		}
+		if rep.Summary.TotalPanes != 1 || rep.Results[0].PaneID != "%1" {
+			t.Fatalf("expected only exact deduped %%1, got %+v", rep)
+		}
+	})
+
+	t.Run("conversation_before_double_dash_and_backslash_quoting", func(t *testing.T) {
+		orig := []string{"agy", "--add-dir", `dir with space\`, "--", "extra"}
+		got, _, err := BuildRelaunchCommand(orig, sampleValidUUID)
+		if err != nil {
+			t.Fatalf("BuildRelaunchCommand: %v", err)
+		}
+		convIdx := strings.Index(got, "--conversation="+sampleValidUUID)
+		dashIdx := strings.Index(got, " -- ")
+		if convIdx < 0 || dashIdx < 0 || convIdx > dashIdx {
+			t.Fatalf("expected --conversation before --, got %q", got)
+		}
+		if !strings.Contains(got, `'dir with space'\\''`) {
+			t.Fatalf("expected POSIX+fish-safe backslash quoting, got %q", got)
+		}
+	})
+
+	t.Run("timeout_budget_honored", func(t *testing.T) {
+		opts := (ReloadOptions{Timeout: 500 * time.Millisecond}).normalized()
+		if opts.ExitTimeout+opts.ResumeTimeout > 500*time.Millisecond {
+			t.Fatalf("normalized timeouts exceeded Timeout: exit=%s resume=%s", opts.ExitTimeout, opts.ResumeTimeout)
+		}
+	})
+}
