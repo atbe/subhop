@@ -466,6 +466,42 @@ func TestReloadPaneResumeExitedAndRecoveryHints(t *testing.T) {
 		}
 	})
 
+	t.Run("recovers_exited_pane_with_right_aligned_rprompt", func(t *testing.T) {
+		rpromptExited := strings.Join([]string{
+			"Resume with -c (or command below):",
+			"agy --conversation=" + sampleValidUUID,
+			"user@host ~/ws [12:00:00]",
+			"> $                                                                        ⬡ 24.15.0 [±main ● 100% ok]",
+		}, "\n")
+		pane := Pane{ID: "b-rprompt", Session: "s1", CurrentCommand: "zsh"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {rpromptExited}})
+		fm.onKey = func(paneID string, key Key) {
+			if key == KeyEnter {
+				fm.mu.Lock()
+				fm.screens[paneID] = []string{sampleIdleScreen}
+				fm.capIdx[paneID] = 0
+				fm.mu.Unlock()
+			}
+		}
+		opts := fastOpts()
+		opts.ResumeExited = true
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusReloaded || res.ConversationID != sampleValidUUID {
+			t.Fatalf("expected exited pane with right-aligned RPROMPT to recover, got %+v", res)
+		}
+
+		// Typed command on a line that ALSO has a right-aligned RPROMPT must still be detected and skipped.
+		rpromptTyped := strings.Join([]string{
+			"Resume with -c (or command below):",
+			"agy --conversation=" + sampleValidUUID,
+			"user@host ~/ws [12:00:00]",
+			"> $ rm -rf build                                                           ⬡ 24.15.0 [±main ●]",
+		}, "\n")
+		if !hasPendingShellCommand(rpromptTyped) {
+			t.Fatalf("expected typed command before RPROMPT to be detected as pending shell command")
+		}
+	})
+
 	t.Run("recover_only_skips_running_panes_and_recovers_exited_panes", func(t *testing.T) {
 		pRunning := Pane{ID: "b-running", Session: "s1"}
 		pExited := Pane{ID: "b-exited", Session: "s1", CurrentCommand: "zsh"}

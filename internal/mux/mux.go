@@ -1258,21 +1258,25 @@ func isExitedAgentCapture(prov, capture string, analysis PaneAnalysis) bool {
 	if hasGoodbyeEmptyExit(capture) {
 		return true
 	}
-	return containsAnyFold(tailSlice(nonEmptyLines(capture), 6), "resume with -c or:")
+	return containsAnyFold(tailSlice(nonEmptyLines(capture), 6), "resume with -c")
 }
 
 // hasPendingShellCommand reports whether the bottom shell prompt line already contains
 // typed user input (e.g. `user@host:~/ws$ rm -rf build`) so recovery never appends a
-// relaunch command to or submits an in-progress shell command.
+// relaunch command to or submits an in-progress shell command. Right-aligned shell
+// prompts (RPROMPT / Starship separated by 4+ spaces) are stripped before inspection.
 func hasPendingShellCommand(capture string) bool {
 	lines := nonEmptyLines(capture)
 	if len(lines) == 0 {
 		return false
 	}
-	last := strings.TrimSpace(lines[len(lines)-1])
+	left := strings.TrimSpace(lines[len(lines)-1])
+	if pad := strings.Index(left, "    "); pad >= 0 {
+		left = strings.TrimRight(left[:pad], " \t")
+	}
 	for _, marker := range []string{"> $ ", "$ ", "# ", "% ", "❯ ", "➜ "} {
-		if idx := strings.LastIndex(last, marker); idx >= 0 {
-			after := strings.TrimSpace(last[idx+len(marker):])
+		if idx := strings.LastIndex(left, marker); idx >= 0 {
+			after := strings.TrimSpace(left[idx+len(marker):])
 			if after != "" {
 				return true
 			}
