@@ -4,6 +4,18 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.6.0
+
+- Added stdlib-only mouse and touch-tap interactions across the interactive `subhop`, `subhop use`, and `subhop watch` TUIs (`internal/cli/tui_mouse.go`, `internal/cli/tui.go`, #6):
+  - Supports SGR 1006 and legacy X10/VT200 mouse reporting (`\x1b[?1000h\x1b[?1006h` on enter, disabled cleanly before cursor/alt-screen restore on exit) plus a `SUBHOP_NO_MOUSE=1` opt-out toggle.
+  - Click or tap top provider filter tabs (`All`, `Claude`, `Antigravity`, `Codex`), `[sort:...]`, filter pills, account rows (highlights without accidental switching), scroll hints (`more above`/`more below`), mouse wheel / swipe-scroll, and footer action hints (`Enter switch`, `b best`, `/ filter`, `s sort`, `a alias`, `d disable`, `r refresh`, `R reload`, `Tab`, `q/Esc quit`).
+  - Handles split escape/mouse reads safely (25ms bare-ESC flush vs 250ms in-progress sequence timeout), ignores extended mouse buttons (`cb >= 128`) and motion/drag events, computes cell-accurate Unicode/CJK/combining-mark widths for hitboxes, and implements `GetConsoleScreenBufferInfo` for real Windows console dimensions (`internal/cli/picker_windows.go`).
+- Added responsive narrow-width TUI rendering and automatic full-viewport resize fill (`internal/cli/render.go`, `internal/cli/tui.go`):
+  - Switches terminals narrower than 76 columns to a single-line aligned compact quota layout (shorter bars, compact reset countdowns, concise urgent burn cues) while preserving the full detailed layout on 80+ column terminals.
+  - Wraps header badges and clickable footer hints at whole-token boundaries so `[sort:...]` and action labels never split mid-word across rows, and keeps narrow account headers on one clean line.
+  - Pins the footer to the bottom of the terminal viewport and watches for resizes via both `SIGWINCH` and a 250ms fallback size check so collapsing a mobile keyboard or resizing a terminal automatically refills the full viewport and updates all touch hitboxes.
+- Added unit and real Linux PTY tests covering SGR/X10 parsing, split reads, wide-character hitboxes, narrow layouts, and live PTY resize viewport refill.
+
 ## v0.5.1
 
 - Fixed `hasPendingShellCommand` to strip right-aligned shell prompts (zsh `RPROMPT` / Starship / Powerlevel10k separated by 4+ spaces) before checking for typed user input so `--resume-exited` and `subhop auto` late-exit recovery work on shells with right-aligned status segments without false positives.
