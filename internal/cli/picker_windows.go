@@ -3,6 +3,8 @@
 package cli
 
 import (
+	"context"
+	"io"
 	"os"
 	"syscall"
 	"unsafe"
@@ -13,6 +15,7 @@ const (
 	winEnableLineInput      uint32 = 0x0002
 	winEnableEchoInput      uint32 = 0x0004
 	winEnableVTInput        uint32 = 0x0200
+	winEnableVTOutput       uint32 = 0x0004
 )
 
 var (
@@ -91,6 +94,37 @@ func platformTerminalSize(fd uintptr) (int, int) {
 		return cols, rows
 	}
 	return 0, 0
+}
+
+func supportsPollInput(_ io.Reader) bool {
+	return false
+}
+
+func waitInputReadable(_ context.Context, _ io.Reader) (bool, bool) {
+	return true, false
+}
+
+func enableOutputVT(out io.Writer) func() {
+	f, ok := out.(*os.File)
+	if !ok {
+		return func() {}
+	}
+	fd := f.Fd()
+	var oldMode uint32
+	r1, _, _ := procGetConsoleMode.Call(fd, uintptr(unsafe.Pointer(&oldMode)))
+	if r1 == 0 {
+		return func() {}
+	}
+	if oldMode&winEnableVTOutput != 0 {
+		return func() {}
+	}
+	r2, _, _ := procSetConsoleMode.Call(fd, uintptr(oldMode|winEnableVTOutput))
+	if r2 == 0 {
+		return func() {}
+	}
+	return func() {
+		_, _, _ = procSetConsoleMode.Call(fd, uintptr(oldMode))
+	}
 }
 
 func notifyResize(_ chan<- os.Signal) {}

@@ -126,6 +126,10 @@ const (
 	keyNone keyKind = iota
 	keyUp
 	keyDown
+	keyPageUp
+	keyPageDown
+	keyHome
+	keyEnd
 	keyEnter
 	keyTab
 	keyShiftTab
@@ -136,6 +140,7 @@ const (
 	keySort
 	keyAlias
 	keyToggleDisabled
+	keyHelp
 	keyBackspace
 	keyRune
 	keyEsc
@@ -157,6 +162,7 @@ const (
 	tuiModeNormal tuiInputMode = iota
 	tuiModeFilter
 	tuiModeAlias
+	tuiModeHelp
 )
 
 type tuiSortMode int
@@ -277,6 +283,32 @@ func parseNextInputEvent(data []byte, textMode bool, final bool) (keyEvent, int,
 						return keyEvent{kind: keyTab}, j + 1, false
 					case 'D', 'Z':
 						return keyEvent{kind: keyShiftTab}, j + 1, false
+					case 'H':
+						return keyEvent{kind: keyHome}, j + 1, false
+					case 'F':
+						return keyEvent{kind: keyEnd}, j + 1, false
+					}
+				}
+				param := string(data[2:j])
+				switch finalByte {
+				case '~':
+					switch param {
+					case "5":
+						return keyEvent{kind: keyPageUp}, j + 1, false
+					case "6":
+						return keyEvent{kind: keyPageDown}, j + 1, false
+					case "1", "7":
+						return keyEvent{kind: keyHome}, j + 1, false
+					case "4", "8":
+						return keyEvent{kind: keyEnd}, j + 1, false
+					}
+				case 'H':
+					if param == "1" || strings.HasPrefix(param, "1;") {
+						return keyEvent{kind: keyHome}, j + 1, false
+					}
+				case 'F':
+					if param == "1" || strings.HasPrefix(param, "1;") {
+						return keyEvent{kind: keyEnd}, j + 1, false
 					}
 				}
 				return keyEvent{kind: keyNone}, j + 1, false
@@ -299,6 +331,10 @@ func parseNextInputEvent(data []byte, textMode bool, final bool) (keyEvent, int,
 				return keyEvent{kind: keyTab}, 3, false
 			case 'D':
 				return keyEvent{kind: keyShiftTab}, 3, false
+			case 'H':
+				return keyEvent{kind: keyHome}, 3, false
+			case 'F':
+				return keyEvent{kind: keyEnd}, 3, false
 			}
 			return keyEvent{kind: keyNone}, 3, false
 		}
@@ -306,7 +342,7 @@ func parseNextInputEvent(data []byte, textMode bool, final bool) (keyEvent, int,
 	}
 
 	if b == 0x03 {
-		return keyEvent{kind: keyCancel}, 1, false
+		return keyEvent{kind: keyCancel, ch: 0x03}, 1, false
 	}
 	if b == '\r' || b == '\n' {
 		return keyEvent{kind: keyEnter}, 1, false
@@ -334,11 +370,17 @@ func parseNextInputEvent(data []byte, textMode bool, final bool) (keyEvent, int,
 
 	switch {
 	case b == 'q' || b == 'Q':
-		return keyEvent{kind: keyCancel}, 1, false
+		return keyEvent{kind: keyCancel, ch: rune(b)}, 1, false
 	case b == 'k' || b == 'K':
 		return keyEvent{kind: keyUp}, 1, false
 	case b == 'j' || b == 'J':
 		return keyEvent{kind: keyDown}, 1, false
+	case b == 'g':
+		return keyEvent{kind: keyHome}, 1, false
+	case b == 'G':
+		return keyEvent{kind: keyEnd}, 1, false
+	case b == '?':
+		return keyEvent{kind: keyHelp}, 1, false
 	case b == 'r':
 		return keyEvent{kind: keyRefresh}, 1, false
 	case b == 'R':
@@ -517,6 +559,159 @@ type tuiFrameMeta struct {
 	FilterActive      bool
 	SortMode          tuiSortMode
 	AliasPrompt       string
+	HelpOpen          bool
+}
+
+func compactTabLabel(f tuiFilter, termWidth int) string {
+	if termWidth >= 56 {
+		return f.label
+	}
+	switch f.key {
+	case "":
+		return "All"
+	case "claude":
+		if termWidth < 48 {
+			return "Cl"
+		}
+		return "Claude"
+	case "agy":
+		return "Agy"
+	case "codex":
+		if termWidth < 48 {
+			return "Cdx"
+		}
+		return "Codex"
+	default:
+		return truncateDisplayWidth(f.label, 6)
+	}
+}
+
+func isErrorStatusMsg(msg string) bool {
+	for _, prefix := range []string{
+		"Action failed:",
+		"Refresh failed:",
+		"Quota fetch failed:",
+		"Best failed:",
+	} {
+		if strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func styleFooterAction(key, label string, p palette) string {
+	if p.reset == "" {
+		if label == "" {
+			return key
+		}
+		return key + " " + label
+	}
+	if label == "" {
+		return p.reset + p.bold + key + p.reset + p.dim
+	}
+	return p.reset + p.bold + key + p.reset + p.dim + " " + label
+}
+
+type tuiHelpItem struct {
+	key    string
+	desc   string
+	action keyKind
+}
+
+func buildTUIHelpItems(meta tuiFrameMeta, selectedLabel string) []tuiHelpItem {
+	switchDesc := "Switch to selected account"
+	if selectedLabel != "" {
+		switchDesc = "Switch to " + selectedLabel
+	}
+	items := []tuiHelpItem{
+		{key: "Enter", desc: switchDesc, action: keyEnter},
+	}
+	if meta.Persistent || meta.HasBest {
+		items = append(items, tuiHelpItem{key: "b", desc: "Switch to best account", action: keyBest})
+	}
+	items = append(items,
+		tuiHelpItem{key: "/", desc: "Filter accounts", action: keyFilter},
+		tuiHelpItem{key: "s", desc: "Cycle sort (default/headroom/reset)", action: keySort},
+	)
+	if meta.Persistent || meta.HasAlias {
+		items = append(items, tuiHelpItem{key: "a", desc: "Edit alias for selected account", action: keyAlias})
+	}
+	if meta.Persistent || meta.HasToggleDisabled {
+		items = append(items, tuiHelpItem{key: "d", desc: "Toggle disable on selected account", action: keyToggleDisabled})
+	}
+	items = append(items, tuiHelpItem{key: "r", desc: "Refresh live quotas", action: keyRefresh})
+	if meta.Persistent || meta.HasReload {
+		items = append(items, tuiHelpItem{key: "R", desc: "Reload idle/stalled panes", action: keyReload})
+	}
+	items = append(items, tuiHelpItem{key: "Tab", desc: "Next provider filter", action: keyTab})
+	return items
+}
+
+func buildCompactAccountRow(i int, s provider.Slot, selected bool, p palette, now time.Time, effectiveWidth int) string {
+	pointer := " "
+	nameStyle := p.dim
+	if s.Active && !s.Record.Disabled {
+		nameStyle = ""
+	}
+	if selected {
+		pointer = p.cyan + p.bold + "▸" + p.reset
+		if s.Record.Disabled {
+			nameStyle = p.dim + p.bold
+		} else {
+			nameStyle = p.bold
+		}
+	}
+	provClean := sanitizeSingleLine(s.Record.Provider)
+	provTag := RenderProviderTag(provClean, p)
+	if s.Record.Disabled && p.dim != "" {
+		provTag = p.dim + "[" + provClean + "]" + p.reset
+	}
+	prefix := fmt.Sprintf("%s %s%d.%s %s ", pointer, p.dim, i+1, p.reset, provTag)
+
+	activeTag := ""
+	if s.Active {
+		activeTag = " " + p.green + "●" + p.reset
+	}
+	if s.Record.Disabled {
+		activeTag += " " + p.dim + "[off]" + p.reset
+	} else if s.Record.Quarantined {
+		activeTag += " " + p.red + "[q]" + p.reset
+	}
+
+	qPal := p
+	if s.Record.Disabled && p.dim != "" {
+		qPal.green = p.dim
+		qPal.amber = p.dim
+		qPal.red = p.dim
+		qPal.cyan = p.dim
+		qPal.blue = p.dim
+		qPal.bold = p.dim
+	}
+	summaryPart := ""
+	if summary := RenderCompactSlotSummary(s.Quota, qPal, now); summary != "" {
+		summaryPart = " " + summary
+	}
+
+	cleanAlias := sanitizeSingleLine(s.Record.Alias)
+	name := sanitizeSingleLine(accountDisplayName(cleanAlias, sanitizeSingleLine(s.Record.Email), sanitizeSingleLine(s.Record.ID)))
+	availName := effectiveWidth - visibleWidth(prefix) - visibleWidth(activeTag) - visibleWidth(summaryPart)
+	if availName < 6 && summaryPart != "" {
+		summaryPart = ""
+		availName = effectiveWidth - visibleWidth(prefix) - visibleWidth(activeTag)
+	}
+	if availName < 4 && activeTag != "" {
+		activeTag = ""
+		availName = effectiveWidth - visibleWidth(prefix)
+	}
+	if availName > 0 && visibleWidth(name) > availName {
+		if cleanAlias != "" && visibleWidth(cleanAlias) <= availName {
+			name = cleanAlias
+		} else {
+			name = truncateDisplayWidth(name, availName)
+		}
+	}
+	return fmt.Sprintf("%s%s%s%s%s%s", prefix, nameStyle, name, p.reset, activeTag, summaryPart)
 }
 
 func renderTUIFrame(
@@ -575,266 +770,378 @@ func renderTUIFrameWithLayout(
 		if i == 0 {
 			sep = "  "
 		}
+		label := compactTabLabel(f, effectiveWidth)
 		var tabStr string
 		if i == filterIdx {
 			if p.reset != "" {
-				tabStr = fmt.Sprintf("%s %s %s", p.inverse+p.bold, f.label, p.reset)
+				tabStr = fmt.Sprintf("%s %s %s", p.inverse+p.bold, label, p.reset)
 			} else {
-				tabStr = "[" + f.label + "]"
+				tabStr = "[" + label + "]"
 			}
 		} else {
-			tabStr = fmt.Sprintf("%s %s %s", p.dim, f.label, p.reset)
+			tabStr = fmt.Sprintf("%s %s %s", p.dim, label, p.reset)
 		}
 		hb.writeHitToken(sep, tabStr, tuiHitTarget{kind: hitFilterTab, index: i})
 	}
-	acctWord := "accounts"
-	if len(visible) == 1 {
-		acctWord = "account"
+	if effectiveWidth < 48 {
+		hb.writeToken(" ", fmt.Sprintf("%s(%d)%s", p.dim, len(visible), p.reset))
+	} else {
+		acctWord := "accounts"
+		if len(visible) == 1 {
+			acctWord = "account"
+		}
+		hb.writeToken("  ", fmt.Sprintf("%s(%d %s)%s", p.dim, len(visible), acctWord, p.reset))
 	}
-	hb.writeToken("  ", fmt.Sprintf("%s(%d %s)%s", p.dim, len(visible), acctWord, p.reset))
 	sortStyle := p.dim
 	if meta.SortMode != tuiSortDefault {
 		sortStyle = p.cyan
 	}
 	hb.writeHitToken(" ", fmt.Sprintf("%s[sort:%s]%s", sortStyle, meta.SortMode.String(), p.reset), tuiHitTarget{kind: hitSortBadge})
+	cleanFilterQ := truncateDisplayWidth(sanitizeSingleLine(meta.FilterQuery), max(12, effectiveWidth-12))
 	if meta.FilterActive {
-		hb.writeHitToken(" ", fmt.Sprintf("%s[/%s_]%s", p.cyan+p.bold, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
-	} else if meta.FilterQuery != "" {
-		hb.writeHitToken(" ", fmt.Sprintf("%s[filter:%s]%s", p.cyan, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
+		hb.writeHitToken(" ", fmt.Sprintf("%s[/%s_]%s", p.cyan+p.bold, cleanFilterQ, p.reset), tuiHitTarget{kind: hitFilterPill})
+	} else if cleanFilterQ != "" {
+		hb.writeHitToken(" ", fmt.Sprintf("%s[filter:%s]%s", p.cyan, cleanFilterQ, p.reset), tuiHitTarget{kind: hitFilterPill})
 	}
 	headerLines := append(hb.lines(), rule)
 
-	var footerPrefixLines []string
-	footerPrefixLines = append(footerPrefixLines, rule)
+	// Build the entire footer into a relative layout (startRow=0) so clickable elements
+	// (the [Reload] pill on the sessions line plus footer action hints) all offset cleanly
+	// once bodyLines determine the final footer start row.
+	var footerLayout tuiLayout
+	footerLines := []string{rule}
 	if badge := FormatPaneBadge(meta.PaneSummary, p); badge != "" {
-		muxTag := ""
+		sb := newTUILineBuilder(physicalRows(footerLines, effectiveWidth), effectiveWidth, &footerLayout)
+		sb.write(fmt.Sprintf("%ssessions:%s ", p.dim, p.reset))
 		if meta.PaneSummary.MuxName != "" {
-			muxTag = fmt.Sprintf("%s[%s]%s ", p.dim, meta.PaneSummary.MuxName, p.reset)
+			sb.write(fmt.Sprintf("%s[%s]%s ", p.dim, meta.PaneSummary.MuxName, p.reset))
 		}
-		footerPrefixLines = append(footerPrefixLines, fmt.Sprintf("%ssessions:%s %s%s", p.dim, p.reset, muxTag, badge))
+		sb.write(badge)
+		if meta.HasReload && (meta.PaneSummary.Idle > 0 || meta.PaneSummary.Reloadable > 0 || meta.PaneSummary.CodexIdle > 0 || meta.PaneSummary.CodexReloadable > 0) {
+			sb.writeHitToken(" ", fmt.Sprintf("%s[Reload]%s", p.cyan+p.bold, p.reset), tuiHitTarget{kind: hitAction, action: keyReload})
+		}
+		footerLines = append(footerLines, sb.lines()...)
 	}
 	if meta.AliasPrompt != "" {
-		footerPrefixLines = append(footerPrefixLines, fmt.Sprintf("%s%s%s", p.cyan+p.bold, meta.AliasPrompt, p.reset))
-	} else if statusMsg != "" {
-		footerPrefixLines = append(footerPrefixLines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
+		cleanAlias := truncateDisplayWidth(sanitizeSingleLine(meta.AliasPrompt), effectiveWidth)
+		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", p.cyan+p.bold, cleanAlias, p.reset))
+	} else if cleanStatus := truncateDisplayWidth(sanitizeSingleLine(statusMsg), effectiveWidth); cleanStatus != "" {
+		statusColor := p.cyan
+		if isErrorStatusMsg(cleanStatus) {
+			statusColor = p.red
+		}
+		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", statusColor, cleanStatus, p.reset))
 	}
 
-	// Build footer hints into a relative layout (startRow=0) so we know total chromeRows now
-	// and can offset the hint hitboxes once bodyLines determine the final footer start row.
-	var footerHintLayout tuiLayout
-	fb := newTUILineBuilder(0, effectiveWidth, &footerHintLayout)
+	fb := newTUILineBuilder(physicalRows(footerLines, effectiveWidth), effectiveWidth, &footerLayout)
 	fb.write(p.dim)
+	writeAct := func(key, label string, action keyKind) {
+		fb.writeHitToken(" · ", styleFooterAction(key, label, p), tuiHitTarget{kind: hitAction, action: action})
+	}
+	writeArrows := func(leadingSep string) {
+		if leadingSep != "" {
+			if fb.col > 0 && fb.col+visibleWidth(leadingSep)+visibleWidth("[↑] [↓]") > fb.termWidth {
+				fb.newline()
+			} else if fb.col > 0 {
+				fb.write(leadingSep)
+			}
+		}
+		fb.writeHit(styleFooterAction("[↑]", "", p), tuiHitTarget{kind: hitAction, action: keyUp})
+		fb.write(" ")
+		fb.writeHit(styleFooterAction("[↓]", "", p), tuiHitTarget{kind: hitAction, action: keyDown})
+	}
 	switch {
+	case meta.HelpOpen:
+		fb.write("Tap an action or press its key")
+		fb.writeHitToken(" · ", styleFooterAction("Esc/?/q", "close", p), tuiHitTarget{kind: hitHelpClose})
 	case meta.AliasPrompt != "":
 		fb.write("Type alias (empty clears)")
-		fb.writeHitToken(" · ", "Enter save", tuiHitTarget{kind: hitAction, action: keyEnter})
-		fb.writeHitToken(" · ", "Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
-		fb.writeHitToken(" · ", "Esc cancel", tuiHitTarget{kind: hitAction, action: keyEsc})
+		writeAct("Enter", "save", keyEnter)
+		writeAct("Backspace", "edit", keyBackspace)
+		writeAct("Esc", "cancel", keyEsc)
 	case meta.FilterActive:
 		fb.write("Type to filter")
 		if effectiveWidth >= 66 {
 			fb.write(" (email/alias/provider/plan)")
 		}
-		if fb.col > 0 && fb.col+visibleWidth(" · ")+visibleWidth("↑/↓ move") > fb.termWidth {
-			fb.newline()
-		} else {
-			fb.write(" · ")
+		writeArrows(" · ")
+		writeAct("Enter", "select", keyEnter)
+		writeAct("Backspace", "edit", keyBackspace)
+		writeAct("Esc", "clear", keyEsc)
+	case effectiveWidth < 56:
+		writeArrows("")
+		writeAct("Enter", "switch", keyEnter)
+		if meta.Persistent || meta.HasBest {
+			writeAct("b", "best", keyBest)
 		}
-		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
-		fb.write("/")
-		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
-		fb.write(" move")
-		fb.writeHitToken(" · ", "Enter select", tuiHitTarget{kind: hitAction, action: keyEnter})
-		fb.writeHitToken(" · ", "Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
-		fb.writeHitToken(" · ", "Esc clear", tuiHitTarget{kind: hitAction, action: keyEsc})
-	case meta.Persistent:
-		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
-		fb.write("/")
-		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
-		fb.write(" move")
-		fb.writeHitToken(" · ", "Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
-		fb.writeHitToken(" · ", "b best", tuiHitTarget{kind: hitAction, action: keyBest})
-		fb.writeHitToken(" · ", "/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
-		fb.writeHitToken(" · ", "s sort", tuiHitTarget{kind: hitAction, action: keySort})
-		fb.writeHitToken(" · ", "a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
-		fb.writeHitToken(" · ", "d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
-		fb.writeHitToken(" · ", "r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
-		fb.writeHitToken(" · ", "R reload", tuiHitTarget{kind: hitAction, action: keyReload})
-		fb.writeHitToken(" · ", "Tab", tuiHitTarget{kind: hitAction, action: keyTab})
-		fb.writeHitToken(" · ", "q/Esc quit", tuiHitTarget{kind: hitAction, action: keyCancel})
+		writeAct("/", "filter", keyFilter)
+		writeAct("r", "refresh", keyRefresh)
+		writeAct("?", "more", keyHelp)
+		quitWord := "cancel"
+		if meta.Persistent {
+			quitWord = "quit"
+		}
+		writeAct("q", quitWord, keyCancel)
 	default:
-		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
-		fb.write("/")
-		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
-		fb.write(" move")
-		fb.writeHitToken(" · ", "Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
-		if meta.HasBest {
-			fb.writeHitToken(" · ", "b best", tuiHitTarget{kind: hitAction, action: keyBest})
+		writeArrows("")
+		writeAct("Enter", "switch", keyEnter)
+		if meta.Persistent || meta.HasBest {
+			writeAct("b", "best", keyBest)
 		}
-		fb.writeHitToken(" · ", "/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
-		fb.writeHitToken(" · ", "s sort", tuiHitTarget{kind: hitAction, action: keySort})
-		if meta.HasAlias {
-			fb.writeHitToken(" · ", "a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
+		writeAct("/", "filter", keyFilter)
+		writeAct("s", "sort", keySort)
+		if meta.Persistent || meta.HasAlias {
+			writeAct("a", "alias", keyAlias)
 		}
-		if meta.HasToggleDisabled {
-			fb.writeHitToken(" · ", "d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
+		if meta.Persistent || meta.HasToggleDisabled {
+			writeAct("d", "disable", keyToggleDisabled)
 		}
-		fb.writeHitToken(" · ", "r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
-		if meta.HasReload {
-			fb.writeHitToken(" · ", "R reload", tuiHitTarget{kind: hitAction, action: keyReload})
+		writeAct("r", "refresh", keyRefresh)
+		if meta.Persistent || meta.HasReload {
+			writeAct("R", "reload", keyReload)
 		}
-		fb.writeHitToken(" · ", "Tab", tuiHitTarget{kind: hitAction, action: keyTab})
-		fb.writeToken(" · ", "1-9")
-		fb.writeHitToken(" · ", "q/Esc cancel", tuiHitTarget{kind: hitAction, action: keyCancel})
+		writeAct("Tab", "", keyTab)
+		if !meta.Persistent && effectiveWidth >= 66 {
+			fb.writeToken(" · ", "1-9")
+		}
+		writeAct("?", "help", keyHelp)
+		quitWord := "cancel"
+		if meta.Persistent {
+			quitWord = "quit"
+		}
+		writeAct("q/Esc", quitWord, keyCancel)
 	}
 	fb.write(p.reset)
-	footerLines := append(append([]string(nil), footerPrefixLines...), fb.lines()...)
-
-	// Build each account block so we can window cleanly around cursor when terminal height is tight.
-	narrow := effectiveWidth < 66
-	blocks := make([][]string, len(visible))
-	for i, s := range visible {
-		selected := i == cursor
-		pointer := " "
-		nameStyle := p.dim
-		if s.Active && !s.Record.Disabled {
-			nameStyle = ""
-		}
-		if selected {
-			pointer = p.cyan + p.bold + "▸" + p.reset
-			if s.Record.Disabled {
-				nameStyle = p.dim + p.bold
-			} else {
-				nameStyle = p.bold
-			}
-		}
-		provTag := RenderProviderTag(s.Record.Provider, p)
-		if s.Record.Disabled && p.dim != "" {
-			provTag = p.dim + "[" + s.Record.Provider + "]" + p.reset
-		}
-		provPad := ""
-		provGap := "  "
-		if effectiveWidth < 58 {
-			provGap = " "
-		} else if len(s.Record.Provider) < 6 {
-			provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
-		}
-		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
-		planBadge := RenderPlanBadge(s.Record.Plan, s.Record.AuthMethod, p)
-
-		var badges []string
-		if planBadge != "" {
-			badges = append(badges, planBadge)
-		}
-		if s.Record.Priority > 0 {
-			badges = append(badges, fmt.Sprintf("%s[p%d]%s", p.cyan, s.Record.Priority, p.reset))
-		}
-		if s.Active {
-			badges = append(badges, p.green+"● active"+p.reset)
-		}
-		if s.Record.Quarantined {
-			badges = append(badges, p.red+"[quarantined]"+p.reset)
-		}
-		if s.Record.Disabled {
-			badges = append(badges, p.dim+"[disabled]"+p.reset)
-		}
-		prefix := fmt.Sprintf("%s %s%d.%s %s%s%s",
-			pointer,
-			p.dim, i+1, p.reset,
-			provTag, provPad, provGap,
-		)
-		badgeSuffix := ""
-		if len(badges) > 0 {
-			badgeSuffix = " " + strings.Join(badges, " ")
-		}
-		if narrow {
-			availName := effectiveWidth - visibleWidth(prefix) - visibleWidth(badgeSuffix)
-			if availName >= 8 && visibleWidth(name) > availName {
-				if s.Record.Alias != "" && visibleWidth(s.Record.Alias) <= availName {
-					name = s.Record.Alias
-				} else {
-					name = truncateDisplayWidth(name, availName)
-				}
-			}
-		}
-		row := fmt.Sprintf("%s%s%s%s%s", prefix, nameStyle, name, p.reset, badgeSuffix)
-		blk := make([]string, 0, 5)
-		blk = append(blk, row)
-		qPal := p
-		if s.Record.Disabled && p.dim != "" {
-			qPal.green = p.dim
-			qPal.amber = p.dim
-			qPal.red = p.dim
-			qPal.cyan = p.dim
-			qPal.blue = p.dim
-			qPal.bold = p.dim
-		}
-		blk = append(blk, RenderQuotaLinesForWidth(s.Record.Provider, s.Quota, qPal, now, "     ", effectiveWidth)...)
-		blocks[i] = blk
-	}
+	footerLines = append(footerLines, fb.lines()...)
 
 	curRow := 1 + physicalRows(headerLines, effectiveWidth)
+	chromeRows := physicalRows(headerLines, effectiveWidth) + physicalRows(footerLines, effectiveWidth)
 	var bodyLines []string
-	if len(blocks) == 0 {
-		var emptyLine string
-		if meta.FilterQuery != "" {
-			emptyLine = fmt.Sprintf("  %sNo accounts matching %q (press Esc to clear filter)%s", p.dim, meta.FilterQuery, p.reset)
-		} else {
-			emptyLine = fmt.Sprintf("  %sNo accounts for %s (press Tab to switch filter)%s", p.dim, filters[filterIdx].label, p.reset)
+
+	if meta.HelpOpen {
+		hbMenu := newTUILineBuilder(curRow, effectiveWidth, &layout)
+		hbMenu.write(fmt.Sprintf("  %sActions & Shortcuts%s", p.bold+p.cyan, p.reset))
+		hbMenu.writeHitToken("  ", fmt.Sprintf("%s[Close]%s", p.dim, p.reset), tuiHitTarget{kind: hitHelpClose})
+		titleLines := hbMenu.lines()
+		bodyLines = append(bodyLines, titleLines...)
+		curRow += physicalRows(titleLines, effectiveWidth)
+
+		selectedLabel := ""
+		if len(visible) > 0 && cursor >= 0 && cursor < len(visible) {
+			sel := visible[cursor]
+			selName := sanitizeSingleLine(sel.Record.Alias)
+			if selName == "" {
+				selName = sanitizeSingleLine(sel.Record.Email)
+			}
+			if selName == "" {
+				selName = sanitizeSingleLine(sel.Record.ID)
+			}
+			selectedLabel = sanitizeSingleLine(sel.Record.Provider) + "/" + selName
 		}
-		bodyLines = append(bodyLines, emptyLine)
-		curRow += physicalRows([]string{emptyLine}, effectiveWidth)
-	} else {
-		startIdx, endIdx := 0, len(blocks)
+		items := buildTUIHelpItems(meta, selectedLabel)
+		maxItems := len(items)
 		if termHeight > 0 {
-			chromeRows := physicalRows(headerLines, effectiveWidth) + physicalRows(footerLines, effectiveWidth)
-			budget := termHeight - chromeRows
-			if budget < 4 {
-				budget = 4
+			avail := termHeight - chromeRows - physicalRows(titleLines, effectiveWidth)
+			if avail < 1 {
+				avail = 1
 			}
-			totalBodyRows := 0
-			for i, b := range blocks {
-				totalBodyRows += physicalRows(b, effectiveWidth)
-				if i < len(blocks)-1 {
-					totalBodyRows++
+			if maxItems > avail {
+				maxItems = avail
+			}
+		}
+		for i := 0; i < maxItems; i++ {
+			it := items[i]
+			descW := effectiveWidth - 9
+			if descW < 8 {
+				descW = 8
+			}
+			line := fmt.Sprintf("  %s%-6s%s %s", p.bold+p.cyan, it.key, p.reset, truncateDisplayWidth(it.desc, descW))
+			rows := physicalRows([]string{line}, effectiveWidth)
+			layout.addRowRange(curRow, rows, effectiveWidth, tuiHitTarget{kind: hitHelpAction, action: it.action})
+			bodyLines = append(bodyLines, line)
+			curRow += rows
+		}
+		if termHeight <= 0 || (curRow-1)+1+physicalRows(footerLines, effectiveWidth) <= termHeight {
+			navText := truncateDisplayWidth("Nav: ↑/↓ j/k · PgUp/PgDn · Home/End g/G · 1-9", max(8, effectiveWidth-2))
+			navLine := fmt.Sprintf("  %s%s%s", p.dim, navText, p.reset)
+			bodyLines = append(bodyLines, navLine)
+			curRow += physicalRows([]string{navLine}, effectiveWidth)
+		}
+	} else if len(visible) == 0 {
+		eb := newTUILineBuilder(curRow, effectiveWidth, &layout)
+		if meta.FilterQuery != "" {
+			eb.write(fmt.Sprintf("  %sNo accounts matching %q%s", p.dim, sanitizeSingleLine(meta.FilterQuery), p.reset))
+			eb.writeHitToken("  ", fmt.Sprintf("%s[Clear filter]%s", p.cyan+p.bold, p.reset), tuiHitTarget{kind: hitClearFilter})
+		} else {
+			eb.write(fmt.Sprintf("  %sNo accounts for %s%s", p.dim, filters[filterIdx].label, p.reset))
+			eb.writeHitToken("  ", fmt.Sprintf("%s[Show All]%s", p.cyan+p.bold, p.reset), tuiHitTarget{kind: hitShowAll})
+		}
+		emptyLines := eb.lines()
+		bodyLines = append(bodyLines, emptyLines...)
+		curRow += physicalRows(emptyLines, effectiveWidth)
+	} else {
+		// Build expanded blocks for each visible slot.
+		narrow := effectiveWidth < 66
+		blocks := make([][]string, len(visible))
+		for i, s := range visible {
+			selected := i == cursor
+			pointer := " "
+			nameStyle := p.dim
+			if s.Active && !s.Record.Disabled {
+				nameStyle = ""
+			}
+			if selected {
+				pointer = p.cyan + p.bold + "▸" + p.reset
+				if s.Record.Disabled {
+					nameStyle = p.dim + p.bold
+				} else {
+					nameStyle = p.bold
 				}
 			}
-			if totalBodyRows > budget {
-				// Window around cursor, reserving up to 2 rows for top/bottom scroll hints.
-				winBudget := budget - 2
-				if winBudget < 2 {
-					winBudget = budget
+			provClean := sanitizeSingleLine(s.Record.Provider)
+			provTag := RenderProviderTag(provClean, p)
+			if s.Record.Disabled && p.dim != "" {
+				provTag = p.dim + "[" + provClean + "]" + p.reset
+			}
+			provPad := ""
+			provGap := "  "
+			if effectiveWidth < 58 {
+				provGap = " "
+			} else if len(provClean) < 6 {
+				provPad = strings.Repeat(" ", 6-len(provClean))
+			}
+			cleanAlias := sanitizeSingleLine(s.Record.Alias)
+			name := sanitizeSingleLine(accountDisplayName(cleanAlias, sanitizeSingleLine(s.Record.Email), sanitizeSingleLine(s.Record.ID)))
+			planBadge := RenderPlanBadge(sanitizeSingleLine(s.Record.Plan), sanitizeSingleLine(s.Record.AuthMethod), p)
+
+			var badges []string
+			if planBadge != "" {
+				badges = append(badges, planBadge)
+			}
+			if s.Record.Priority > 0 {
+				badges = append(badges, fmt.Sprintf("%s[p%d]%s", p.cyan, s.Record.Priority, p.reset))
+			}
+			if s.Active {
+				badges = append(badges, p.green+"● active"+p.reset)
+			}
+			if s.Record.Quarantined {
+				badges = append(badges, p.red+"[quarantined]"+p.reset)
+			}
+			if s.Record.Disabled {
+				badges = append(badges, p.dim+"[disabled]"+p.reset)
+			}
+			prefix := fmt.Sprintf("%s %s%d.%s %s%s%s",
+				pointer,
+				p.dim, i+1, p.reset,
+				provTag, provPad, provGap,
+			)
+			badgeSuffix := ""
+			if len(badges) > 0 {
+				badgeSuffix = " " + strings.Join(badges, " ")
+			}
+			if narrow {
+				availName := effectiveWidth - visibleWidth(prefix) - visibleWidth(badgeSuffix)
+				if availName >= 8 && visibleWidth(name) > availName {
+					if cleanAlias != "" && visibleWidth(cleanAlias) <= availName {
+						name = cleanAlias
+					} else {
+						name = truncateDisplayWidth(name, availName)
+					}
 				}
-				cur := cursor
-				if cur < 0 || cur >= len(blocks) {
-					cur = 0
+			}
+			row := fmt.Sprintf("%s%s%s%s%s", prefix, nameStyle, name, p.reset, badgeSuffix)
+			blk := make([]string, 0, 5)
+			blk = append(blk, row)
+			qPal := p
+			if s.Record.Disabled && p.dim != "" {
+				qPal.green = p.dim
+				qPal.amber = p.dim
+				qPal.red = p.dim
+				qPal.cyan = p.dim
+				qPal.blue = p.dim
+				qPal.bold = p.dim
+			}
+			blk = append(blk, RenderQuotaLinesForWidth(s.Record.Provider, s.Quota, qPal, now, "     ", effectiveWidth)...)
+			blocks[i] = blk
+		}
+
+		startIdx, endIdx := 0, len(blocks)
+		compactMode := false
+		if termHeight > 0 {
+			rawBudget := termHeight - chromeRows
+			cur := cursor
+			if cur < 0 || cur >= len(blocks) {
+				cur = 0
+			}
+			windowRows := func(blks [][]string, compact bool, a, b int) int {
+				r := 0
+				for k := a; k < b; k++ {
+					r += physicalRows(blks[k], effectiveWidth)
 				}
-				startIdx, endIdx = cur, cur+1
-				used := physicalRows(blocks[cur], effectiveWidth)
+				if !compact && b-a > 1 {
+					r += (b - a - 1)
+				}
+				if a > 0 {
+					r += physicalRows([]string{fmt.Sprintf("  ↑ %d more above", a)}, effectiveWidth)
+				}
+				if b < len(blks) {
+					r += physicalRows([]string{fmt.Sprintf("  ↓ %d more below", len(blks)-b)}, effectiveWidth)
+				}
+				return r
+			}
+			if windowRows(blocks, false, 0, len(blocks)) > rawBudget {
+				// Measure how many expanded blocks fit around cursor with exact scroll-hint budgeting.
+				fitS, fitE := cur, cur+1
 				for {
-					expanded := false
-					if endIdx < len(blocks) {
-						cost := physicalRows(blocks[endIdx], effectiveWidth) + 1
-						if used+cost <= winBudget {
-							used += cost
-							endIdx++
-							expanded = true
-						}
+					grown := false
+					if fitE < len(blocks) && windowRows(blocks, false, fitS, fitE+1) <= rawBudget {
+						fitE++
+						grown = true
 					}
-					if startIdx > 0 {
-						cost := physicalRows(blocks[startIdx-1], effectiveWidth) + 1
-						if used+cost <= winBudget {
-							used += cost
-							startIdx--
-							expanded = true
-						}
+					if fitS > 0 && windowRows(blocks, false, fitS-1, fitE) <= rawBudget {
+						fitS--
+						grown = true
 					}
-					if !expanded {
+					if !grown {
 						break
 					}
 				}
+				// On short screens where fewer than 3 expanded accounts fit, collapse non-selected
+				// accounts to crisp 1-line compact rows so more accounts remain visible and tappable.
+				if (len(blocks) > 1 && fitE-fitS < 3) || windowRows(blocks, true, cur, cur+1) > rawBudget {
+					compactMode = true
+					for i := range blocks {
+						if i != cur {
+							blocks[i] = []string{buildCompactAccountRow(i, visible[i], false, p, now, effectiveWidth)}
+						}
+					}
+					if windowRows(blocks, true, cur, cur+1) > rawBudget {
+						blocks[cur] = []string{buildCompactAccountRow(cur, visible[cur], true, p, now, effectiveWidth)}
+					}
+				}
+				if windowRows(blocks, compactMode, 0, len(blocks)) <= rawBudget {
+					startIdx, endIdx = 0, len(blocks)
+				} else {
+					startIdx, endIdx = cur, cur+1
+					for {
+						expanded := false
+						if endIdx < len(blocks) && windowRows(blocks, compactMode, startIdx, endIdx+1) <= rawBudget {
+							endIdx++
+							expanded = true
+						}
+						if startIdx > 0 && windowRows(blocks, compactMode, startIdx-1, endIdx) <= rawBudget {
+							startIdx--
+							expanded = true
+						}
+						if !expanded {
+							break
+						}
+					}
+				}
 			}
 		}
+		layout.visibleAccounts = endIdx - startIdx
+
 		if startIdx > 0 {
 			upLine := fmt.Sprintf("  %s↑ %d more above%s", p.dim, startIdx, p.reset)
 			upRows := physicalRows([]string{upLine}, effectiveWidth)
@@ -847,7 +1154,7 @@ func renderTUIFrameWithLayout(
 			layout.addRowRange(curRow, blkRows, effectiveWidth, tuiHitTarget{kind: hitAccount, index: i})
 			bodyLines = append(bodyLines, blocks[i]...)
 			curRow += blkRows
-			if i < endIdx-1 {
+			if !compactMode && i < endIdx-1 {
 				bodyLines = append(bodyLines, "")
 				curRow++
 			}
@@ -873,9 +1180,8 @@ func renderTUIFrameWithLayout(
 		}
 	}
 
-	hintStartRow := curRow + physicalRows(footerPrefixLines, effectiveWidth)
-	for _, b := range footerHintLayout.hitboxes {
-		b.row += hintStartRow
+	for _, b := range footerLayout.hitboxes {
+		b.row += curRow
 		layout.hitboxes = append(layout.hitboxes, b)
 	}
 
@@ -948,6 +1254,8 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		return PickAccount(in, out, opts.Title, initial, opts.UseColor, nowFn().UTC())
 	}
 
+	restoreOutputVT := enableOutputVT(out)
+
 	enterSeq, exitSeq := tuiEnterSeq, tuiExitSeq
 	if !tuiMouseEnabled() {
 		enterSeq, exitSeq = tuiEnterAltScreenSeq, tuiExitAltScreenSeq
@@ -957,6 +1265,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	restoreTerm := func() {
 		restoreOnce.Do(func() {
 			_, _ = fmt.Fprint(out, exitSeq)
+			restoreOutputVT()
 			restoreRaw()
 		})
 	}
@@ -1004,13 +1313,21 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	pal := makePalette(opts.UseColor)
 	var (
-		drawMu      sync.Mutex
-		closed      bool
-		paneSummary PaneSummary
-		lastLayout  tuiLayout
-		lastTermW   int
-		lastTermH   int
+		drawMu            sync.Mutex
+		closed            bool
+		paneSummary       PaneSummary
+		lastLayout        tuiLayout
+		lastTermW         int
+		lastTermH         int
+		lastRenderedFrame string
+		pressedTarget     *tuiHitTarget
 	)
+	type bestResolveResult struct {
+		slot   provider.Slot
+		reason string
+		err    error
+	}
+	bestResCh := make(chan bestResolveResult, 1)
 
 	syncCursorLocked := func(selectedProv, selectedID string) {
 		vis := visibleTUISlots(slots, filters[filterIdx].key, filterQuery, sortMode)
@@ -1033,10 +1350,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		if closed {
 			return
 		}
-		var sb strings.Builder
-		sb.WriteString("\x1b[H\x1b[J")
 		tw, th := terminalSize(out, in)
-		lastTermW, lastTermH = tw, th
 		aliasPrompt := ""
 		if inputMode == tuiModeAlias {
 			targetLabel := accountDisplayName(aliasTarget.Record.Alias, aliasTarget.Record.Email, aliasTarget.Record.ID)
@@ -1054,11 +1368,16 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			FilterActive:      inputMode == tuiModeFilter,
 			SortMode:          sortMode,
 			AliasPrompt:       aliasPrompt,
+			HelpOpen:          inputMode == tuiModeHelp,
 		}
 		frame, _, layout := renderTUIFrameWithLayout(slots, filters, filterIdx, cursor, msg, meta, pal, nowFn().UTC(), tw, th)
+		if frame == lastRenderedFrame && tw == lastTermW && th == lastTermH {
+			return
+		}
+		lastRenderedFrame = frame
+		lastTermW, lastTermH = tw, th
 		lastLayout = layout
-		sb.WriteString(frame)
-		_, _ = io.WriteString(out, sb.String())
+		_, _ = io.WriteString(out, formatFlickerFreeFrame(frame, tw, th))
 	}
 	clearAndCloseLocked := func() {
 		if closed {
@@ -1187,8 +1506,22 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		}()
 	}
 
+	var (
+		readerWG        sync.WaitGroup
+		waitStdinReader = supportsPollInput(in)
+	)
+	clearIdleStatusLocked := func() {
+		if !actionBusy {
+			statusMsg = ""
+		}
+	}
+
 	defer func() {
 		bgCancel()
+		if waitStdinReader {
+			readerWG.Wait()
+		}
+		restoreTerm()
 		bgWG.Wait()
 	}()
 
@@ -1219,6 +1552,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					return
 				}
 				if tw != lastTermW || th != lastTermH {
+					pressedTarget = nil
 					drawLocked(statusMsg)
 				}
 				drawMu.Unlock()
@@ -1289,13 +1623,20 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	}
 	inputCh := make(chan inputChunk, 1)
 	readNext := make(chan struct{}, 1)
+	readerWG.Add(1)
 	go func() {
+		defer readerWG.Done()
 		buf := make([]byte, 256)
 		for {
 			select {
 			case <-readNext:
 			case <-bgCtx.Done():
 				return
+			}
+			if waitStdinReader {
+				if ready, ok := waitInputReadable(bgCtx, in); ok && !ready {
+					return
+				}
 			}
 			n, readErr := in.Read(buf)
 			var cp []byte
@@ -1339,34 +1680,116 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	// standard key switch, and handled == true means the mouse event was already applied
 	// or intentionally ignored.
 	handleMouseLocked := func(mev mouseEvent, vis []provider.Slot) (keyKind, bool) {
+		tw, th := terminalSize(out, in)
+		if (tw > 0 && tw != lastTermW) || (th > 0 && th != lastTermH) {
+			pressedTarget = nil
+			drawLocked(statusMsg)
+			return keyNone, true
+		}
+
 		if inputMode == tuiModeAlias {
-			if mev.action != mousePress || mev.button != 0 {
+			switch mev.action {
+			case mousePress:
+				if mev.button != 0 {
+					pressedTarget = nil
+					return keyNone, true
+				}
+				target, ok := lastLayout.hitTest(mev.col, mev.row)
+				if ok && target.kind == hitAction {
+					t := target
+					pressedTarget = &t
+				} else {
+					pressedTarget = nil
+				}
+				return keyNone, true
+			case mouseRelease:
+				if (mev.button != 0 && mev.button != 3) || pressedTarget == nil {
+					return keyNone, true
+				}
+				prev := *pressedTarget
+				pressedTarget = nil
+				target, ok := lastLayout.hitTest(mev.col, mev.row)
+				if ok && target == prev && target.kind == hitAction {
+					return target.action, false
+				}
+				return keyNone, true
+			default:
 				return keyNone, true
 			}
-			target, ok := lastLayout.hitTest(mev.col, mev.row)
-			if ok && target.kind == hitAction {
-				return target.action, false
+		}
+
+		if inputMode == tuiModeHelp {
+			switch mev.action {
+			case mousePress:
+				if mev.button != 0 {
+					pressedTarget = nil
+					return keyNone, true
+				}
+				target, ok := lastLayout.hitTest(mev.col, mev.row)
+				if ok && isReleaseActivatedTarget(target.kind) {
+					t := target
+					pressedTarget = &t
+				} else {
+					pressedTarget = nil
+				}
+				return keyNone, true
+			case mouseRelease:
+				if (mev.button != 0 && mev.button != 3) || pressedTarget == nil {
+					return keyNone, true
+				}
+				prev := *pressedTarget
+				pressedTarget = nil
+				target, ok := lastLayout.hitTest(mev.col, mev.row)
+				if !ok || target != prev {
+					return keyNone, true
+				}
+				switch target.kind {
+				case hitHelpClose:
+					return keyHelp, false
+				case hitHelpAction, hitAction:
+					return target.action, false
+				default:
+					return keyNone, true
+				}
+			default:
+				return keyNone, true
 			}
-			return keyNone, true
 		}
 
 		switch mev.action {
 		case mouseWheelUp:
+			pressedTarget = nil
 			if len(vis) > 0 && cursor > 0 {
 				cursor--
-				statusMsg = ""
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
 			}
 			return keyNone, true
 		case mouseWheelDown:
+			pressedTarget = nil
 			if len(vis) > 0 && cursor < len(vis)-1 {
 				cursor++
-				statusMsg = ""
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
+			}
+			return keyNone, true
+		case mouseRelease:
+			if (mev.button != 0 && mev.button != 3) || pressedTarget == nil {
+				return keyNone, true
+			}
+			prev := *pressedTarget
+			pressedTarget = nil
+			target, ok := lastLayout.hitTest(mev.col, mev.row)
+			if !ok || target != prev {
+				return keyNone, true
+			}
+			if target.kind == hitAction {
+				return target.action, false
 			}
 			return keyNone, true
 		case mousePress:
 			if mev.button != 0 {
+				pressedTarget = nil
 				return keyNone, true
 			}
 		default:
@@ -1375,8 +1798,15 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 		target, ok := lastLayout.hitTest(mev.col, mev.row)
 		if !ok {
+			pressedTarget = nil
 			return keyNone, true
 		}
+		if isReleaseActivatedTarget(target.kind) {
+			t := target
+			pressedTarget = &t
+			return keyNone, true
+		}
+		pressedTarget = nil
 		switch target.kind {
 		case hitFilterTab:
 			if target.index >= 0 && target.index < len(filters) && target.index != filterIdx {
@@ -1399,15 +1829,28 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				drawLocked(statusMsg)
 			}
 			return keyNone, true
+		case hitClearFilter:
+			filterQuery = ""
+			if inputMode == tuiModeFilter {
+				inputMode = tuiModeNormal
+			}
+			cursor = 0
+			statusMsg = ""
+			drawLocked(statusMsg)
+			return keyNone, true
+		case hitShowAll:
+			filterIdx = 0
+			cursor = 0
+			statusMsg = ""
+			drawLocked(statusMsg)
+			return keyNone, true
 		case hitAccount, hitScrollUp, hitScrollDown:
 			if target.index >= 0 && target.index < len(vis) {
 				cursor = target.index
-				statusMsg = ""
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
 			}
 			return keyNone, true
-		case hitAction:
-			return target.action, false
 		default:
 			return keyNone, true
 		}
@@ -1441,6 +1884,36 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					continue
 				}
 				ev = keyEvent{kind: mapped}
+			} else {
+				pressedTarget = nil
+			}
+
+			if inputMode == tuiModeHelp {
+				switch ev.kind {
+				case keyCancel:
+					if ev.ch == 0x03 {
+						clearAndCloseLocked()
+						drawMu.Unlock()
+						return provider.Slot{}, true, ErrSelectionCancelled
+					}
+					inputMode = tuiModeNormal
+					statusMsg = ""
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+					continue
+				case keyEsc, keyHelp:
+					inputMode = tuiModeNormal
+					statusMsg = ""
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+					continue
+				case keyEnter, keyBest, keyFilter, keySort, keyAlias, keyToggleDisabled, keyRefresh, keyReload, keyTab, keyShiftTab:
+					inputMode = tuiModeNormal
+					// Fall through to execute the chosen action immediately.
+				default:
+					drawMu.Unlock()
+					continue
+				}
 			}
 
 			if inputMode == tuiModeAlias {
@@ -1537,6 +2010,42 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					}
 					drawLocked(statusMsg)
 					drawMu.Unlock()
+				case keyPageUp:
+					if len(visible) > 0 {
+						step := lastLayout.visibleAccounts
+						if step < 1 {
+							step = 1
+						}
+						cursor -= step
+						if cursor < 0 {
+							cursor = 0
+						}
+					}
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+				case keyPageDown:
+					if len(visible) > 0 {
+						step := lastLayout.visibleAccounts
+						if step < 1 {
+							step = 1
+						}
+						cursor += step
+						if cursor >= len(visible) {
+							cursor = len(visible) - 1
+						}
+					}
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+				case keyHome:
+					cursor = 0
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+				case keyEnd:
+					if len(visible) > 0 {
+						cursor = len(visible) - 1
+					}
+					drawLocked(statusMsg)
+					drawMu.Unlock()
 				case keyTab:
 					filterIdx = (filterIdx + 1) % len(filters)
 					cursor = 0
@@ -1624,36 +2133,81 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					})
 				}
 				drawMu.Unlock()
+			case keyHelp:
+				inputMode = tuiModeHelp
+				statusMsg = ""
+				drawLocked(statusMsg)
+				drawMu.Unlock()
 			case keyUp:
 				if len(visible) > 0 {
 					cursor = (cursor - 1 + len(visible)) % len(visible)
 				}
-				statusMsg = ""
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyDown:
 				if len(visible) > 0 {
 					cursor = (cursor + 1) % len(visible)
 				}
-				statusMsg = ""
+				clearIdleStatusLocked()
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			case keyPageUp:
+				if len(visible) > 0 {
+					step := lastLayout.visibleAccounts
+					if step < 1 {
+						step = 1
+					}
+					cursor -= step
+					if cursor < 0 {
+						cursor = 0
+					}
+				}
+				clearIdleStatusLocked()
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			case keyPageDown:
+				if len(visible) > 0 {
+					step := lastLayout.visibleAccounts
+					if step < 1 {
+						step = 1
+					}
+					cursor += step
+					if cursor >= len(visible) {
+						cursor = len(visible) - 1
+					}
+				}
+				clearIdleStatusLocked()
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			case keyHome:
+				cursor = 0
+				clearIdleStatusLocked()
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			case keyEnd:
+				if len(visible) > 0 {
+					cursor = len(visible) - 1
+				}
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyTab:
 				filterIdx = (filterIdx + 1) % len(filters)
 				cursor = 0
-				statusMsg = ""
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyShiftTab:
 				filterIdx = (filterIdx - 1 + len(filters)) % len(filters)
 				cursor = 0
-				statusMsg = ""
+				clearIdleStatusLocked()
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyJump:
 				if ev.num >= 1 && ev.num <= len(visible) {
 					cursor = ev.num - 1
-					statusMsg = ""
+					clearIdleStatusLocked()
 				}
 				drawLocked(statusMsg)
 				drawMu.Unlock()
@@ -1687,28 +2241,25 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					})
 					drawMu.Unlock()
 				} else if !opts.Persistent && opts.ResolveBest != nil {
+					if actionBusy {
+						drawMu.Unlock()
+						continue
+					}
+					actionBusy = true
 					slotsCopy := append([]provider.Slot(nil), slots...)
 					prov := targetProv
+					statusMsg = "Selecting best " + prov + " account..."
+					drawLocked(statusMsg)
+					bgWG.Add(1)
+					go func() {
+						defer bgWG.Done()
+						bestSlot, reasonMsg, berr := opts.ResolveBest(bgCtx, prov, slotsCopy)
+						select {
+						case bestResCh <- bestResolveResult{slot: bestSlot, reason: reasonMsg, err: berr}:
+						case <-bgCtx.Done():
+						}
+					}()
 					drawMu.Unlock()
-					bestSlot, reasonMsg, berr := opts.ResolveBest(bgCtx, prov, slotsCopy)
-					drawMu.Lock()
-					if closed {
-						drawMu.Unlock()
-						return provider.Slot{}, true, ErrSelectionCancelled
-					}
-					if berr != nil {
-						statusMsg = "Best failed: " + ScrubError(berr)
-						drawLocked(statusMsg)
-						drawMu.Unlock()
-					} else if bestSlot.Record.ID == "" {
-						statusMsg = reasonMsg
-						drawLocked(statusMsg)
-						drawMu.Unlock()
-					} else {
-						clearAndCloseLocked()
-						drawMu.Unlock()
-						return bestSlot, true, nil
-					}
 				} else {
 					drawMu.Unlock()
 				}
@@ -1759,10 +2310,32 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			clearAndCloseLocked()
 			drawMu.Unlock()
 			return provider.Slot{}, ErrSelectionCancelled
+		case res := <-bestResCh:
+			drawMu.Lock()
+			actionBusy = false
+			if closed {
+				drawMu.Unlock()
+				return provider.Slot{}, ErrSelectionCancelled
+			}
+			if res.err != nil {
+				statusMsg = "Best failed: " + ScrubError(res.err)
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			} else if res.slot.Record.ID == "" {
+				statusMsg = res.reason
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			} else {
+				clearAndCloseLocked()
+				drawMu.Unlock()
+				return res.slot, nil
+			}
 		case <-resizeCh:
 			func() {
 				drawMu.Lock()
 				defer drawMu.Unlock()
+				pressedTarget = nil
+				lastRenderedFrame = ""
 				drawLocked(statusMsg)
 			}()
 		case <-escTimerCh:

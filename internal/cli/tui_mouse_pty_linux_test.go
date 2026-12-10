@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"os"
@@ -101,13 +102,13 @@ func TestWatchMobileNarrowPTYMouseTapAndCleanupOnLinuxPTY(t *testing.T) {
 		return l
 	}
 
-	// 1) Tap Antigravity tab (index 2) on wrapped 44-col mobile header.
+	// 1) Tap Antigravity ("Agy") tab (index 2) on 44-col mobile header.
 	l := layoutAt(0, 0, tuiSortDefault, "")
 	col, row := firstHitCoords(t, l, tuiHitTarget{kind: hitFilterTab, index: 2})
 	if _, err := master.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...)); err != nil {
 		t.Fatal(err)
 	}
-	waitForOutput(t, &out, "(2 accounts)", 2*time.Second)
+	waitForOutput(t, &out, "(2)", 2*time.Second)
 
 	// 2) Tap [sort:default] badge (wrapped onto row 2 at 44 cols) -> headroom.
 	l = layoutAt(2, 0, tuiSortDefault, "")
@@ -164,8 +165,8 @@ func TestWatchMobileNarrowPTYMouseTapAndCleanupOnLinuxPTY(t *testing.T) {
 
 func TestWatchResizeFillsViewportAndUpdatesHitboxesOnLinuxPTY(t *testing.T) {
 	master, slave := openLinuxPTY(t)
-	// Start small (simulating mobile screen with soft keyboard open: 50x14).
-	setLinuxPTYSize(t, slave, 50, 14)
+	// Start very short (simulating mobile screen with tall soft keyboard open: 50x9).
+	setLinuxPTYSize(t, slave, 50, 9)
 	before := getTermios(t, slave)
 	before.Lflag |= syscall.ECHO | syscall.ICANON
 	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
@@ -226,7 +227,7 @@ func TestWatchResizeFillsViewportAndUpdatesHitboxesOnLinuxPTY(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		raw := out.String()
-		if idx := strings.LastIndex(raw, "\x1b[H\x1b[J"); idx >= 0 {
+		if idx := strings.LastIndex(raw, tuiSyncBegin); idx >= 0 {
 			lastFrame := stripANSI(raw[idx:])
 			if strings.Contains(lastFrame, "4.") && !strings.Contains(lastFrame, "more below") {
 				break
@@ -235,7 +236,7 @@ func TestWatchResizeFillsViewportAndUpdatesHitboxesOnLinuxPTY(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	raw := out.String()
-	lastIdx := strings.LastIndex(raw, "\x1b[H\x1b[J")
+	lastIdx := strings.LastIndex(raw, tuiSyncBegin)
 	if lastIdx < 0 || !strings.Contains(stripANSI(raw[lastIdx:]), "4.") || strings.Contains(stripANSI(raw[lastIdx:]), "more below") {
 		t.Fatalf("expected auto-resize redraw to show all 4 accounts without scroll hint; last frame:\n%s", stripANSI(raw[max(0, lastIdx):]))
 	}
@@ -264,4 +265,152 @@ func TestWatchResizeFillsViewportAndUpdatesHitboxesOnLinuxPTY(t *testing.T) {
 		t.Fatal("watch timed out waiting for post-resize bottom-pinned quit tap")
 	}
 	assertTTYRestored(t, slave)
+}
+
+func TestPickerMouseExitDoesNotLeakLateReleaseOnLinuxPTY(t *testing.T) {
+	master, slave := openLinuxPTY(t)
+	setLinuxPTYSize(t, slave, 60, 26)
+	before := getTermios(t, slave)
+	before.Lflag |= syscall.ECHO | syscall.ICANON
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+	var out syncBuffer
+
+	type pickRes struct {
+		slot provider.Slot
+		err  error
+	}
+	resCh := make(chan pickRes, 1)
+	go func() {
+		s, err := PickAccountInteractive(context.Background(), slave, &out, PickOptions{
+			Title:    "Switch account",
+			Slots:    slots,
+			UseColor: false,
+			Now:      func() time.Time { return now },
+		})
+		resCh <- pickRes{slot: s, err: err}
+	}()
+
+	waitForRawMode(t, slave)
+	waitForOutput(t, &out, "Enter switch", 2*time.Second)
+
+	_, _, l := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+		HeaderTitle: "subhop",
+	}, makePalette(false), now, 60, 26)
+	col, row := firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyEnter})
+
+	// Send ONLY press first: picker MUST wait for matching release so the late release
+	// packet over SSH/mosh cannot leak into the post-switch [Y/n] prompt or shell!
+	if _, err := master.Write(sgrPress(0, col, row)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-resCh:
+		t.Fatalf("picker exited on press before release arrived: %+v", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Send matching release, followed by the user's answer "y\n" to the subsequent prompt.
+	if _, err := master.Write(sgrRelease(0, col, row)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-resCh:
+		if r.err != nil || r.slot.Record.ID != "cl_work" {
+			t.Fatalf("expected cl_work selected on release, got slot=%q err=%v", r.slot.Record.ID, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("picker did not return after matching release")
+	}
+	assertTTYRestored(t, slave)
+
+	// Immediately read a line from slave (simulating post-switch [Y/n] prompt):
+	// must read clean "y\n" with zero leaked mouse release bytes!
+	if _, err := master.Write([]byte("y\n")); err != nil {
+		t.Fatal(err)
+	}
+	lineCh := make(chan string, 1)
+	go func() {
+		br := bufio.NewReader(slave)
+		line, _ := br.ReadString('\n')
+		lineCh <- line
+	}()
+	select {
+	case line := <-lineCh:
+		if line != "y\n" {
+			t.Fatalf("subsequent stdin read saw leaked mouse bytes: got %q, want %q", line, "y\n")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out reading subsequent prompt line from PTY")
+	}
+}
+
+func TestPickerAsyncBestReturnDoesNotStealSubsequentStdinOnLinuxPTY(t *testing.T) {
+	master, slave := openLinuxPTY(t)
+	setLinuxPTYSize(t, slave, 60, 26)
+	before := getTermios(t, slave)
+	before.Lflag |= syscall.ECHO | syscall.ICANON
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&before)))
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+	var out syncBuffer
+
+	type pickRes struct {
+		slot provider.Slot
+		err  error
+	}
+	resCh := make(chan pickRes, 1)
+	go func() {
+		s, err := PickAccountInteractive(context.Background(), slave, &out, PickOptions{
+			Title:    "Switch account",
+			Slots:    slots,
+			UseColor: false,
+			Now:      func() time.Time { return now },
+			ResolveBest: func(_ context.Context, _ string, sl []provider.Slot) (provider.Slot, string, error) {
+				time.Sleep(40 * time.Millisecond)
+				return sl[2], "", nil
+			},
+		})
+		resCh <- pickRes{slot: s, err: err}
+	}()
+
+	waitForRawMode(t, slave)
+	waitForOutput(t, &out, "[sort:default]", 2*time.Second)
+
+	// Press 'b' to trigger async ResolveBest while the picker's stdin reader goroutine is live.
+	if _, err := master.Write([]byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-resCh:
+		if r.err != nil || r.slot.Record.ID != "ag_alt" {
+			t.Fatalf("expected ag_alt from async best, got slot=%q err=%v", r.slot.Record.ID, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("picker timed out waiting for async ResolveBest")
+	}
+	assertTTYRestored(t, slave)
+
+	// Immediately simulate the post-switch [Y/n] confirmation prompt reading from slave.
+	// The old picker stdin reader MUST already have exited so it never steals "n\n".
+	if _, err := master.Write([]byte("n\n")); err != nil {
+		t.Fatal(err)
+	}
+	lineCh := make(chan string, 1)
+	go func() {
+		br := bufio.NewReader(slave)
+		line, _ := br.ReadString('\n')
+		lineCh <- line
+	}()
+	select {
+	case line := <-lineCh:
+		if line != "n\n" {
+			t.Fatalf("subsequent stdin read lost bytes after async best exit: got %q, want %q", line, "n\n")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subsequent prompt read (picker stdin reader stole input!)")
+	}
 }
