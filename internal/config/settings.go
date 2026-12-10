@@ -17,6 +17,7 @@ type Settings struct {
 	SchemaVersion          int    `json:"schema_version"`
 	DefaultProvider        string `json:"default_provider,omitempty"`
 	DefaultStrategy        string `json:"default_strategy,omitempty"`
+	TUILayout              string `json:"tui_layout,omitempty"`
 	WarnPct                int    `json:"warn_pct,omitempty"`
 	UsageFreshnessSec      int    `json:"usage_freshness_sec,omitempty"`
 	EncryptSnapshots       bool   `json:"encrypt_snapshots"`
@@ -81,6 +82,12 @@ func (s Settings) NormalizeStored() Settings {
 		s.DefaultStrategy = strings.ToLower(strings.TrimSpace(s.DefaultStrategy))
 	default:
 		s.DefaultStrategy = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(s.TUILayout)) {
+	case "matrix", "table", "split", "cards", "classic":
+		s.TUILayout = strings.ToLower(strings.TrimSpace(s.TUILayout))
+	default:
+		s.TUILayout = ""
 	}
 	if s.WarnPct < 0 || s.WarnPct > 100 {
 		s.WarnPct = 0
@@ -168,6 +175,9 @@ func (s Settings) Normalize() Settings {
 	}
 	if envTruthy(os.Getenv("SUBHOP_AUTO_DISABLE")) {
 		s.AutoFailover = false
+	}
+	if layout := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT"))); layout == "matrix" || layout == "table" || layout == "split" || layout == "cards" || layout == "classic" {
+		s.TUILayout = layout
 	}
 	return s
 }

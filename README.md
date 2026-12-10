@@ -57,7 +57,7 @@ Every tagged release publishes SHA-256 checksums, an SPDX 2.3 SBOM, and GitHub S
 subhop init
 subhop doctor --fix
 
-# 2. Open the interactive 3-provider TUI (arrows, / filter, s sort, b best, Enter switch)
+# 2. Open the interactive 3-provider TUI (arrows, / filter, s sort, v view, b best, Enter switch)
 subhop
 
 # 3. Switch to the healthiest account in one command (or across every multi-account provider)
@@ -81,13 +81,14 @@ Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
 - `↑` / `↓` (`j` / `k`), `PgUp` / `PgDn`, `Home` / `End` (`g` / `G`): move selection
 - `/` : live fuzzy filter by alias, email, provider, or plan (`Esc` clears filter first)
 - `s` : cycle sort order (`default` -> `headroom` -> `reset`)
+- `v` / `V` : cycle between 5 switchable layouts (`matrix` -> `table` -> `split` -> `cards` -> `classic`, persisted in `config.json` as `tui_layout`; also configurable via `--layout` or `SUBHOP_LAYOUT`)
 - `b` : switch the active tab/provider to its `--best` healthy account (non-blocking, `Ctrl+C` cancels immediately)
 - `a` / `d` : set an alias or toggle `disabled` inline without leaving the TUI
 - `r` : refresh live quotas asynchronously (strictly honoring active HTTP 429 backoffs)
 - `R` : reload idle/stalled `rex`/`tmux` panes inline while showing live session badges (plus a tappable `[Reload]` pill when idle panes exist)
 - `?` : open the interactive Actions & Shortcuts overlay (tappable full-width action rows and shortcut legend)
 - `Tab` (`←` / `→`): filter `All` / `Claude` / `Antigravity` / `Codex`; `1`-`9` jumps to a slot; `Enter` switches; `q` / `Esc` exits
-- Mouse & touch (SGR 1006 / X10): click or tap top provider tabs, `[sort:...]`, account rows (selects without accidental switching), scroll wheel to move selection, empty-state `[Clear filter]` / `[Show All]`, or keycap footer actions (`[↑]` `[↓]`, `Enter switch`, `b best`, `/ filter`, `r refresh`, `? more`, `q quit` with press-and-release drag-off cancel); set `SUBHOP_NO_MOUSE=1` to disable mouse capture
+- Mouse & touch (SGR 1006 / X10): click or tap top provider tabs, `[sort:...]`, `[view:...]`, account rows or 2-column bento cards (selects without accidental switching), scroll wheel to move selection, empty-state `[Clear filter]` / `[Show All]`, or keycap footer actions (`[↑]` `[↓]`, `Enter switch`, `b best`, `v view`, `/ filter`, `r refresh`, `? more`, `q quit` with press-and-release drag-off cancel); set `SUBHOP_NO_MOUSE=1` to disable mouse capture
 
 ---
 
@@ -126,7 +127,7 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `best` | Rank and switch to the best healthy account (`--all`, `--strategy most-headroom\|weekly-first\|5h-first\|priority-weekly-first`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`) |
 | `auto` | Automatic limit detection and failover with cooldown, hysteresis, rate cap, and optional user timer (`status`, `tick`, `run`, `on`, `off`, `install`, `uninstall`) |
 | `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--max-age`, `--no-color`) |
-| `watch` | Persistent alt-screen live quota dashboard (`/`, `s`, `b`, `a`, `d`, `r`, `R`, `--auto`, live pane badges) |
+| `watch` | Persistent alt-screen live quota dashboard (`/`, `s`, `v`, `b`, `a`, `d`, `r`, `R`, `--layout`, `--auto`, live pane badges) |
 | `reload` | Reload live `agy` or `codex` panes in `rex`/`tmux` with conversation-ID & startup-flag preservation (`--provider`, `--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
 | `run` | Launch an isolated parallel `claude`, `agy`, or `codex` session (`--best`, `--follow-active`, `--cross-account-resume`, `--resume <id>`) |
 | `add` / `login` | Adopt the live CLI account or run an isolated login (`--provider`, `--alias`, `--activate`) |

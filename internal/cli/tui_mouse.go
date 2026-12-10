@@ -32,6 +32,10 @@ const (
 	tuiResizePollInterval = 250 * time.Millisecond
 )
 
+// tuiLayoutRetryInterval is the backoff between retries when persisting the TUI layout
+// fails due to transient lock contention while the TUI remains open.
+var tuiLayoutRetryInterval = 2 * time.Second
+
 // formatFlickerFreeFrame wraps frame in DEC Mode 2026 synchronized update markers and
 // overwrites lines in-place from row 1 col 1 with per-line EL (\x1b[K).
 // EL is skipped when a line's visible width is a non-zero multiple of termWidth so terminals
@@ -189,6 +193,7 @@ const (
 	hitNone tuiHitKind = iota
 	hitFilterTab
 	hitSortBadge
+	hitLayoutBadge
 	hitFilterPill
 	hitAccount
 	hitScrollUp
@@ -241,17 +246,22 @@ func (l tuiLayout) hitTest(col, row int) (tuiHitTarget, bool) {
 
 // addRowRange registers full-width hitboxes across rowCount physical rows starting at 1-based startRow.
 func (l *tuiLayout) addRowRange(startRow, rowCount, termWidth int, target tuiHitTarget) {
-	if rowCount <= 0 {
-		return
-	}
 	if termWidth < 1 {
 		termWidth = 80
+	}
+	l.addBoxRange(startRow, rowCount, 1, termWidth, target)
+}
+
+// addBoxRange registers 2D hitboxes spanning [colStart..colEnd] across rowCount physical rows starting at startRow.
+func (l *tuiLayout) addBoxRange(startRow, rowCount, colStart, colEnd int, target tuiHitTarget) {
+	if rowCount <= 0 || colStart < 1 || colEnd < colStart {
+		return
 	}
 	for i := 0; i < rowCount; i++ {
 		l.hitboxes = append(l.hitboxes, tuiHitbox{
 			row:      startRow + i,
-			colStart: 1,
-			colEnd:   termWidth,
+			colStart: colStart,
+			colEnd:   colEnd,
 			target:   target,
 		})
 	}

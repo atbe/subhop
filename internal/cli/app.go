@@ -13,6 +13,7 @@ import (
 
 	"github.com/atbe/subhop/internal/autofailover"
 	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
@@ -49,6 +50,7 @@ type GlobalFlags struct {
 	NoColor bool
 	Color   bool
 	Quiet   bool
+	Layout  string
 }
 
 func (a *App) initDefaults() {
@@ -249,7 +251,19 @@ func extractGlobalFlags(args []string) (GlobalFlags, string, []string) {
 		case "--quiet", "-q":
 			g.Quiet = true
 			i++
+		case "--layout":
+			if i+1 < len(args) {
+				g.Layout = args[i+1]
+				i += 2
+				continue
+			}
+			return g, arg, args[i+1:]
 		default:
+			if strings.HasPrefix(arg, "--layout=") {
+				g.Layout = strings.TrimPrefix(arg, "--layout=")
+				i++
+				continue
+			}
 			if strings.HasPrefix(arg, "-") && arg != "-h" && arg != "--help" && arg != "-v" && arg != "--version" {
 				// Leave unknown leading flags for the subcommand or error handler.
 				return g, arg, args[i+1:]
@@ -274,6 +288,7 @@ Global Flags:
   --json         Emit structured JSON output
   --no-color     Disable ANSI colors (also honors NO_COLOR)
   --color        Force ANSI colors even when stdout is not a TTY
+  --layout NAME  TUI layout (matrix|table|split|cards|classic)
   -q, --quiet    Suppress non-essential output
   -v, --version  Print version information
   -h, --help     Show this help message
@@ -286,7 +301,7 @@ Account Commands:
   best           Select and switch to the best healthy account (--all, --strategy, --bucket, --min-pct, --dry-run, --reload)
   auto           Automatic limit detection and failover (status, tick, run, on, off, install, uninstall)
   statusline     0ms strictly cache-only status bar snippet (--format compact|short|json, --warn-pct, --max-age)
-  watch          Persistent alt-screen live quota dashboard (Enter switch, b best, / filter, s sort, a alias, d disable, r refresh, R reload)
+  watch          Persistent alt-screen live quota dashboard (Enter switch, b best, / filter, s sort, v view, a alias, d disable, r refresh, R reload)
   add            Adopt the currently logged-in CLI account into the vault
   login          Run an isolated login flow for a new account
   remove, rm     Remove a saved account from the vault (requires --yes in non-TTY)
@@ -338,6 +353,50 @@ Examples:
   subhop completion zsh
   eval "$(subhop shell-init zsh --with-aliases --with-prompt)"
 `, ver)
+}
+
+func (a *App) resolveTUILayout(override string) (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(override))
+	if raw != "" {
+		if m, ok := parseTUILayout(raw); ok {
+			return m.String(), nil
+		}
+		return "", fmt.Errorf("invalid --layout %q (expected one of: %s)", override, strings.Join(tuiLayoutNames(), ", "))
+	}
+	if a != nil {
+		if m, ok := parseTUILayout(a.Settings.TUILayout); ok {
+			return m.String(), nil
+		}
+	}
+	return defaultAppTUILayout, nil
+}
+
+func (a *App) persistTUILayout(layout string) error {
+	if a == nil || strings.TrimSpace(a.Paths.ConfigFile) == "" {
+		return nil
+	}
+	m, ok := parseTUILayout(layout)
+	if !ok {
+		return fmt.Errorf("invalid layout %q", layout)
+	}
+	if strings.TrimSpace(a.Paths.ToolLock) != "" {
+		lctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		h, err := lock.AcquireFile(lctx, a.Paths.ToolLock, 2*time.Second)
+		if err != nil {
+			return fmt.Errorf("acquire config lock: %w", err)
+		}
+		defer func() { _ = h.Unlock() }()
+	}
+	stored, err := config.LoadSettingsStored(a.Paths.ConfigFile)
+	if err != nil {
+		return fmt.Errorf("load settings: %w", err)
+	}
+	stored.TUILayout = m.String()
+	if err := config.SaveSettings(a.Paths.ConfigFile, stored); err != nil {
+		return fmt.Errorf("save settings: %w", err)
+	}
+	return nil
 }
 
 func (a *App) selectedProviders(provFilter string) ([]provider.Provider, error) {

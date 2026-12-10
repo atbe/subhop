@@ -267,6 +267,10 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 }
 
 func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *store.Registry, title, initialFilter string) (provider.Slot, error) {
+	initialLayout, err := a.resolveTUILayout(g.Layout)
+	if err != nil {
+		return provider.Slot{}, err
+	}
 	pickerProviders := a.Registry.All()
 	// Instant 0ms first frame from cache; live quotas stream in asynchronously.
 	cachedSlots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
@@ -286,15 +290,17 @@ func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *stor
 		}
 	}
 	return PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
-		Title:         title,
-		InitialFilter: initialFilter,
-		ProviderNames: a.Registry.Names(),
-		Slots:         cachedSlots,
-		UseColor:      a.useColor(g),
-		Now:           a.Now,
-		InitialFetch:  initialFetch,
-		ProbePanes:    a.probePaneSummary,
-		ReloadPanes:   a.reloadIdleAgyPanesInline,
+		Title:          title,
+		InitialFilter:  initialFilter,
+		InitialLayout:  initialLayout,
+		OnLayoutChange: a.persistTUILayout,
+		ProviderNames:  a.Registry.Names(),
+		Slots:          cachedSlots,
+		UseColor:       a.useColor(g),
+		Now:            a.Now,
+		InitialFetch:   initialFetch,
+		ProbePanes:     a.probePaneSummary,
+		ReloadPanes:    a.reloadIdleAgyPanesInline,
 		ResolveBest: func(bctx context.Context, provName string, curSlots []provider.Slot) (provider.Slot, string, error) {
 			return a.tuiResolveBestSlot(bctx, provName, curSlots)
 		},
@@ -473,6 +479,9 @@ func (a *App) cmdInteractiveDashboard(ctx context.Context, g GlobalFlags) int {
 	if len(reg.Accounts) == 0 {
 		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts yet. Run 'subhop init' to adopt your live logins, or 'subhop --help' for all commands.")
 		return 0
+	}
+	if _, err := a.resolveTUILayout(g.Layout); err != nil {
+		return a.fail(g, 2, err)
 	}
 	picked, err := a.runInteractivePicker(ctx, g, reg, "Switch account", a.Settings.DefaultProvider)
 	if err != nil {
@@ -669,6 +678,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after --reload resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending continuation prompt after --reload resume")
 	timeoutFlag := fs.Duration("timeout", 0, "per-pane timeout override for --reload")
+	layoutFlag := fs.String("layout", g.Layout, "interactive TUI layout (matrix|table|split|cards|classic)")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
 	forceColor := fs.Bool("color", g.Color, "force ANSI colors")
@@ -683,12 +693,19 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 		"block":    true,
 		"prompt":   true,
 		"timeout":  true,
+		"layout":   true,
 	})); err != nil {
 		return 2
 	}
 	g.JSON = *jsonOut
 	g.NoColor = *noColor
 	g.Color = *forceColor
+	g.Layout = *layoutFlag
+	if strings.TrimSpace(g.Layout) != "" {
+		if _, err := a.resolveTUILayout(g.Layout); err != nil {
+			return a.fail(g, 2, err)
+		}
+	}
 
 	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
 	pos := fs.Args()

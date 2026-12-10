@@ -885,6 +885,7 @@ func configKeyList() []string {
 		"auto_reload",
 		"default_provider",
 		"default_strategy",
+		"tui_layout",
 		"storage_mode",
 		"agy_desktop_sync",
 		"warn_pct",
@@ -920,6 +921,8 @@ func canonicalConfigKey(raw string) (string, error) {
 		return "default_provider", nil
 	case "default_strategy":
 		return "default_strategy", nil
+	case "tui_layout", "layout":
+		return "tui_layout", nil
 	case "storage_mode", "agy_storage_mode":
 		return "storage_mode", nil
 	case "agy_desktop_sync":
@@ -977,6 +980,8 @@ func getConfigValue(s config.Settings, key string) (any, string) {
 		return s.DefaultProvider, s.DefaultProvider
 	case "default_strategy":
 		return s.DefaultStrategy, s.DefaultStrategy
+	case "tui_layout":
+		return s.TUILayout, s.TUILayout
 	case "storage_mode":
 		return s.AgyStorageMode, s.AgyStorageMode
 	case "agy_desktop_sync":
@@ -1065,6 +1070,16 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 			s.DefaultStrategy = v
 		default:
 			return fmt.Errorf("invalid default_strategy %q (expected most-headroom, weekly-first, 5h-first, priority-weekly-first, or none)", rawVal)
+		}
+	case "tui_layout":
+		v := strings.ToLower(val)
+		switch v {
+		case "", "none", "unset", "default":
+			s.TUILayout = ""
+		case "matrix", "table", "split", "cards", "classic":
+			s.TUILayout = v
+		default:
+			return fmt.Errorf("invalid tui_layout %q (expected matrix, table, split, cards, classic, or default)", rawVal)
 		}
 	case "storage_mode":
 		v := strings.ToLower(val)
@@ -1285,6 +1300,10 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	if strategyLabel == "" {
 		strategyLabel = "most-headroom (default)"
 	}
+	layoutLabel := settings.TUILayout
+	if layoutLabel == "" {
+		layoutLabel = defaultAppTUILayout + " (default)"
+	}
 	warnLabel := "15% (default)"
 	if settings.WarnPct > 0 {
 		warnLabel = fmt.Sprintf("%d%%", settings.WarnPct)
@@ -1302,6 +1321,7 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	_, _ = fmt.Fprintf(a.Stdout, "Auto failover:    %v (trigger<=%d%%, min>=%d%%, cooldown=%ds, reload=%v)\n",
 		settings.AutoFailover, settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoCooldownSec, settings.AutoFailoverReload)
 	_, _ = fmt.Fprintf(a.Stdout, "Default strategy: %s\n", strategyLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "TUI layout:       %s\n", layoutLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Warn threshold:   %s\n", warnLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Usage freshness:  %s\n", freshnessLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Rotate threshold: %d%% (min backup: %d%%)\n", settings.RotateThreshold, settings.MinBackupQuota)
