@@ -3,6 +3,8 @@
 package cli
 
 import (
+	"os"
+	"os/signal"
 	"syscall"
 	"unsafe"
 )
@@ -94,4 +96,8 @@ func platformTerminalSize(fd uintptr) (int, int) {
 		return int(ws.Col), int(ws.Row)
 	}
 	return 0, 0
+}
+
+func notifyResize(ch chan<- os.Signal) {
+	signal.Notify(ch, syscall.SIGWINCH)
 }

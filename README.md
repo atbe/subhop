@@ -86,6 +86,7 @@ Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
 - `r` : refresh live quotas asynchronously (strictly honoring active HTTP 429 backoffs)
 - `R` : reload idle/stalled `rex`/`tmux` panes inline while showing live session badges in the footer
 - `Tab` (`←` / `→`): filter `All` / `Claude` / `Antigravity` / `Codex`; `1`-`9` jumps to a slot; `Enter` switches; `q` / `Esc` exits
+- Mouse & touch (SGR 1006 / X10): click or tap top provider tabs, `[sort:...]`, account rows (selects without accidental switching), scroll wheel to move selection, or footer action hints (`Enter switch`, `b best`, `s sort`, `r refresh`, `R reload`, `q/Esc quit`); set `SUBHOP_NO_MOUSE=1` to disable mouse capture
 
 ---
 

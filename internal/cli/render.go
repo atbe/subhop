@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/atbe/subhop/internal/provider"
@@ -88,6 +89,14 @@ func writeJSON(w io.Writer, v any) int {
 
 // RenderQuotaBar renders a 10-cell color-coded progress bar representing remaining percentage [0..100].
 func RenderQuotaBar(remPct float64, p palette) string {
+	return RenderQuotaBarWidth(remPct, 10, p)
+}
+
+// RenderQuotaBarWidth renders a barWidth-cell color-coded progress bar representing remaining percentage [0..100].
+func RenderQuotaBarWidth(remPct float64, barWidth int, p palette) string {
+	if barWidth < 4 {
+		barWidth = 4
+	}
 	clamped := remPct
 	if clamped < 0 {
 		clamped = 0
@@ -95,12 +104,12 @@ func RenderQuotaBar(remPct float64, p palette) string {
 	if clamped > 100 {
 		clamped = 100
 	}
-	filled := int(math.Round(clamped / 10.0))
+	filled := int(math.Round(clamped * float64(barWidth) / 100.0))
 	if filled < 0 {
 		filled = 0
 	}
-	if filled > 10 {
-		filled = 10
+	if filled > barWidth {
+		filled = barWidth
 	}
 	col := p.green
 	if clamped < 20 {
@@ -109,7 +118,7 @@ func RenderQuotaBar(remPct float64, p palette) string {
 		col = p.amber
 	}
 	fullCells := strings.Repeat("█", filled)
-	emptyCells := strings.Repeat("░", 10-filled)
+	emptyCells := strings.Repeat("░", barWidth-filled)
 	if p.reset == "" {
 		return fmt.Sprintf("%s%s %3.0f%%", fullCells, emptyCells, clamped)
 	}
@@ -172,6 +181,64 @@ func FormatCountdown(t *time.Time, now time.Time) string {
 		return fmt.Sprintf("%dh %dm", hours, mins)
 	}
 	return fmt.Sprintf("%dm", mins)
+}
+
+// FormatCompactCountdown formats a future reset time without internal spaces (e.g. "6d13h", "2h5m", "55m").
+func FormatCompactCountdown(t *time.Time, now time.Time) string {
+	if t == nil || t.IsZero() {
+		return "-"
+	}
+	d := t.Sub(now)
+	if d <= 0 {
+		return "soon"
+	}
+	if d < time.Minute {
+		return "<1m"
+	}
+	hours := int(d.Hours())
+	mins := int(d.Minutes()) % 60
+	if hours >= 48 {
+		days := hours / 24
+		remHours := hours % 24
+		if remHours == 0 {
+			return fmt.Sprintf("%dd", days)
+		}
+		return fmt.Sprintf("%dd%dh", days, remHours)
+	}
+	if hours > 0 {
+		if mins == 0 {
+			return fmt.Sprintf("%dh", hours)
+		}
+		return fmt.Sprintf("%dh%dm", hours, mins)
+	}
+	return fmt.Sprintf("%dm", mins)
+}
+
+// truncateDisplayWidth truncates plain string s to fit within maxWidth terminal cells,
+// appending an ellipsis when trimmed.
+func truncateDisplayWidth(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if visibleWidth(s) <= maxWidth {
+		return s
+	}
+	if maxWidth == 1 {
+		return "…"
+	}
+	var out strings.Builder
+	used := 0
+	limit := maxWidth - 1
+	for _, r := range s {
+		w := runeDisplayWidth(r)
+		if used+w > limit {
+			break
+		}
+		out.WriteRune(r)
+		used += w
+	}
+	out.WriteRune('…')
+	return out.String()
 }
 
 // FormatAge formats how long ago a timestamp occurred.
@@ -295,7 +362,36 @@ func terminalSize(out io.Writer, in io.Reader) (int, int) {
 	return w, h
 }
 
-// visibleWidth computes the visible terminal columns of s, ignoring ANSI CSI sequences.
+// runeDisplayWidth returns the terminal cell width (0, 1, or 2) of r.
+func runeDisplayWidth(r rune) int {
+	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+		return 0
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	if isWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+func isWideRune(r rune) bool {
+	return (r >= 0x1100 && r <= 0x115F) ||
+		r == 0x2329 || r == 0x232A ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		(r >= 0x1F300 && r <= 0x1FAFF) ||
+		(r >= 0x20000 && r <= 0x3FFFD)
+}
+
+// visibleWidth computes the visible terminal columns of s, ignoring ANSI CSI sequences
+// and accounting for zero-width combining marks and double-width East Asian/emoji runes.
 func visibleWidth(s string) int {
 	width := 0
 	for i := 0; i < len(s); {
@@ -310,11 +406,50 @@ func visibleWidth(s string) int {
 			}
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
+		r, size := utf8.DecodeRuneInString(s[i:])
 		i += size
-		width++
+		width += runeDisplayWidth(r)
 	}
 	return width
+}
+
+// wrappedLineRows returns how many physical rows a single logical line occupies at termWidth,
+// matching VT100/DECAWM autowrap including double-width runes at the right margin.
+func wrappedLineRows(line string, termWidth int) int {
+	if termWidth < 1 {
+		termWidth = 80
+	}
+	rows := 1
+	col := 0
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b && i+1 < len(line) && line[i+1] == '[' {
+			i += 2
+			for i < len(line) {
+				b := line[i]
+				i++
+				if b >= '@' && b <= '~' {
+					break
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[i:])
+		i += size
+		w := runeDisplayWidth(r)
+		if w == 0 {
+			continue
+		}
+		if w > termWidth {
+			w = termWidth
+		}
+		if col+w > termWidth {
+			rows++
+			col = w
+		} else {
+			col += w
+		}
+	}
+	return rows
 }
 
 // physicalRows returns how many terminal rows lines occupy at termWidth columns,
@@ -325,12 +460,7 @@ func physicalRows(lines []string, termWidth int) int {
 	}
 	total := 0
 	for _, line := range lines {
-		vw := visibleWidth(line)
-		if vw == 0 {
-			total++
-			continue
-		}
-		total += (vw + termWidth - 1) / termWidth
+		total += wrappedLineRows(line, termWidth)
 	}
 	return total
 }
@@ -480,22 +610,180 @@ func formatWindowLine(indent, label, winLabel string, b *provider.Bucket, p pale
 	return line
 }
 
+func formatCompactPaceDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	if d < time.Minute {
+		return "<1m"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	if d < 48*time.Hour {
+		h := int(d.Hours())
+		m := int(d.Minutes()) % 60
+		if h >= 10 || m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+	return fmt.Sprintf("%dd", int(d.Hours())/24)
+}
+
+func renderCompactPaceCue(b *provider.Bucket, p palette, now time.Time) string {
+	if b == nil {
+		return ""
+	}
+	pace := rank.ComputePace(b.RemainingPct, b.Window, b.ResetsAt, now)
+	var col string
+	switch pace.Status {
+	case rank.PaceCritical:
+		col = p.red
+	case rank.PaceFast:
+		col = p.amber
+	default:
+		return ""
+	}
+	if pace.EstExhaustIn != nil && *pace.EstExhaustIn > 0 {
+		return fmt.Sprintf(" %s~%s%s", col, formatCompactPaceDuration(*pace.EstExhaustIn), p.reset)
+	}
+	if pace.Status == rank.PaceCritical {
+		return fmt.Sprintf(" %scrit%s", col, p.reset)
+	}
+	return fmt.Sprintf(" %sfast%s", col, p.reset)
+}
+
+func formatCompactResetDisplay(t *time.Time, now time.Time, withAbs bool) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	rel := FormatCompactCountdown(t, now)
+	if !withAbs {
+		return rel
+	}
+	localT := t.In(time.Local)
+	abs := localT.Format("Jan 2 15:04")
+	if rel == "soon" {
+		return fmt.Sprintf("soon (%s)", abs)
+	}
+	return fmt.Sprintf("%s (%s)", rel, abs)
+}
+
+func formatCompactWindowLine(indent, label string, labelWidth int, winLabel string, barWidth int, b *provider.Bucket, p palette, now time.Time, suffix string, termWidth int) string {
+	lbl := label
+	if labelWidth > 0 && visibleWidth(lbl) > labelWidth {
+		lbl = truncateDisplayWidth(lbl, labelWidth)
+	}
+	pad := ""
+	if padCols := labelWidth - visibleWidth(lbl); padCols > 0 {
+		pad = strings.Repeat(" ", padCols)
+	}
+	bar := RenderQuotaBarWidth(b.RemainingPct, barWidth, p)
+	line := fmt.Sprintf("%s%s%s%s%s %s%-2s%s %s", indent, p.dim, lbl, pad, p.reset, p.dim, winLabel, p.reset, bar)
+
+	withAbs := termWidth >= 68
+	reset := formatCompactResetDisplay(b.ResetsAt, now, withAbs)
+	if reset != "" {
+		cand := line + fmt.Sprintf(" %s%s%s", p.dim, reset, p.reset)
+		if visibleWidth(cand) <= termWidth {
+			line = cand
+		} else if withAbs {
+			shortReset := formatCompactResetDisplay(b.ResetsAt, now, false)
+			if shortReset != "" {
+				candShort := line + fmt.Sprintf(" %s%s%s", p.dim, shortReset, p.reset)
+				if visibleWidth(candShort) <= termWidth {
+					line = candShort
+				}
+			}
+		}
+	}
+	if paceCue := renderCompactPaceCue(b, p, now); paceCue != "" {
+		cand := line + paceCue
+		if visibleWidth(cand) <= termWidth {
+			line = cand
+		}
+	}
+	if suffix != "" {
+		cand := line + suffix
+		if visibleWidth(cand) <= termWidth {
+			line = cand
+		}
+	}
+	return line
+}
+
 // RenderQuotaLines renders aligned multi-family / multi-window quota progress bars
 // with both relative countdowns and exact local reset timestamps.
 func RenderQuotaLines(prov string, q *provider.QuotaSnapshot, p palette, now time.Time, indent string) []string {
+	return RenderQuotaLinesForWidth(prov, q, p, now, indent, 0)
+}
+
+// RenderQuotaLinesForWidth renders quota progress bars adapted to termWidth.
+// On standard/wide terminals (termWidth == 0 or >= 76), it preserves the full detailed layout;
+// on narrower terminals (< 76 cols), it switches to a single-line aligned compact layout without awkward wraps.
+func RenderQuotaLinesForWidth(prov string, q *provider.QuotaSnapshot, p palette, now time.Time, indent string, termWidth int) []string {
+	compact := termWidth > 0 && termWidth < 76
+	effIndent := indent
+	if compact {
+		if termWidth < 66 {
+			effIndent = "  "
+		} else {
+			effIndent = "   "
+		}
+	}
+
 	if q == nil || len(q.Buckets) == 0 {
 		reason := FormatQuotaReason(q, now)
+		if compact {
+			maxReason := termWidth - visibleWidth(effIndent)
+			if maxReason > 8 {
+				reason = truncateDisplayWidth(reason, maxReason)
+			}
+		}
 		col := p.amber
 		if q == nil || q.Source == "loading" {
 			col = p.dim
 		}
-		return []string{fmt.Sprintf("%s%s%s%s", indent, col, reason, p.reset)}
+		return []string{fmt.Sprintf("%s%s%s%s", effIndent, col, reason, p.reset)}
 	}
 
 	groups := groupQuotaBuckets(prov, q.Buckets)
 	staleNote := ""
 	if q.Stale {
-		staleNote = fmt.Sprintf(" %s(%s)%s", p.amber, FormatQuotaReason(q, now), p.reset)
+		if compact {
+			staleNote = fmt.Sprintf(" %s(stale)%s", p.amber, p.reset)
+		} else {
+			staleNote = fmt.Sprintf(" %s(%s)%s", p.amber, FormatQuotaReason(q, now), p.reset)
+		}
+	}
+
+	labelWidth := 10
+	barWidth := 10
+	if compact {
+		maxLbl := 0
+		for _, g := range groups {
+			if w := visibleWidth(g.label); w > maxLbl {
+				maxLbl = w
+			}
+		}
+		capLbl := 10
+		if termWidth < 44 {
+			capLbl = 8
+		}
+		if maxLbl > capLbl {
+			maxLbl = capLbl
+		}
+		if maxLbl < 5 {
+			maxLbl = 5
+		}
+		labelWidth = maxLbl
+		switch {
+		case termWidth < 52:
+			barWidth = 6
+		default:
+			barWidth = 8
+		}
 	}
 
 	var lines []string
@@ -529,11 +817,15 @@ func RenderQuotaLines(prov string, q *provider.QuotaSnapshot, p palette, now tim
 				suffix = staleNote
 				addedStale = true
 			}
-			lines = append(lines, formatWindowLine(indent, lbl, w.winLabel, w.bucket, p, now, suffix))
+			if compact {
+				lines = append(lines, formatCompactWindowLine(effIndent, lbl, labelWidth, w.winLabel, barWidth, w.bucket, p, now, suffix, termWidth))
+			} else {
+				lines = append(lines, formatWindowLine(indent, lbl, w.winLabel, w.bucket, p, now, suffix))
+			}
 		}
 	}
 	if len(lines) == 0 {
-		return []string{fmt.Sprintf("%s%s%s%s", indent, p.amber, FormatQuotaReason(q, now), p.reset)}
+		return []string{fmt.Sprintf("%s%s%s%s", effIndent, p.amber, FormatQuotaReason(q, now), p.reset)}
 	}
 	return lines
 }

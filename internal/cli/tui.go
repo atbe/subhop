@@ -141,12 +141,14 @@ const (
 	keyEsc
 	keyCancel
 	keyJump
+	keyMouse
 )
 
 type keyEvent struct {
-	kind keyKind
-	num  int
-	ch   rune
+	kind  keyKind
+	num   int
+	ch    rune
+	mouse mouseEvent
 }
 
 type tuiInputMode int
@@ -195,112 +197,166 @@ func parseKeyEvents(data []byte) []keyEvent {
 	return events
 }
 
-// nextKeyEvent consumes a single terminal key event from data. When textMode is true,
-// printable characters emit keyRune and Backspace emits keyBackspace instead of invoking
-// normal-mode shortcuts (q/j/k/r/b/s/a/d).
+// nextKeyEvent consumes a single terminal key or mouse event from a complete byte slice.
+// When textMode is true, printable characters emit keyRune and Backspace emits keyBackspace
+// instead of invoking normal-mode shortcuts (q/j/k/r/b/s/a/d).
 func nextKeyEvent(data []byte, textMode bool) (keyEvent, int) {
+	ev, consumed, _ := parseNextInputEvent(data, textMode, true)
+	return ev, consumed
+}
+
+// parseNextInputEvent consumes one terminal key or mouse event from data. When final is false
+// and data ends mid-sequence (such as a bare Escape byte or a split SGR/X10 mouse sequence),
+// it returns needMore=true with consumed=0 so the caller can wait briefly for remaining bytes.
+func parseNextInputEvent(data []byte, textMode bool, final bool) (keyEvent, int, bool) {
 	if len(data) == 0 {
-		return keyEvent{}, 0
+		return keyEvent{}, 0, false
 	}
 	b := data[0]
 	if b == 0x1b {
-		if len(data) > 1 && data[1] == '[' {
+		if len(data) == 1 {
+			if !final {
+				return keyEvent{}, 0, true
+			}
+			return keyEvent{kind: keyEsc}, 1, false
+		}
+		if data[1] == '[' {
+			if len(data) == 2 {
+				if !final {
+					return keyEvent{}, 0, true
+				}
+				return keyEvent{kind: keyNone}, 2, false
+			}
+			// Legacy X10/VT200 mouse report: ESC [ M <cb> <cx> <cy> (6 bytes).
+			// Check before generic CSI parsing so 'M' does not terminate early and leak payload bytes.
+			if data[2] == 'M' {
+				if len(data) < 6 {
+					if !final {
+						return keyEvent{}, 0, true
+					}
+					return keyEvent{kind: keyNone}, len(data), false
+				}
+				if mev, ok := parseX10Mouse(data[3], data[4], data[5]); ok {
+					return keyEvent{kind: keyMouse, mouse: mev}, 6, false
+				}
+				return keyEvent{kind: keyNone}, 6, false
+			}
+
 			// Parse full CSI sequence: ESC [ (0x30..0x3f)* (0x20..0x2f)* (0x40..0x7e)
-			// so multi-byte sequences (PageUp \x1b[5~, Shift+Arrow \x1b[1;2A, mouse)
+			// so multi-byte sequences (PageUp \x1b[5~, Shift+Arrow \x1b[1;2A, SGR mouse)
 			// never spill trailing digits into keyJump or text input.
+			const maxCSILen = 64
 			j := 2
-			for j < len(data) && data[j] >= 0x30 && data[j] <= 0x3f {
+			for j < len(data) && j < maxCSILen && data[j] >= 0x30 && data[j] <= 0x3f {
 				j++
 			}
-			for j < len(data) && data[j] >= 0x20 && data[j] <= 0x2f {
+			for j < len(data) && j < maxCSILen && data[j] >= 0x20 && data[j] <= 0x2f {
 				j++
 			}
-			if j < len(data) && data[j] >= 0x40 && data[j] <= 0x7e {
+			if j == len(data) {
+				if !final && j < maxCSILen {
+					return keyEvent{}, 0, true
+				}
+				return keyEvent{kind: keyNone}, j, false
+			}
+			if data[j] >= 0x40 && data[j] <= 0x7e {
 				finalByte := data[j]
+				if data[2] == '<' && (finalByte == 'M' || finalByte == 'm') {
+					if mev, ok := parseSGRMouse(data[3:j], finalByte); ok {
+						return keyEvent{kind: keyMouse, mouse: mev}, j + 1, false
+					}
+					return keyEvent{kind: keyNone}, j + 1, false
+				}
 				if j == 2 {
 					switch finalByte {
 					case 'A':
-						return keyEvent{kind: keyUp}, j + 1
+						return keyEvent{kind: keyUp}, j + 1, false
 					case 'B':
-						return keyEvent{kind: keyDown}, j + 1
+						return keyEvent{kind: keyDown}, j + 1, false
 					case 'C':
-						return keyEvent{kind: keyTab}, j + 1
+						return keyEvent{kind: keyTab}, j + 1, false
 					case 'D', 'Z':
-						return keyEvent{kind: keyShiftTab}, j + 1
+						return keyEvent{kind: keyShiftTab}, j + 1, false
 					}
 				}
-				return keyEvent{kind: keyNone}, j + 1
+				return keyEvent{kind: keyNone}, j + 1, false
 			}
-			return keyEvent{kind: keyNone}, j
+			return keyEvent{kind: keyNone}, j, false
 		}
-		if len(data) > 2 && data[1] == 'O' {
+		if data[1] == 'O' {
+			if len(data) < 3 {
+				if !final {
+					return keyEvent{}, 0, true
+				}
+				return keyEvent{kind: keyNone}, len(data), false
+			}
 			switch data[2] {
 			case 'A':
-				return keyEvent{kind: keyUp}, 3
+				return keyEvent{kind: keyUp}, 3, false
 			case 'B':
-				return keyEvent{kind: keyDown}, 3
+				return keyEvent{kind: keyDown}, 3, false
 			case 'C':
-				return keyEvent{kind: keyTab}, 3
+				return keyEvent{kind: keyTab}, 3, false
 			case 'D':
-				return keyEvent{kind: keyShiftTab}, 3
+				return keyEvent{kind: keyShiftTab}, 3, false
 			}
-			return keyEvent{kind: keyNone}, 3
+			return keyEvent{kind: keyNone}, 3, false
 		}
-		if textMode {
-			return keyEvent{kind: keyEsc}, 1
-		}
-		return keyEvent{kind: keyEsc}, 1
+		return keyEvent{kind: keyEsc}, 1, false
 	}
 
 	if b == 0x03 {
-		return keyEvent{kind: keyCancel}, 1
+		return keyEvent{kind: keyCancel}, 1, false
 	}
 	if b == '\r' || b == '\n' {
-		return keyEvent{kind: keyEnter}, 1
+		return keyEvent{kind: keyEnter}, 1, false
 	}
 	if b == '\t' {
-		return keyEvent{kind: keyTab}, 1
+		return keyEvent{kind: keyTab}, 1, false
 	}
 	if b == 0x7f || b == 0x08 {
-		return keyEvent{kind: keyBackspace}, 1
+		return keyEvent{kind: keyBackspace}, 1, false
 	}
 
 	if textMode {
+		if !final && !utf8.FullRune(data) && len(data) < utf8.UTFMax {
+			return keyEvent{}, 0, true
+		}
 		r, sz := utf8.DecodeRune(data)
 		if r == utf8.RuneError && sz == 1 {
-			return keyEvent{kind: keyNone}, 1
+			return keyEvent{kind: keyNone}, 1, false
 		}
 		if unicode.IsPrint(r) {
-			return keyEvent{kind: keyRune, ch: r}, sz
+			return keyEvent{kind: keyRune, ch: r}, sz, false
 		}
-		return keyEvent{kind: keyNone}, sz
+		return keyEvent{kind: keyNone}, sz, false
 	}
 
 	switch {
 	case b == 'q' || b == 'Q':
-		return keyEvent{kind: keyCancel}, 1
+		return keyEvent{kind: keyCancel}, 1, false
 	case b == 'k' || b == 'K':
-		return keyEvent{kind: keyUp}, 1
+		return keyEvent{kind: keyUp}, 1, false
 	case b == 'j' || b == 'J':
-		return keyEvent{kind: keyDown}, 1
+		return keyEvent{kind: keyDown}, 1, false
 	case b == 'r':
-		return keyEvent{kind: keyRefresh}, 1
+		return keyEvent{kind: keyRefresh}, 1, false
 	case b == 'R':
-		return keyEvent{kind: keyReload}, 1
+		return keyEvent{kind: keyReload}, 1, false
 	case b == 'b' || b == 'B':
-		return keyEvent{kind: keyBest}, 1
+		return keyEvent{kind: keyBest}, 1, false
 	case b == '/':
-		return keyEvent{kind: keyFilter}, 1
+		return keyEvent{kind: keyFilter}, 1, false
 	case b == 's' || b == 'S':
-		return keyEvent{kind: keySort}, 1
+		return keyEvent{kind: keySort}, 1, false
 	case b == 'a' || b == 'A':
-		return keyEvent{kind: keyAlias}, 1
+		return keyEvent{kind: keyAlias}, 1, false
 	case b == 'd' || b == 'D':
-		return keyEvent{kind: keyToggleDisabled}, 1
+		return keyEvent{kind: keyToggleDisabled}, 1, false
 	case b >= '1' && b <= '9':
-		return keyEvent{kind: keyJump, num: int(b - '0')}, 1
+		return keyEvent{kind: keyJump, num: int(b - '0')}, 1, false
 	}
-	return keyEvent{kind: keyNone}, 1
+	return keyEvent{kind: keyNone}, 1, false
 }
 
 func filterSlotsByProvider(slots []provider.Slot, provKey string) []provider.Slot {
@@ -475,13 +531,30 @@ func renderTUIFrame(
 	termWidth int,
 	termHeight int,
 ) (string, int) {
+	frame, rows, _ := renderTUIFrameWithLayout(slots, filters, filterIdx, cursor, statusMsg, meta, p, now, termWidth, termHeight)
+	return frame, rows
+}
+
+func renderTUIFrameWithLayout(
+	slots []provider.Slot,
+	filters []tuiFilter,
+	filterIdx int,
+	cursor int,
+	statusMsg string,
+	meta tuiFrameMeta,
+	p palette,
+	now time.Time,
+	termWidth int,
+	termHeight int,
+) (string, int, tuiLayout) {
+	effectiveWidth := termWidth
+	if effectiveWidth < 1 {
+		effectiveWidth = 80
+	}
 	visible := visibleTUISlots(slots, filters[filterIdx].key, meta.FilterQuery, meta.SortMode)
-	ruleWidth := termWidth
+	ruleWidth := effectiveWidth
 	if ruleWidth > 78 {
 		ruleWidth = 78
-	}
-	if ruleWidth < 40 {
-		ruleWidth = 40
 	}
 	rule := fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", ruleWidth), p.reset)
 
@@ -494,83 +567,131 @@ func renderTUIFrame(
 		}
 	}
 
-	var headerLines []string
-	var tabParts []string
+	var layout tuiLayout
+	hb := newTUILineBuilder(1, effectiveWidth, &layout)
+	hb.write(fmt.Sprintf("%s%s%s", p.bold+p.cyan, title, p.reset))
 	for i, f := range filters {
+		sep := " "
+		if i == 0 {
+			sep = "  "
+		}
+		var tabStr string
 		if i == filterIdx {
 			if p.reset != "" {
-				tabParts = append(tabParts, fmt.Sprintf("%s %s %s", p.inverse+p.bold, f.label, p.reset))
+				tabStr = fmt.Sprintf("%s %s %s", p.inverse+p.bold, f.label, p.reset)
 			} else {
-				tabParts = append(tabParts, "["+f.label+"]")
+				tabStr = "[" + f.label + "]"
 			}
 		} else {
-			tabParts = append(tabParts, fmt.Sprintf("%s %s %s", p.dim, f.label, p.reset))
+			tabStr = fmt.Sprintf("%s %s %s", p.dim, f.label, p.reset)
 		}
+		hb.writeHitToken(sep, tabStr, tuiHitTarget{kind: hitFilterTab, index: i})
 	}
 	acctWord := "accounts"
 	if len(visible) == 1 {
 		acctWord = "account"
 	}
+	hb.writeToken("  ", fmt.Sprintf("%s(%d %s)%s", p.dim, len(visible), acctWord, p.reset))
 	sortStyle := p.dim
 	if meta.SortMode != tuiSortDefault {
 		sortStyle = p.cyan
 	}
-	pills := fmt.Sprintf(" %s[sort:%s]%s", sortStyle, meta.SortMode.String(), p.reset)
+	hb.writeHitToken(" ", fmt.Sprintf("%s[sort:%s]%s", sortStyle, meta.SortMode.String(), p.reset), tuiHitTarget{kind: hitSortBadge})
 	if meta.FilterActive {
-		pills += fmt.Sprintf(" %s[/%s_]%s", p.cyan+p.bold, meta.FilterQuery, p.reset)
+		hb.writeHitToken(" ", fmt.Sprintf("%s[/%s_]%s", p.cyan+p.bold, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
 	} else if meta.FilterQuery != "" {
-		pills += fmt.Sprintf(" %s[filter:%s]%s", p.cyan, meta.FilterQuery, p.reset)
+		hb.writeHitToken(" ", fmt.Sprintf("%s[filter:%s]%s", p.cyan, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
 	}
-	header := fmt.Sprintf("%s%s%s  %s  %s(%d %s)%s%s",
-		p.bold+p.cyan, title, p.reset,
-		strings.Join(tabParts, " "),
-		p.dim, len(visible), acctWord, p.reset,
-		pills,
-	)
-	headerLines = append(headerLines, header, rule)
+	headerLines := append(hb.lines(), rule)
 
-	var footerLines []string
-	footerLines = append(footerLines, rule)
+	var footerPrefixLines []string
+	footerPrefixLines = append(footerPrefixLines, rule)
 	if badge := FormatPaneBadge(meta.PaneSummary, p); badge != "" {
 		muxTag := ""
 		if meta.PaneSummary.MuxName != "" {
 			muxTag = fmt.Sprintf("%s[%s]%s ", p.dim, meta.PaneSummary.MuxName, p.reset)
 		}
-		footerLines = append(footerLines, fmt.Sprintf("%ssessions:%s %s%s", p.dim, p.reset, muxTag, badge))
+		footerPrefixLines = append(footerPrefixLines, fmt.Sprintf("%ssessions:%s %s%s", p.dim, p.reset, muxTag, badge))
 	}
 	if meta.AliasPrompt != "" {
-		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", p.cyan+p.bold, meta.AliasPrompt, p.reset))
+		footerPrefixLines = append(footerPrefixLines, fmt.Sprintf("%s%s%s", p.cyan+p.bold, meta.AliasPrompt, p.reset))
 	} else if statusMsg != "" {
-		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
-	}
-	switch {
-	case meta.AliasPrompt != "":
-		footerLines = append(footerLines, fmt.Sprintf("%sType alias (empty clears) · Enter save · Backspace edit · Esc cancel%s", p.dim, p.reset))
-	case meta.FilterActive:
-		footerLines = append(footerLines, fmt.Sprintf("%sType to filter (email/alias/provider/plan) · ↑/↓ move · Enter select · Backspace edit · Esc clear%s", p.dim, p.reset))
-	case meta.Persistent:
-		footerLines = append(footerLines, fmt.Sprintf("%s↑/↓ move · Enter switch · b best · / filter · s sort · a alias · d disable · r refresh · R reload · Tab · q/Esc quit%s", p.dim, p.reset))
-	default:
-		hint := "↑/↓ move · Enter switch"
-		if meta.HasBest {
-			hint += " · b best"
-		}
-		hint += " · / filter · s sort"
-		if meta.HasAlias {
-			hint += " · a alias"
-		}
-		if meta.HasToggleDisabled {
-			hint += " · d disable"
-		}
-		hint += " · r refresh"
-		if meta.HasReload {
-			hint += " · R reload"
-		}
-		hint += " · Tab · 1-9 · q/Esc cancel"
-		footerLines = append(footerLines, fmt.Sprintf("%s%s%s", p.dim, hint, p.reset))
+		footerPrefixLines = append(footerPrefixLines, fmt.Sprintf("%s%s%s", p.cyan, statusMsg, p.reset))
 	}
 
+	// Build footer hints into a relative layout (startRow=0) so we know total chromeRows now
+	// and can offset the hint hitboxes once bodyLines determine the final footer start row.
+	var footerHintLayout tuiLayout
+	fb := newTUILineBuilder(0, effectiveWidth, &footerHintLayout)
+	fb.write(p.dim)
+	switch {
+	case meta.AliasPrompt != "":
+		fb.write("Type alias (empty clears)")
+		fb.writeHitToken(" · ", "Enter save", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.writeHitToken(" · ", "Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
+		fb.writeHitToken(" · ", "Esc cancel", tuiHitTarget{kind: hitAction, action: keyEsc})
+	case meta.FilterActive:
+		fb.write("Type to filter")
+		if effectiveWidth >= 66 {
+			fb.write(" (email/alias/provider/plan)")
+		}
+		if fb.col > 0 && fb.col+visibleWidth(" · ")+visibleWidth("↑/↓ move") > fb.termWidth {
+			fb.newline()
+		} else {
+			fb.write(" · ")
+		}
+		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
+		fb.write("/")
+		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
+		fb.write(" move")
+		fb.writeHitToken(" · ", "Enter select", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.writeHitToken(" · ", "Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
+		fb.writeHitToken(" · ", "Esc clear", tuiHitTarget{kind: hitAction, action: keyEsc})
+	case meta.Persistent:
+		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
+		fb.write("/")
+		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
+		fb.write(" move")
+		fb.writeHitToken(" · ", "Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.writeHitToken(" · ", "b best", tuiHitTarget{kind: hitAction, action: keyBest})
+		fb.writeHitToken(" · ", "/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
+		fb.writeHitToken(" · ", "s sort", tuiHitTarget{kind: hitAction, action: keySort})
+		fb.writeHitToken(" · ", "a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
+		fb.writeHitToken(" · ", "d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
+		fb.writeHitToken(" · ", "r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
+		fb.writeHitToken(" · ", "R reload", tuiHitTarget{kind: hitAction, action: keyReload})
+		fb.writeHitToken(" · ", "Tab", tuiHitTarget{kind: hitAction, action: keyTab})
+		fb.writeHitToken(" · ", "q/Esc quit", tuiHitTarget{kind: hitAction, action: keyCancel})
+	default:
+		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
+		fb.write("/")
+		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
+		fb.write(" move")
+		fb.writeHitToken(" · ", "Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
+		if meta.HasBest {
+			fb.writeHitToken(" · ", "b best", tuiHitTarget{kind: hitAction, action: keyBest})
+		}
+		fb.writeHitToken(" · ", "/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
+		fb.writeHitToken(" · ", "s sort", tuiHitTarget{kind: hitAction, action: keySort})
+		if meta.HasAlias {
+			fb.writeHitToken(" · ", "a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
+		}
+		if meta.HasToggleDisabled {
+			fb.writeHitToken(" · ", "d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
+		}
+		fb.writeHitToken(" · ", "r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
+		if meta.HasReload {
+			fb.writeHitToken(" · ", "R reload", tuiHitTarget{kind: hitAction, action: keyReload})
+		}
+		fb.writeHitToken(" · ", "Tab", tuiHitTarget{kind: hitAction, action: keyTab})
+		fb.writeToken(" · ", "1-9")
+		fb.writeHitToken(" · ", "q/Esc cancel", tuiHitTarget{kind: hitAction, action: keyCancel})
+	}
+	fb.write(p.reset)
+	footerLines := append(append([]string(nil), footerPrefixLines...), fb.lines()...)
+
 	// Build each account block so we can window cleanly around cursor when terminal height is tight.
+	narrow := effectiveWidth < 66
 	blocks := make([][]string, len(visible))
 	for i, s := range visible {
 		selected := i == cursor
@@ -592,7 +713,10 @@ func renderTUIFrame(
 			provTag = p.dim + "[" + s.Record.Provider + "]" + p.reset
 		}
 		provPad := ""
-		if len(s.Record.Provider) < 6 {
+		provGap := "  "
+		if effectiveWidth < 58 {
+			provGap = " "
+		} else if len(s.Record.Provider) < 6 {
 			provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
 		}
 		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
@@ -614,15 +738,26 @@ func renderTUIFrame(
 		if s.Record.Disabled {
 			badges = append(badges, p.dim+"[disabled]"+p.reset)
 		}
-		row := fmt.Sprintf("%s %s%d.%s %s%s  %s%s%s",
+		prefix := fmt.Sprintf("%s %s%d.%s %s%s%s",
 			pointer,
 			p.dim, i+1, p.reset,
-			provTag, provPad,
-			nameStyle, name, p.reset,
+			provTag, provPad, provGap,
 		)
+		badgeSuffix := ""
 		if len(badges) > 0 {
-			row += " " + strings.Join(badges, " ")
+			badgeSuffix = " " + strings.Join(badges, " ")
 		}
+		if narrow {
+			availName := effectiveWidth - visibleWidth(prefix) - visibleWidth(badgeSuffix)
+			if availName >= 8 && visibleWidth(name) > availName {
+				if s.Record.Alias != "" && visibleWidth(s.Record.Alias) <= availName {
+					name = s.Record.Alias
+				} else {
+					name = truncateDisplayWidth(name, availName)
+				}
+			}
+		}
+		row := fmt.Sprintf("%s%s%s%s%s", prefix, nameStyle, name, p.reset, badgeSuffix)
 		blk := make([]string, 0, 5)
 		blk = append(blk, row)
 		qPal := p
@@ -634,28 +769,32 @@ func renderTUIFrame(
 			qPal.blue = p.dim
 			qPal.bold = p.dim
 		}
-		blk = append(blk, RenderQuotaLines(s.Record.Provider, s.Quota, qPal, now, "     ")...)
+		blk = append(blk, RenderQuotaLinesForWidth(s.Record.Provider, s.Quota, qPal, now, "     ", effectiveWidth)...)
 		blocks[i] = blk
 	}
 
+	curRow := 1 + physicalRows(headerLines, effectiveWidth)
 	var bodyLines []string
 	if len(blocks) == 0 {
+		var emptyLine string
 		if meta.FilterQuery != "" {
-			bodyLines = append(bodyLines, fmt.Sprintf("  %sNo accounts matching %q (press Esc to clear filter)%s", p.dim, meta.FilterQuery, p.reset))
+			emptyLine = fmt.Sprintf("  %sNo accounts matching %q (press Esc to clear filter)%s", p.dim, meta.FilterQuery, p.reset)
 		} else {
-			bodyLines = append(bodyLines, fmt.Sprintf("  %sNo accounts for %s (press Tab to switch filter)%s", p.dim, filters[filterIdx].label, p.reset))
+			emptyLine = fmt.Sprintf("  %sNo accounts for %s (press Tab to switch filter)%s", p.dim, filters[filterIdx].label, p.reset)
 		}
+		bodyLines = append(bodyLines, emptyLine)
+		curRow += physicalRows([]string{emptyLine}, effectiveWidth)
 	} else {
 		startIdx, endIdx := 0, len(blocks)
 		if termHeight > 0 {
-			chromeRows := physicalRows(headerLines, termWidth) + physicalRows(footerLines, termWidth)
+			chromeRows := physicalRows(headerLines, effectiveWidth) + physicalRows(footerLines, effectiveWidth)
 			budget := termHeight - chromeRows
 			if budget < 4 {
 				budget = 4
 			}
 			totalBodyRows := 0
 			for i, b := range blocks {
-				totalBodyRows += physicalRows(b, termWidth)
+				totalBodyRows += physicalRows(b, effectiveWidth)
 				if i < len(blocks)-1 {
 					totalBodyRows++
 				}
@@ -671,11 +810,11 @@ func renderTUIFrame(
 					cur = 0
 				}
 				startIdx, endIdx = cur, cur+1
-				used := physicalRows(blocks[cur], termWidth)
+				used := physicalRows(blocks[cur], effectiveWidth)
 				for {
 					expanded := false
 					if endIdx < len(blocks) {
-						cost := physicalRows(blocks[endIdx], termWidth) + 1
+						cost := physicalRows(blocks[endIdx], effectiveWidth) + 1
 						if used+cost <= winBudget {
 							used += cost
 							endIdx++
@@ -683,7 +822,7 @@ func renderTUIFrame(
 						}
 					}
 					if startIdx > 0 {
-						cost := physicalRows(blocks[startIdx-1], termWidth) + 1
+						cost := physicalRows(blocks[startIdx-1], effectiveWidth) + 1
 						if used+cost <= winBudget {
 							used += cost
 							startIdx--
@@ -697,24 +836,58 @@ func renderTUIFrame(
 			}
 		}
 		if startIdx > 0 {
-			bodyLines = append(bodyLines, fmt.Sprintf("  %s↑ %d more above%s", p.dim, startIdx, p.reset))
+			upLine := fmt.Sprintf("  %s↑ %d more above%s", p.dim, startIdx, p.reset)
+			upRows := physicalRows([]string{upLine}, effectiveWidth)
+			layout.addRowRange(curRow, upRows, effectiveWidth, tuiHitTarget{kind: hitScrollUp, index: startIdx - 1})
+			bodyLines = append(bodyLines, upLine)
+			curRow += upRows
 		}
 		for i := startIdx; i < endIdx; i++ {
+			blkRows := physicalRows(blocks[i], effectiveWidth)
+			layout.addRowRange(curRow, blkRows, effectiveWidth, tuiHitTarget{kind: hitAccount, index: i})
 			bodyLines = append(bodyLines, blocks[i]...)
+			curRow += blkRows
 			if i < endIdx-1 {
 				bodyLines = append(bodyLines, "")
+				curRow++
 			}
 		}
 		if endIdx < len(blocks) {
-			bodyLines = append(bodyLines, fmt.Sprintf("  %s↓ %d more below%s", p.dim, len(blocks)-endIdx, p.reset))
+			downLine := fmt.Sprintf("  %s↓ %d more below%s", p.dim, len(blocks)-endIdx, p.reset)
+			downRows := physicalRows([]string{downLine}, effectiveWidth)
+			layout.addRowRange(curRow, downRows, effectiveWidth, tuiHitTarget{kind: hitScrollDown, index: endIdx})
+			bodyLines = append(bodyLines, downLine)
+			curRow += downRows
 		}
+	}
+
+	// Fill the full terminal height when known so the footer stays pinned at the bottom
+	// (especially noticeable after collapsing a mobile keyboard or expanding the terminal window).
+	if termHeight > 0 {
+		usedRows := (curRow - 1) + physicalRows(footerLines, effectiveWidth)
+		if pad := termHeight - usedRows; pad > 0 {
+			for i := 0; i < pad; i++ {
+				bodyLines = append(bodyLines, "")
+			}
+			curRow += pad
+		}
+	}
+
+	hintStartRow := curRow + physicalRows(footerPrefixLines, effectiveWidth)
+	for _, b := range footerHintLayout.hitboxes {
+		b.row += hintStartRow
+		layout.hitboxes = append(layout.hitboxes, b)
 	}
 
 	lines := make([]string, 0, len(headerLines)+len(bodyLines)+len(footerLines))
 	lines = append(lines, headerLines...)
 	lines = append(lines, bodyLines...)
 	lines = append(lines, footerLines...)
-	return strings.Join(lines, "\r\n"), physicalRows(lines, termWidth)
+	totalRows := physicalRows(lines, effectiveWidth)
+	if termHeight > 0 && totalRows > termHeight {
+		layout.shiftUp(totalRows - termHeight)
+	}
+	return strings.Join(lines, "\r\n"), totalRows, layout
 }
 
 func markMissingSlotsLoading(slots []provider.Slot) []provider.Slot {
@@ -775,10 +948,15 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		return PickAccount(in, out, opts.Title, initial, opts.UseColor, nowFn().UTC())
 	}
 
+	enterSeq, exitSeq := tuiEnterSeq, tuiExitSeq
+	if !tuiMouseEnabled() {
+		enterSeq, exitSeq = tuiEnterAltScreenSeq, tuiExitAltScreenSeq
+	}
+
 	var restoreOnce sync.Once
 	restoreTerm := func() {
 		restoreOnce.Do(func() {
-			_, _ = fmt.Fprint(out, "\x1b[?25h\x1b[?1049l")
+			_, _ = fmt.Fprint(out, exitSeq)
 			restoreRaw()
 		})
 	}
@@ -787,6 +965,10 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
+
+	resizeCh := make(chan os.Signal, 1)
+	notifyResize(resizeCh)
+	defer signal.Stop(resizeCh)
 
 	filters := buildTUIFilters(opts.ProviderNames, opts.Slots)
 	filterIdx := 0
@@ -825,6 +1007,9 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		drawMu      sync.Mutex
 		closed      bool
 		paneSummary PaneSummary
+		lastLayout  tuiLayout
+		lastTermW   int
+		lastTermH   int
 	)
 
 	syncCursorLocked := func(selectedProv, selectedID string) {
@@ -851,6 +1036,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		var sb strings.Builder
 		sb.WriteString("\x1b[H\x1b[J")
 		tw, th := terminalSize(out, in)
+		lastTermW, lastTermH = tw, th
 		aliasPrompt := ""
 		if inputMode == tuiModeAlias {
 			targetLabel := accountDisplayName(aliasTarget.Record.Alias, aliasTarget.Record.Email, aliasTarget.Record.ID)
@@ -869,7 +1055,8 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			SortMode:          sortMode,
 			AliasPrompt:       aliasPrompt,
 		}
-		frame, _ := renderTUIFrame(slots, filters, filterIdx, cursor, msg, meta, pal, nowFn().UTC(), tw, th)
+		frame, _, layout := renderTUIFrameWithLayout(slots, filters, filterIdx, cursor, msg, meta, pal, nowFn().UTC(), tw, th)
+		lastLayout = layout
 		sb.WriteString(frame)
 		_, _ = io.WriteString(out, sb.String())
 	}
@@ -880,10 +1067,12 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		closed = true
 	}
 
-	_, _ = fmt.Fprint(out, "\x1b[?1049h\x1b[?25l")
-	drawMu.Lock()
-	drawLocked(statusMsg)
-	drawMu.Unlock()
+	_, _ = fmt.Fprint(out, enterSeq)
+	func() {
+		drawMu.Lock()
+		defer drawMu.Unlock()
+		drawLocked(statusMsg)
+	}()
 
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var (
@@ -1000,9 +1189,6 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	defer func() {
 		bgCancel()
-		drawMu.Lock()
-		cancelActiveFetchLocked()
-		drawMu.Unlock()
 		bgWG.Wait()
 	}()
 
@@ -1012,6 +1198,33 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		drawMu.Unlock()
 	}
 	startPaneProbe()
+
+	// Fallback terminal size watcher: detects resizes (e.g. mobile keyboard collapse, Windows
+	// console resize, or muxes that update TIOCGWINSZ without forwarding SIGWINCH) and redraws
+	// automatically to fill the new viewport.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		ticker := time.NewTicker(tuiResizePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				tw, th := terminalSize(out, in)
+				drawMu.Lock()
+				if closed {
+					drawMu.Unlock()
+					return
+				}
+				if tw != lastTermW || th != lastTermH {
+					drawLocked(statusMsg)
+				}
+				drawMu.Unlock()
+			}
+		}
+	}()
 
 	// Persistent watch mode: periodic ticker updates countdowns and checks UsageCache cadence
 	// without ever busting freshness floors or active 429 backoffs.
@@ -1077,7 +1290,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	inputCh := make(chan inputChunk, 1)
 	readNext := make(chan struct{}, 1)
 	go func() {
-		buf := make([]byte, 32)
+		buf := make([]byte, 256)
 		for {
 			select {
 			case <-readNext:
@@ -1085,68 +1298,135 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				return
 			}
 			n, readErr := in.Read(buf)
+			var cp []byte
 			if n > 0 {
-				cp := make([]byte, n)
+				cp = make([]byte, n)
 				copy(cp, buf[:n])
-				select {
-				case inputCh <- inputChunk{data: cp}:
-				case <-bgCtx.Done():
-					return
-				}
+			}
+			select {
+			case inputCh <- inputChunk{data: cp, err: readErr}:
+			case <-bgCtx.Done():
+				return
 			}
 			if readErr != nil {
-				select {
-				case inputCh <- inputChunk{err: readErr}:
-				case <-bgCtx.Done():
-				}
 				return
 			}
 		}
 	}()
 
-	for {
-		select {
-		case readNext <- struct{}{}:
-		default:
-		}
-		var chunk inputChunk
-		select {
-		case <-ctx.Done():
-			drawMu.Lock()
-			clearAndCloseLocked()
-			drawMu.Unlock()
-			return provider.Slot{}, ErrSelectionCancelled
-		case <-sigCh:
-			drawMu.Lock()
-			clearAndCloseLocked()
-			drawMu.Unlock()
-			return provider.Slot{}, ErrSelectionCancelled
-		case chunk = <-inputCh:
-		}
-
-		if chunk.err != nil {
-			drawMu.Lock()
-			clearAndCloseLocked()
-			drawMu.Unlock()
-			if errors.Is(chunk.err, io.EOF) {
-				return provider.Slot{}, ErrSelectionCancelled
+	var (
+		pending      []byte
+		readInFlight bool
+		escTimer     *time.Timer
+		escTimerCh   <-chan time.Time
+	)
+	stopEscTimer := func() {
+		if escTimer != nil {
+			if !escTimer.Stop() {
+				select {
+				case <-escTimer.C:
+				default:
+				}
 			}
-			return provider.Slot{}, fmt.Errorf("read input: %w", chunk.err)
+			escTimer = nil
+			escTimerCh = nil
 		}
-		if len(chunk.data) == 0 {
-			continue
+	}
+	defer stopEscTimer()
+
+	// handleMouseLocked resolves a mouse event against the latest rendered hitboxes.
+	// It returns (mappedKind, handled) where mappedKind != keyNone delegates into the
+	// standard key switch, and handled == true means the mouse event was already applied
+	// or intentionally ignored.
+	handleMouseLocked := func(mev mouseEvent, vis []provider.Slot) (keyKind, bool) {
+		if inputMode == tuiModeAlias {
+			if mev.action != mousePress || mev.button != 0 {
+				return keyNone, true
+			}
+			target, ok := lastLayout.hitTest(mev.col, mev.row)
+			if ok && target.kind == hitAction {
+				return target.action, false
+			}
+			return keyNone, true
 		}
 
-		rem := chunk.data
-		for len(rem) > 0 {
+		switch mev.action {
+		case mouseWheelUp:
+			if len(vis) > 0 && cursor > 0 {
+				cursor--
+				statusMsg = ""
+				drawLocked(statusMsg)
+			}
+			return keyNone, true
+		case mouseWheelDown:
+			if len(vis) > 0 && cursor < len(vis)-1 {
+				cursor++
+				statusMsg = ""
+				drawLocked(statusMsg)
+			}
+			return keyNone, true
+		case mousePress:
+			if mev.button != 0 {
+				return keyNone, true
+			}
+		default:
+			return keyNone, true
+		}
+
+		target, ok := lastLayout.hitTest(mev.col, mev.row)
+		if !ok {
+			return keyNone, true
+		}
+		switch target.kind {
+		case hitFilterTab:
+			if target.index >= 0 && target.index < len(filters) && target.index != filterIdx {
+				filterIdx = target.index
+				cursor = 0
+				statusMsg = ""
+				drawLocked(statusMsg)
+			}
+			return keyNone, true
+		case hitSortBadge:
+			return keySort, false
+		case hitFilterPill:
+			if inputMode == tuiModeFilter {
+				return keyEsc, false
+			}
+			if filterQuery != "" {
+				filterQuery = ""
+				cursor = 0
+				statusMsg = ""
+				drawLocked(statusMsg)
+			}
+			return keyNone, true
+		case hitAccount, hitScrollUp, hitScrollDown:
+			if target.index >= 0 && target.index < len(vis) {
+				cursor = target.index
+				statusMsg = ""
+				drawLocked(statusMsg)
+			}
+			return keyNone, true
+		case hitAction:
+			return target.action, false
+		default:
+			return keyNone, true
+		}
+	}
+
+	processPending := func(final bool) (provider.Slot, bool, error) {
+		for len(pending) > 0 {
 			drawMu.Lock()
 			textMode := inputMode == tuiModeFilter || inputMode == tuiModeAlias
-			ev, consumed := nextKeyEvent(rem, textMode)
+			ev, consumed, needMore := parseNextInputEvent(pending, textMode, final)
+			if needMore {
+				drawMu.Unlock()
+				return provider.Slot{}, false, nil
+			}
 			if consumed <= 0 {
 				drawMu.Unlock()
-				break
+				return provider.Slot{}, false, nil
 			}
-			rem = rem[consumed:]
+			pending = pending[consumed:]
 			if ev.kind == keyNone {
 				drawMu.Unlock()
 				continue
@@ -1154,12 +1434,21 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 			visible = visibleTUISlots(slots, filters[filterIdx].key, filterQuery, sortMode)
 
+			if ev.kind == keyMouse {
+				mapped, handled := handleMouseLocked(ev.mouse, visible)
+				if handled || mapped == keyNone {
+					drawMu.Unlock()
+					continue
+				}
+				ev = keyEvent{kind: mapped}
+			}
+
 			if inputMode == tuiModeAlias {
 				switch ev.kind {
 				case keyCancel:
 					clearAndCloseLocked()
 					drawMu.Unlock()
-					return provider.Slot{}, ErrSelectionCancelled
+					return provider.Slot{}, true, ErrSelectionCancelled
 				case keyEsc:
 					inputMode = tuiModeNormal
 					aliasInput = ""
@@ -1202,7 +1491,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				case keyCancel:
 					clearAndCloseLocked()
 					drawMu.Unlock()
-					return provider.Slot{}, ErrSelectionCancelled
+					return provider.Slot{}, true, ErrSelectionCancelled
 				case keyEsc:
 					filterQuery = ""
 					inputMode = tuiModeNormal
@@ -1223,6 +1512,17 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					filterQuery += string(ev.ch)
 					cursor = 0
 					statusMsg = ""
+					drawLocked(statusMsg)
+					drawMu.Unlock()
+				case keySort:
+					var selProv, selID string
+					if cursor >= 0 && cursor < len(visible) {
+						selProv = visible[cursor].Record.Provider
+						selID = visible[cursor].Record.ID
+					}
+					sortMode = sortMode.next()
+					syncCursorLocked(selProv, selID)
+					statusMsg = "Sort: " + sortMode.String()
 					drawLocked(statusMsg)
 					drawMu.Unlock()
 				case keyUp:
@@ -1261,7 +1561,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 						} else {
 							clearAndCloseLocked()
 							drawMu.Unlock()
-							return picked, nil
+							return picked, true, nil
 						}
 					} else {
 						drawLocked(statusMsg)
@@ -1277,7 +1577,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			case keyCancel:
 				clearAndCloseLocked()
 				drawMu.Unlock()
-				return provider.Slot{}, ErrSelectionCancelled
+				return provider.Slot{}, true, ErrSelectionCancelled
 			case keyEsc:
 				if filterQuery != "" {
 					filterQuery = ""
@@ -1289,7 +1589,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				}
 				clearAndCloseLocked()
 				drawMu.Unlock()
-				return provider.Slot{}, ErrSelectionCancelled
+				return provider.Slot{}, true, ErrSelectionCancelled
 			case keyFilter:
 				inputMode = tuiModeFilter
 				statusMsg = ""
@@ -1394,7 +1694,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					drawMu.Lock()
 					if closed {
 						drawMu.Unlock()
-						return provider.Slot{}, ErrSelectionCancelled
+						return provider.Slot{}, true, ErrSelectionCancelled
 					}
 					if berr != nil {
 						statusMsg = "Best failed: " + ScrubError(berr)
@@ -1407,7 +1707,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					} else {
 						clearAndCloseLocked()
 						drawMu.Unlock()
-						return bestSlot, nil
+						return bestSlot, true, nil
 					}
 				} else {
 					drawMu.Unlock()
@@ -1425,13 +1725,81 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					} else {
 						clearAndCloseLocked()
 						drawMu.Unlock()
-						return picked, nil
+						return picked, true, nil
 					}
 				} else {
 					drawMu.Unlock()
 				}
 			default:
 				drawMu.Unlock()
+			}
+		}
+		if len(pending) == 0 {
+			pending = pending[:0]
+		}
+		return provider.Slot{}, false, nil
+	}
+
+	for {
+		if !readInFlight {
+			select {
+			case readNext <- struct{}{}:
+				readInFlight = true
+			default:
+			}
+		}
+		select {
+		case <-ctx.Done():
+			drawMu.Lock()
+			clearAndCloseLocked()
+			drawMu.Unlock()
+			return provider.Slot{}, ErrSelectionCancelled
+		case <-sigCh:
+			drawMu.Lock()
+			clearAndCloseLocked()
+			drawMu.Unlock()
+			return provider.Slot{}, ErrSelectionCancelled
+		case <-resizeCh:
+			func() {
+				drawMu.Lock()
+				defer drawMu.Unlock()
+				drawLocked(statusMsg)
+			}()
+		case <-escTimerCh:
+			escTimer = nil
+			escTimerCh = nil
+			if slot, done, retErr := processPending(true); done {
+				return slot, retErr
+			}
+		case chunk := <-inputCh:
+			readInFlight = false
+			stopEscTimer()
+			if len(chunk.data) > 0 {
+				pending = append(pending, chunk.data...)
+			}
+			if chunk.err != nil {
+				if len(pending) > 0 {
+					if slot, done, retErr := processPending(true); done {
+						return slot, retErr
+					}
+				}
+				drawMu.Lock()
+				clearAndCloseLocked()
+				drawMu.Unlock()
+				if errors.Is(chunk.err, io.EOF) {
+					return provider.Slot{}, ErrSelectionCancelled
+				}
+				return provider.Slot{}, fmt.Errorf("read input: %w", chunk.err)
+			}
+			if len(pending) == 0 {
+				continue
+			}
+			if slot, done, retErr := processPending(false); done {
+				return slot, retErr
+			}
+			if len(pending) > 0 && escTimer == nil {
+				escTimer = time.NewTimer(pendingFlushTimeout(pending))
+				escTimerCh = escTimer.C
 			}
 		}
 	}
