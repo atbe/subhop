@@ -16,6 +16,7 @@ const defaultWatchTickInterval = 5 * time.Second
 func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("watch")
 	provFlag := fs.String("provider", a.Settings.DefaultProvider, "initial provider tab filter (claude|agy|codex)")
+	layoutFlag := fs.String("layout", g.Layout, "initial TUI layout (matrix|table|split|cards|classic)")
 	intervalFlag := fs.Duration("interval", defaultWatchTickInterval, "local redraw and cache-cadence poll check interval")
 	autoFlag := fs.Bool("auto", false, "automatically switch away when an active account hits its configured limit")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -23,12 +24,17 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 
 	if err := fs.Parse(reorderFlags(args, map[string]bool{
 		"provider": true,
+		"layout":   true,
 		"interval": true,
 	})); err != nil {
 		return 2
 	}
 	g.NoColor = *noColor
 	g.Color = *forceColor
+	initialLayout, lerr := a.resolveTUILayout(*layoutFlag)
+	if lerr != nil {
+		return a.fail(g, 2, lerr)
+	}
 
 	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
 	if provFilter == "" && fs.NArg() == 1 && a.isProviderName(fs.Arg(0)) {
@@ -82,14 +88,16 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 		title = "subhop watch [auto]"
 	}
 	err = RunWatchTUI(ctx, a.Stdin, a.Stdout, PickOptions{
-		HeaderTitle:   title,
-		InitialFilter: provFilter,
-		ProviderNames: a.Registry.Names(),
-		Slots:         cachedSlots,
-		UseColor:      a.useColor(g),
-		Now:           a.Now,
-		TickInterval:  *intervalFlag,
-		InitialFetch:  initialFetch,
+		HeaderTitle:    title,
+		InitialFilter:  provFilter,
+		InitialLayout:  initialLayout,
+		OnLayoutChange: a.persistTUILayout,
+		ProviderNames:  a.Registry.Names(),
+		Slots:          cachedSlots,
+		UseColor:       a.useColor(g),
+		Now:            a.Now,
+		TickInterval:   *intervalFlag,
+		InitialFetch:   initialFetch,
 		// AutoRefresh checks UsageCache.NeedsFetch(..., force=false) so watch NEVER busts
 		// 180s Claude floor, 60s Agy floor, or active 429 backoffs.
 		AutoRefresh: func(actx context.Context) ([]provider.Slot, bool, error) {

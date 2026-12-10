@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	winEnableProcessedInput uint32 = 0x0001
-	winEnableLineInput      uint32 = 0x0002
-	winEnableEchoInput      uint32 = 0x0004
-	winEnableVTInput        uint32 = 0x0200
-	winEnableVTOutput       uint32 = 0x0004
+	winEnableProcessedInput     uint32 = 0x0001
+	winEnableLineInput          uint32 = 0x0002
+	winEnableEchoInput          uint32 = 0x0004
+	winEnableVTInput            uint32 = 0x0200
+	winEnableVTOutput           uint32 = 0x0004
+	winDisableNewlineAutoReturn uint32 = 0x0008
 )
 
 var (
@@ -115,12 +116,19 @@ func enableOutputVT(out io.Writer) func() {
 	if r1 == 0 {
 		return func() {}
 	}
-	if oldMode&winEnableVTOutput != 0 {
+	wantMode := oldMode | winEnableVTOutput | winDisableNewlineAutoReturn
+	if oldMode == wantMode {
 		return func() {}
 	}
-	r2, _, _ := procSetConsoleMode.Call(fd, uintptr(oldMode|winEnableVTOutput))
+	r2, _, _ := procSetConsoleMode.Call(fd, uintptr(wantMode))
 	if r2 == 0 {
-		return func() {}
+		if oldMode&winEnableVTOutput != 0 {
+			return func() {}
+		}
+		r2, _, _ = procSetConsoleMode.Call(fd, uintptr(oldMode|winEnableVTOutput))
+		if r2 == 0 {
+			return func() {}
+		}
 	}
 	return func() {
 		_, _, _ = procSetConsoleMode.Call(fd, uintptr(oldMode))

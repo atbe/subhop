@@ -4,6 +4,18 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.8.0
+
+- Added 5 switchable, responsive TUI layouts with live keyboard (`v` forward, `V` backward) and clickable `[view:...]` header / footer switching (`internal/cli/tui_layouts.go`, `internal/cli/tui.go`, `internal/cli/tui_mouse.go`):
+  - `matrix` (new default): dual-window side-by-side `5h │ 7d` rows per model family with vertical selection rail (`┃`/`│`), cutting multi-window height in half while keeping 5h vs 7d headroom immediately comparable.
+  - `table`: crisp 1-line-per-account aligned column table (`#`, `PROV`, `ACCOUNT`, `BINDING QUOTA`, `OTHER WINDOWS`, `RESET`, `PACE`) adapting cleanly across wide, medium, and mobile widths.
+  - `split`: master-detail inspector (2-column side-by-side on wide terminals `>= 94` cols, stacked top/bottom on narrower screens) pairing a compact scrollable account list with a rounded bordered Inspector card showing binding bottleneck, exact local reset times, and burn-rate projections.
+  - `cards`: rounded Unicode bento cards (`╭─╮│╰─╯`) in a responsive 2-column grid (`>= 92` cols) or 1-column stack with 2D mouse/touch hitboxes, equalized pair heights, and state-colored borders.
+  - `classic`: full v0.7.0 expanded vertical view preserved for users who want verbose timestamps on every row.
+- Added atomic layout preference persistence (`tui_layout` in `config.json` under `ToolLock`, `subhop config get/set tui_layout`, `SUBHOP_LAYOUT` env override, and `--layout` flag on `subhop`, `subhop use`, and `subhop watch`, plus bash/zsh/fish completions).
+- Made header and footer divider rules span full terminal width, aligned `RenderCompactSlotSummary` countdowns to the binding bucket's reset time, tightened `< 44`-col mobile footer bars, and guarded ultra-short viewports (`38x8`) against scroll-hint height overflow.
+- Added unit and real Linux PTY tests covering all 5 layouts across 7 viewport sizes, 2D bento-card hitboxes, split inspector rendering, keyboard/click layout cycling, resize transitions, and config/env round-trips.
+
 ## v0.7.0
 
 - Eliminated TUI flicker, mosh redraw churn, and mouse/resize race conditions (`internal/cli/tui.go`, `internal/cli/tui_mouse.go`, `internal/cli/render.go`, `internal/cli/picker_windows.go`):

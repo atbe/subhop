@@ -173,6 +173,7 @@ Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` c
 ```sh
 subhop watch
 subhop watch --provider agy --interval 5s
+subhop watch --layout cards
 subhop watch --auto
 ```
 
@@ -180,6 +181,7 @@ Keys (shared with the interactive `subhop` picker where applicable):
 - `↑` / `↓` (`j` / `k`), `PgUp` / `PgDn`, `Home` / `End` (`g` / `G`): move selection
 - `/`: live fuzzy filter matching alias, email, provider, or plan (`Esc` clears filter first)
 - `s`: cycle sort order (`default` -> `headroom` -> `reset`)
+- `v` / `V`: cycle forward/backward through 5 built-in layouts (`matrix`, `table`, `split`, `cards`, `classic`), automatically persisted to `config.json` (`tui_layout`; override with `--layout` or `SUBHOP_LAYOUT`)
 - `Enter`: switch to highlighted account in-place
 - `b`: switch active tab/highlighted provider to its `--best` account (non-blocking, `Ctrl+C` cancels immediately)
 - `a`: set or edit alias inline without leaving the TUI
@@ -190,7 +192,7 @@ Keys (shared with the interactive `subhop` picker where applicable):
 - `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex`)
 - `1`-`9`: jump to slot
 - `q` / `Esc` / `Ctrl+C`: quit cleanly and restore terminal state
-- Mouse & touch (SGR 1006 / X10): click or tap provider tabs, `[sort:...]`, account rows (highlights without accidental switching), scroll wheel / swipe-scroll, empty-state `[Clear filter]` / `[Show All]` buttons, and keycap footer actions (press-and-release with drag-off cancellation); set `SUBHOP_NO_MOUSE=1` to opt out of mouse capture
+- Mouse & touch (SGR 1006 / X10): click or tap provider tabs, `[sort:...]`, `[view:...]`, account rows or 2-column bento cards (highlights without accidental switching), scroll wheel / swipe-scroll, empty-state `[Clear filter]` / `[Show All]` buttons, and keycap footer actions (press-and-release with drag-off cancellation); set `SUBHOP_NO_MOUSE=1` to opt out of mouse capture
 
 ### `subhop reload`
 

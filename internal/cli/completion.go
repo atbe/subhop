@@ -127,7 +127,7 @@ _subhop_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmds="status statusline whoami current active list ls use switch best auto watch add login remove rm alias disable enable priority usage rotate run reload export import backup restore rebuild init doctor config completion shell-init upgrade update verify version help"
-  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
+  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -156,6 +156,10 @@ _subhop_completions() {
       COMPREPLY=( $(compgen -W "compact short json" -- "${cur}") )
       return 0
       ;;
+    --layout)
+      COMPREPLY=( $(compgen -W "matrix table split cards classic" -- "${cur}") )
+      return 0
+      ;;
     --mux)
       COMPREPLY=( $(compgen -W "auto rex tmux" -- "${cur}") )
       return 0
@@ -165,7 +169,7 @@ _subhop_completions() {
   case "${cmd}" in
     use|switch|remove|rm|alias|run|disable|enable|priority)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
         local prov="" cand=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
@@ -198,7 +202,7 @@ _subhop_completions() {
       ;;
     watch)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --interval --auto --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --layout --interval --auto --no-color --color" -- "${cur}") )
       else
         COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
@@ -291,7 +295,7 @@ _subhop_config_keys() {
     auto_reload auto_failover auto_providers auto_strategy auto_bucket \
     auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec \
     auto_max_switches_per_hour auto_interval_sec auto_failover_reload \
-    default_provider default_strategy storage_mode agy_desktop_sync \
+    default_provider default_strategy tui_layout storage_mode agy_desktop_sync \
     warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check \
     share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention
 }
@@ -348,6 +352,7 @@ _subhop() {
     use|switch)
       _arguments \
         '--provider[Target provider]:provider:_subhop_providers' \
+        '--layout[TUI layout]:layout:(matrix table split cards classic)' \
         '--best[Select and switch to best healthy account]' \
         '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
@@ -398,6 +403,7 @@ _subhop() {
     watch)
       _arguments \
         '--provider[Initial provider tab filter]:provider:_subhop_providers' \
+        '--layout[TUI layout]:layout:(matrix table split cards classic)' \
         '--interval[Refresh check interval]:duration:' \
         '--auto[Auto-failover when active account hits limit]' \
         '--no-color[Disable ANSI colors]' \
@@ -529,8 +535,9 @@ complete -c subhop -n "__fish_seen_subcommand_from statusline" -l no-color -d "D
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l fix -d "Safely repair deterministic local issues"
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l dry-run -d "Preview repairs without modifying files"
 complete -c subhop -n "__fish_seen_subcommand_from config" -n "not __fish_seen_subcommand_from get set" -a "get set" -d "Get or set a config key"
-complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
+complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
 complete -c subhop -n "__fish_seen_subcommand_from auto" -n "not __fish_seen_subcommand_from status tick run on off enable disable install uninstall" -a "status tick run on off enable disable install uninstall" -d "Auto-failover subcommand"
 complete -c subhop -n "__fish_seen_subcommand_from watch" -l auto -d "Auto-failover when active account hits limit"
+complete -c subhop -n "__fish_seen_subcommand_from watch use switch" -l layout -xa "matrix table split cards classic" -d "Interactive TUI layout"
 complete -c subhop -n "__fish_seen_subcommand_from statusline best auto use switch watch doctor disable enable priority run" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
 `
