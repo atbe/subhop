@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"os"
 	"syscall"
 	"unsafe"
 )
@@ -60,3 +61,5 @@ func enableFileRawMode(fd uintptr) (func(), error) {
 func platformTerminalSize(_ uintptr) (int, int) {
 	return 0, 0
 }
+
+func notifyResize(_ chan<- os.Signal) {}

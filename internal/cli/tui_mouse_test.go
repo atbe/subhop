@@ -1,0 +1,942 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
+)
+
+func sgrPress(btn, col, row int) []byte {
+	return []byte(fmt.Sprintf("\x1b[<%d;%d;%dM", btn, col, row))
+}
+
+func sgrRelease(btn, col, row int) []byte {
+	return []byte(fmt.Sprintf("\x1b[<%d;%d;%dm", btn, col, row))
+}
+
+func x10Mouse(cb, col, row int) []byte {
+	return []byte{0x1b, '[', 'M', byte(cb + 32), byte(col + 32), byte(row + 32)}
+}
+
+// stripANSI removes ANSI CSI escape sequences so tests can verify exact terminal cell layout.
+func stripANSI(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) {
+				b := s[i]
+				i++
+				if b >= '@' && b <= '~' {
+					break
+				}
+			}
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
+// simulateTerminalGrid simulates VT100/DECAWM line wrapping and bottom-edge scrolling
+// for a rendered TUI frame, returning 0-indexed rows (row 0 = terminal row 1) of runes.
+func simulateTerminalGrid(frame string, termWidth, termHeight int) [][]rune {
+	if termWidth < 1 {
+		termWidth = 80
+	}
+	logicalLines := strings.Split(frame, "\r\n")
+	var rows [][]rune
+	for _, line := range logicalLines {
+		plain := []rune(stripANSI(line))
+		if len(plain) == 0 {
+			rows = append(rows, nil)
+			continue
+		}
+		for pos := 0; pos < len(plain); pos += termWidth {
+			end := pos + termWidth
+			if end > len(plain) {
+				end = len(plain)
+			}
+			row := make([]rune, end-pos)
+			copy(row, plain[pos:end])
+			rows = append(rows, row)
+		}
+	}
+	if termHeight > 0 && len(rows) > termHeight {
+		rows = rows[len(rows)-termHeight:]
+	}
+	return rows
+}
+
+// gridTextForTarget concatenates the visible runes covered by every hitbox matching target.
+func gridTextForTarget(grid [][]rune, layout tuiLayout, target tuiHitTarget) string {
+	var out strings.Builder
+	for _, b := range layout.hitboxes {
+		if b.target != target {
+			continue
+		}
+		if b.row < 1 || b.row > len(grid) {
+			continue
+		}
+		rowRunes := grid[b.row-1]
+		for col := b.colStart; col <= b.colEnd; col++ {
+			if col-1 >= 0 && col-1 < len(rowRunes) {
+				out.WriteRune(rowRunes[col-1])
+			}
+		}
+	}
+	return out.String()
+}
+
+// firstHitCoords returns the first 1-based (col, row) matching target in layout.
+func firstHitCoords(t *testing.T, layout tuiLayout, target tuiHitTarget) (int, int) {
+	t.Helper()
+	for _, b := range layout.hitboxes {
+		if b.target == target {
+			return b.colStart, b.row
+		}
+	}
+	t.Fatalf("no hitbox found for target %+v", target)
+	return 0, 0
+}
+
+func mouseTestSlots(now time.Time) []provider.Slot {
+	r5 := now.Add(2*time.Hour + 15*time.Minute)
+	r7 := now.Add(4*24*time.Hour + 3*time.Hour)
+	rSoon := now.Add(40 * time.Minute)
+	rem82, rem45, rem95, rem30 := 82.0, 45.0, 95.0, 30.0
+	return []provider.Slot{
+		{
+			Number: 1,
+			Active: true,
+			Record: store.AccountRecord{
+				ID: "cl_work", Provider: "claude", Alias: "work", Email: "work@example.com", Plan: "max",
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider: "claude", AccountID: "cl_work", Source: "api", BindingRemPct: &rem82, FetchedAt: now,
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 82, ResetsAt: &r5},
+					{ID: "7d", Group: "Claude", Window: "weekly", RemainingPct: 89, ResetsAt: &r7},
+				},
+			},
+		},
+		{
+			Number: 2,
+			Active: true,
+			Record: store.AccountRecord{
+				ID: "ag_main", Provider: "agy", Alias: "main", Email: "main@example.com", AuthMethod: "consumer",
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider: "agy", AccountID: "ag_main", Source: "cli", BindingRemPct: &rem45, FetchedAt: now,
+				Buckets: []provider.Bucket{
+					{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 45, ResetsAt: &rSoon},
+					{ID: "3p-5h", Group: "Claude and GPT models", Window: "5h", RemainingPct: 60, ResetsAt: &r5},
+				},
+			},
+		},
+		{
+			Number: 3,
+			Record: store.AccountRecord{
+				ID: "ag_alt", Provider: "agy", Alias: "alt", Email: "alt@example.com", AuthMethod: "consumer",
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider: "agy", AccountID: "ag_alt", Source: "cli", BindingRemPct: &rem95, FetchedAt: now,
+				Buckets: []provider.Bucket{
+					{ID: "gemini-5h", Group: "Gemini Models", Window: "5h", RemainingPct: 95, ResetsAt: &r7},
+				},
+			},
+		},
+		{
+			Number: 4,
+			Active: true,
+			Record: store.AccountRecord{
+				ID: "cx_dev", Provider: "codex", Alias: "dev", Email: "dev@example.com", Plan: "pro",
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider: "codex", AccountID: "cx_dev", Source: "api", BindingRemPct: &rem30, FetchedAt: now,
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "Codex", Window: "5h", RemainingPct: 30, ResetsAt: &r5},
+				},
+			},
+		},
+	}
+}
+
+type mouseSyncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *mouseSyncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *mouseSyncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func waitForMouseOutput(t *testing.T, buf *mouseSyncBuffer, substr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if strings.Contains(stripANSI(buf.String()), substr) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in TUI output:\n%s", substr, stripANSI(buf.String()))
+}
+
+func TestMouseSGRParsing(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  []byte
+		want []keyEvent
+	}{
+		{
+			name: "left_press_and_release",
+			raw:  append(sgrPress(0, 12, 1), sgrRelease(0, 12, 1)...),
+			want: []keyEvent{
+				{kind: keyMouse, mouse: mouseEvent{action: mousePress, button: 0, col: 12, row: 1}},
+				{kind: keyMouse, mouse: mouseEvent{action: mouseRelease, button: 0, col: 12, row: 1}},
+			},
+		},
+		{
+			name: "large_coords_beyond_223",
+			raw:  sgrPress(0, 260, 140),
+			want: []keyEvent{
+				{kind: keyMouse, mouse: mouseEvent{action: mousePress, button: 0, col: 260, row: 140}},
+			},
+		},
+		{
+			name: "middle_and_right_with_modifiers",
+			raw:  append(sgrPress(1|4, 5, 6), sgrPress(2|16, 7, 8)...),
+			want: []keyEvent{
+				{kind: keyMouse, mouse: mouseEvent{action: mousePress, button: 1, col: 5, row: 6}},
+				{kind: keyMouse, mouse: mouseEvent{action: mousePress, button: 2, col: 7, row: 8}},
+			},
+		},
+		{
+			name: "wheel_up_and_down_with_and_without_modifiers",
+			raw:  bytes.Join([][]byte{sgrPress(64, 10, 5), sgrPress(65, 10, 5), sgrPress(68, 10, 5), sgrPress(81, 10, 5)}, nil),
+			want: []keyEvent{
+				{kind: keyMouse, mouse: mouseEvent{action: mouseWheelUp, col: 10, row: 5}},
+				{kind: keyMouse, mouse: mouseEvent{action: mouseWheelDown, col: 10, row: 5}},
+				{kind: keyMouse, mouse: mouseEvent{action: mouseWheelUp, col: 10, row: 5}},
+				{kind: keyMouse, mouse: mouseEvent{action: mouseWheelDown, col: 10, row: 5}},
+			},
+		},
+		{
+			name: "drag_motion_and_horizontal_wheel_and_wheel_release_ignored",
+			raw:  bytes.Join([][]byte{sgrPress(32, 10, 5), sgrPress(35, 10, 5), sgrPress(66, 10, 5), sgrPress(67, 10, 5), sgrRelease(64, 10, 5), []byte("\x1b[A")}, nil),
+			want: []keyEvent{{kind: keyUp}},
+		},
+		{
+			name: "invalid_sgr_sequences_never_leak_digits",
+			raw:  []byte("\x1b[<;;M\x1b[<??;1M\x1b[<0;0;1M\x1b[<0;1;0M\x1b[<0;1M\x1b[<0;1;2;3M\x1b[<999999999;1;1M\x1b[B"),
+			want: []keyEvent{{kind: keyDown}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseKeyEvents(tc.raw)
+			if len(got) != len(tc.want) {
+				t.Fatalf("parseKeyEvents(%q) len=%d (%+v), want len=%d (%+v)", tc.raw, len(got), got, len(tc.want), tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("event[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+
+	// Verify malformed SGR sequences also do not leak runes in textMode.
+	ev, n := nextKeyEvent([]byte("\x1b[<0;0;1Mq"), true)
+	if n != len("\x1b[<0;0;1M") || ev.kind != keyNone {
+		t.Fatalf("malformed SGR in textMode: ev=%+v n=%d", ev, n)
+	}
+}
+
+func TestMouseX10Parsing(t *testing.T) {
+	// Include payload bytes matching ASCII 'q' (col=81) and '1' (row=17) to ensure
+	// X10 sequences are consumed as 6 bytes and never leak cancel/jump keys.
+	raw := bytes.Join([][]byte{
+		x10Mouse(0, 81, 17),          // left press at col='q'-32, row='1'-32
+		x10Mouse(3, 81, 17),          // release
+		x10Mouse(64, 10, 4),          // wheel up
+		x10Mouse(65, 10, 4),          // wheel down
+		x10Mouse(32, 10, 4),          // motion (ignored)
+		{0x1b, '[', 'M', 32, 32, 32}, // invalid col=0,row=0 (ignored, 6 bytes consumed)
+		[]byte("\x1b[A"),
+	}, nil)
+
+	want := []keyEvent{
+		{kind: keyMouse, mouse: mouseEvent{action: mousePress, button: 0, col: 81, row: 17}},
+		{kind: keyMouse, mouse: mouseEvent{action: mouseRelease, button: 3, col: 81, row: 17}},
+		{kind: keyMouse, mouse: mouseEvent{action: mouseWheelUp, col: 10, row: 4}},
+		{kind: keyMouse, mouse: mouseEvent{action: mouseWheelDown, col: 10, row: 4}},
+		{kind: keyUp},
+	}
+
+	got := parseKeyEvents(raw)
+	if len(got) != len(want) {
+		t.Fatalf("X10 parse len=%d (%+v), want len=%d (%+v)", len(got), got, len(want), want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("X10 event[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestInputStreamSplitReadsAndEscapeDisambiguation(t *testing.T) {
+	// 1) Bare Escape waits when final=false, emits keyEsc when final=true.
+	ev, n, needMore := parseNextInputEvent([]byte{0x1b}, false, false)
+	if !needMore || n != 0 || ev.kind != keyNone {
+		t.Fatalf("bare ESC with final=false: ev=%+v n=%d needMore=%v", ev, n, needMore)
+	}
+	ev, n, needMore = parseNextInputEvent([]byte{0x1b}, false, true)
+	if needMore || n != 1 || ev.kind != keyEsc {
+		t.Fatalf("bare ESC with final=true: ev=%+v n=%d needMore=%v", ev, n, needMore)
+	}
+
+	// 2) Split SGR mouse across 3 reads reassembles cleanly without emitting Escape.
+	var pending []byte
+	for _, part := range [][]byte{{0x1b}, []byte("[<0;12"), []byte(";4M")} {
+		pending = append(pending, part...)
+		ev, n, needMore = parseNextInputEvent(pending, false, false)
+		if string(part) != ";4M" {
+			if !needMore || n != 0 {
+				t.Fatalf("partial SGR %q: expected needMore=true n=0, got needMore=%v n=%d ev=%+v", pending, needMore, n, ev)
+			}
+			continue
+		}
+		if needMore || n != len(pending) || ev.kind != keyMouse || ev.mouse != (mouseEvent{action: mousePress, button: 0, col: 12, row: 4}) {
+			t.Fatalf("reassembled SGR %q: got ev=%+v n=%d needMore=%v", pending, ev, n, needMore)
+		}
+	}
+
+	// 3) Split X10 mouse across 3 reads reassembles cleanly.
+	pending = nil
+	for _, part := range [][]byte{[]byte("\x1b["), []byte("M !"), []byte("#")} {
+		pending = append(pending, part...)
+		ev, n, needMore = parseNextInputEvent(pending, false, false)
+		if string(part) != "#" {
+			if !needMore || n != 0 {
+				t.Fatalf("partial X10 %q: expected needMore=true n=0, got needMore=%v n=%d", pending, needMore, n)
+			}
+			continue
+		}
+		if needMore || n != 6 || ev.kind != keyMouse || ev.mouse != (mouseEvent{action: mousePress, button: 0, col: 1, row: 3}) {
+			t.Fatalf("reassembled X10 %q: got ev=%+v n=%d needMore=%v", pending, ev, n, needMore)
+		}
+	}
+
+	// 4) Split arrow key and SS3 arrow key reassemble cleanly.
+	if _, _, nm := parseNextInputEvent([]byte("\x1b["), false, false); !nm {
+		t.Fatal("expected ESC [ to request more bytes")
+	}
+	if _, _, nm := parseNextInputEvent([]byte("\x1bO"), false, false); !nm {
+		t.Fatal("expected ESC O to request more bytes")
+	}
+	if ev, n, nm := parseNextInputEvent([]byte("\x1bOA"), false, false); nm || n != 3 || ev.kind != keyUp {
+		t.Fatalf("expected SS3 Up, got ev=%+v n=%d nm=%v", ev, n, nm)
+	}
+
+	// 5) Escape followed by another key (or another Escape) parses both without blocking.
+	evs := parseKeyEvents([]byte{0x1b, 'q'})
+	if len(evs) != 2 || evs[0].kind != keyEsc || evs[1].kind != keyCancel {
+		t.Fatalf("ESC+q parsed as %+v", evs)
+	}
+	evs = parseKeyEvents([]byte{0x1b, 0x1b})
+	if len(evs) != 2 || evs[0].kind != keyEsc || evs[1].kind != keyEsc {
+		t.Fatalf("double ESC parsed as %+v", evs)
+	}
+
+	// 6) Truncated SGR/X10 on final=true discards cleanly without leaking trailing digits.
+	if ev, n, nm := parseNextInputEvent([]byte("\x1b[<0;12"), false, true); nm || n != 7 || ev.kind != keyNone {
+		t.Fatalf("truncated SGR final flush: ev=%+v n=%d nm=%v", ev, n, nm)
+	}
+	if ev, n, nm := parseNextInputEvent([]byte("\x1b[M 1"), false, true); nm || n != 5 || ev.kind != keyNone {
+		t.Fatalf("truncated X10 final flush: ev=%+v n=%d nm=%v", ev, n, nm)
+	}
+}
+
+func TestTUIHitboxLayoutWideAndNarrowMobile(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+
+	cases := []struct {
+		name       string
+		width      int
+		height     int
+		useColor   bool
+		persistent bool
+		filterQ    string
+		filterAct  bool
+	}{
+		{name: "wide_watch_color", width: 100, height: 30, useColor: true, persistent: true},
+		{name: "standard_picker_nocolor", width: 80, height: 26, useColor: false, persistent: false},
+		{name: "mobile_44_watch_color", width: 44, height: 36, useColor: true, persistent: true},
+		{name: "mobile_52_picker_color", width: 52, height: 34, useColor: true, persistent: false, filterQ: "a", filterAct: false},
+		{name: "mobile_46_filter_active", width: 46, height: 34, useColor: true, persistent: true, filterQ: "cl", filterAct: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := tuiFrameMeta{
+				HeaderTitle:       "subhop watch",
+				Persistent:        tc.persistent,
+				HasBest:           true,
+				HasAlias:          true,
+				HasToggleDisabled: true,
+				HasReload:         true,
+				FilterQuery:       tc.filterQ,
+				FilterActive:      tc.filterAct,
+				SortMode:          tuiSortDefault,
+			}
+			frame, _, layout := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", meta, makePalette(tc.useColor), now, tc.width, tc.height)
+			grid := simulateTerminalGrid(frame, tc.width, tc.height)
+
+			// Verify every provider tab hitbox maps to the exact rendered tab label on the simulated terminal grid!
+			for i, f := range defaultTUIFilters {
+				gotText := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitFilterTab, index: i})
+				wantSub := f.label
+				if !strings.Contains(gotText, wantSub) {
+					t.Fatalf("tab %d (%s) hitbox text = %q, want substring %q (width=%d)", i, f.label, gotText, wantSub, tc.width)
+				}
+				// Verify hitTest returns this tab for every cell covered by its hitboxes.
+				for _, b := range layout.hitboxes {
+					if b.target == (tuiHitTarget{kind: hitFilterTab, index: i}) {
+						for col := b.colStart; col <= b.colEnd; col++ {
+							ht, ok := layout.hitTest(col, b.row)
+							if !ok || ht != b.target {
+								t.Fatalf("hitTest(%d,%d) = (%+v,%v), want %+v", col, b.row, ht, ok, b.target)
+							}
+						}
+					}
+				}
+			}
+
+			// Verify sort badge hitbox maps to exact "[sort:default]" text even when wrapped onto row 2.
+			if gotSort := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitSortBadge}); gotSort != "[sort:default]" {
+				t.Fatalf("sort badge hitbox text = %q, want %q", gotSort, "[sort:default]")
+			}
+
+			// Verify filter pill hitbox when present.
+			if tc.filterAct {
+				wantPill := "[/" + tc.filterQ + "_]"
+				if gotPill := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitFilterPill}); gotPill != wantPill {
+					t.Fatalf("active filter pill hitbox text = %q, want %q", gotPill, wantPill)
+				}
+			} else if tc.filterQ != "" {
+				wantPill := "[filter:" + tc.filterQ + "]"
+				if gotPill := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitFilterPill}); gotPill != wantPill {
+					t.Fatalf("filter pill hitbox text = %q, want %q", gotPill, wantPill)
+				}
+			}
+
+			// Verify footer action hitboxes map to their exact visible text even when wrapped across rows!
+			if tc.filterAct {
+				for action, wantLabel := range map[keyKind]string{
+					keyEnter:     "Enter select",
+					keyBackspace: "Backspace edit",
+					keyEsc:       "Esc clear",
+				} {
+					if got := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitAction, action: action}); got != wantLabel {
+						t.Fatalf("filter footer action %v hitbox text = %q, want %q", action, got, wantLabel)
+					}
+				}
+			} else {
+				wantQuit := "q/Esc cancel"
+				if tc.persistent {
+					wantQuit = "q/Esc quit"
+				}
+				for action, wantLabel := range map[keyKind]string{
+					keyEnter:          "Enter switch",
+					keyBest:           "b best",
+					keyFilter:         "/ filter",
+					keySort:           "s sort",
+					keyAlias:          "a alias",
+					keyToggleDisabled: "d disable",
+					keyRefresh:        "r refresh",
+					keyReload:         "R reload",
+					keyTab:            "Tab",
+					keyCancel:         wantQuit,
+				} {
+					if got := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitAction, action: action}); got != wantLabel {
+						t.Fatalf("footer action %v hitbox text = %q, want %q", action, got, wantLabel)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTUIHitboxWindowedScrollHintsAndAccountRows(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	rem := 70.0
+	var slots []provider.Slot
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("cl_%d", i+1)
+		slots = append(slots, provider.Slot{
+			Number: i + 1,
+			Active: i == 0,
+			Record: store.AccountRecord{
+				ID: id, Provider: "claude", Alias: fmt.Sprintf("acct%d", i+1), Email: fmt.Sprintf("u%d@example.com", i+1),
+			},
+			Quota: &provider.QuotaSnapshot{
+				Provider: "claude", AccountID: id, Source: "api", BindingRemPct: &rem, FetchedAt: now,
+				Buckets: []provider.Bucket{
+					{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: rem},
+				},
+			},
+		})
+	}
+
+	// Render with cursor=3 in a short 60x13 terminal so both "more above" and "more below" appear.
+	frame, _, layout := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 3, "", tuiFrameMeta{
+		HeaderTitle: "subhop watch",
+		Persistent:  true,
+	}, makePalette(true), now, 60, 13)
+	grid := simulateTerminalGrid(frame, 60, 13)
+
+	var foundUp, foundDown, foundCursorAcct bool
+	for _, b := range layout.hitboxes {
+		switch b.target.kind {
+		case hitScrollUp:
+			foundUp = true
+			rowStr := string(grid[b.row-1])
+			if !strings.Contains(rowStr, "more above") {
+				t.Fatalf("hitScrollUp row %d = %q, want 'more above'", b.row, rowStr)
+			}
+			if b.target.index < 0 || b.target.index >= 3 {
+				t.Fatalf("hitScrollUp jump index = %d, expected in [0,2]", b.target.index)
+			}
+		case hitScrollDown:
+			foundDown = true
+			rowStr := string(grid[b.row-1])
+			if !strings.Contains(rowStr, "more below") {
+				t.Fatalf("hitScrollDown row %d = %q, want 'more below'", b.row, rowStr)
+			}
+			if b.target.index <= 3 || b.target.index >= len(slots) {
+				t.Fatalf("hitScrollDown jump index = %d, expected in [4,5]", b.target.index)
+			}
+		case hitAccount:
+			if b.target.index == 3 {
+				foundCursorAcct = true
+			}
+			if b.colStart != 1 || b.colEnd != 60 {
+				t.Fatalf("account hitbox cols = [%d,%d], want [1,60]", b.colStart, b.colEnd)
+			}
+		}
+	}
+	if !foundUp || !foundDown || !foundCursorAcct {
+		t.Fatalf("expected scrollUp=%v scrollDown=%v cursorAcct=%v\nframe:\n%s", foundUp, foundDown, foundCursorAcct, stripANSI(frame))
+	}
+}
+
+func TestTUIHitboxOverflowShiftOnTinyScreen(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+
+	// 40x8 is shorter than header+1 account+footer so the bottom of the frame stays visible
+	// while top lines scroll off; footer hitboxes MUST still match the simulated scrolled grid.
+	frame, totalRows, layout := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+		HeaderTitle: "subhop watch",
+		Persistent:  true,
+	}, makePalette(false), now, 40, 8)
+	if totalRows <= 8 {
+		t.Fatalf("expected totalRows > 8 to exercise overflow shift, got %d", totalRows)
+	}
+	grid := simulateTerminalGrid(frame, 40, 8)
+	if got := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitAction, action: keyCancel}); got != "q/Esc quit" {
+		t.Fatalf("overflow-shifted footer quit hitbox text = %q, want %q", got, "q/Esc quit")
+	}
+}
+
+func TestTUIMouseTapTargetsWatchAndPickerModes(t *testing.T) {
+	origRaw := enableRawMode
+	enableRawMode = func(_ io.Reader) (func(), error) { return func() {}, nil }
+	defer func() { enableRawMode = origRaw }()
+
+	t.Setenv("COLUMNS", "50")
+	t.Setenv("LINES", "34")
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+
+	t.Run("watch_tabs_sort_account_select_wheel_footer_actions_and_cleanup", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+
+		var (
+			out          mouseSyncBuffer
+			switchCalls  atomic.Int32
+			lastSwitched sync.Mutex
+			switchedID   string
+			bestCalls    atomic.Int32
+			refreshCalls atomic.Int32
+			reloadCalls  atomic.Int32
+		)
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- RunWatchTUI(context.Background(), pr, &out, PickOptions{
+				Slots:        slots,
+				UseColor:     true,
+				Now:          func() time.Time { return now },
+				TickInterval: time.Hour,
+				OnSwitch: func(_ context.Context, s provider.Slot) (string, []provider.Slot, error) {
+					switchCalls.Add(1)
+					lastSwitched.Lock()
+					switchedID = s.Record.ID
+					lastSwitched.Unlock()
+					return "Switched to " + s.Record.ID, slots, nil
+				},
+				OnBest: func(_ context.Context, prov string) (string, []provider.Slot, error) {
+					bestCalls.Add(1)
+					return "Best " + prov + " selected", slots, nil
+				},
+				Refresh: func(_ context.Context) ([]provider.Slot, error) {
+					refreshCalls.Add(1)
+					return slots, nil
+				},
+				ReloadPanes: func(_ context.Context) (string, PaneSummary, error) {
+					reloadCalls.Add(1)
+					return "Reloaded 1 pane", PaneSummary{}, nil
+				},
+			})
+		}()
+
+		waitForMouseOutput(t, &out, "[sort:default]", 2*time.Second)
+		if !strings.Contains(out.String(), tuiEnterSeq) {
+			t.Fatalf("missing mouse enable sequence %q on enter", tuiEnterSeq)
+		}
+
+		// Compute current layout helper matching the watch state at 50x34.
+		layoutAt := func(filterIdx, cursor int, sortMode tuiSortMode, status string) tuiLayout {
+			_, _, l := renderTUIFrameWithLayout(slots, defaultTUIFilters, filterIdx, cursor, status, tuiFrameMeta{
+				HeaderTitle: "subhop watch",
+				Persistent:  true,
+				HasBest:     true,
+				HasReload:   true,
+				SortMode:    sortMode,
+			}, makePalette(true), now, 50, 34)
+			return l
+		}
+
+		// 1) Tap every provider tab: Claude (1), Antigravity (2), Codex (3), All (0).
+		l := layoutAt(0, 0, tuiSortDefault, "")
+		col, row := firstHitCoords(t, l, tuiHitTarget{kind: hitFilterTab, index: 1})
+		// Write as split SGR read across 2 writes to verify split-read reassembly in live loop!
+		seq := sgrPress(0, col, row)
+		_, _ = pw.Write(seq[:1])
+		time.Sleep(5 * time.Millisecond)
+		_, _ = pw.Write(append(seq[1:], sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "(1 account)", 2*time.Second)
+
+		l = layoutAt(1, 0, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitFilterTab, index: 2})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "(2 accounts)", 2*time.Second)
+
+		l = layoutAt(2, 0, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitFilterTab, index: 3})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "▸ 1. codex", 2*time.Second)
+
+		l = layoutAt(3, 0, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitFilterTab, index: 0})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "(4 accounts)", 2*time.Second)
+
+		// 2) Tap [sort:default] -> headroom -> reset -> default.
+		l = layoutAt(0, 0, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitSortBadge})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "[sort:headroom]", 2*time.Second)
+
+		l = layoutAt(0, 0, tuiSortHeadroom, "Sort: headroom")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitSortBadge})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "[sort:reset]", 2*time.Second)
+
+		l = layoutAt(0, 0, tuiSortReset, "Sort: reset")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitSortBadge})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "Sort: default", 2*time.Second)
+
+		// 3) Tap account row #2 (index 2 = ag_alt): must select WITHOUT switching!
+		l = layoutAt(0, 0, tuiSortDefault, "Sort: default")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAccount, index: 2})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		time.Sleep(40 * time.Millisecond)
+		if switchCalls.Load() != 0 {
+			t.Fatalf("tapping account row must NOT trigger switch, got %d switches", switchCalls.Load())
+		}
+
+		// 4) Tap footer "Enter switch" -> switches to ag_alt!
+		l = layoutAt(0, 2, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyEnter})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "Switched to ag_alt", 2*time.Second)
+		lastSwitched.Lock()
+		gotID := switchedID
+		lastSwitched.Unlock()
+		if gotID != "ag_alt" {
+			t.Fatalf("expected switched account ag_alt, got %q", gotID)
+		}
+
+		// 5) Scroll wheel down (SGR 65) moves cursor from 2 -> 3 (cx_dev), then tap Enter switch!
+		_, _ = pw.Write(sgrPress(65, 10, 10))
+		time.Sleep(30 * time.Millisecond)
+		l = layoutAt(0, 3, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyEnter})
+		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
+		waitForMouseOutput(t, &out, "Switched to cx_dev", 2*time.Second)
+
+		// 6) Scroll wheel up via X10 (64) moves cursor back to 2, then tap footer Best / Refresh / Reload / Quit!
+		_, _ = pw.Write(x10Mouse(64, 10, 10))
+		time.Sleep(30 * time.Millisecond)
+
+		l = layoutAt(0, 2, tuiSortDefault, "")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyBest})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "Best agy selected", 2*time.Second)
+
+		l = layoutAt(0, 2, tuiSortDefault, "Best agy selected")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyRefresh})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "Live quotas refreshed", 2*time.Second)
+
+		l = layoutAt(0, 2, tuiSortDefault, "Live quotas refreshed")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyReload})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "Reloaded 1 pane", 2*time.Second)
+
+		l = layoutAt(0, 2, tuiSortDefault, "Reloaded 1 pane")
+		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyCancel})
+		_, _ = pw.Write(sgrPress(0, col, row))
+
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Fatalf("RunWatchTUI failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunWatchTUI did not exit on footer Quit tap")
+		}
+
+		if bestCalls.Load() != 1 || refreshCalls.Load() != 1 || reloadCalls.Load() != 1 {
+			t.Fatalf("unexpected callback counts: best=%d refresh=%d reload=%d", bestCalls.Load(), refreshCalls.Load(), reloadCalls.Load())
+		}
+		if !strings.HasSuffix(out.String(), tuiExitSeq) {
+			t.Fatalf("expected output to end with teardown %q", tuiExitSeq)
+		}
+	})
+
+	t.Run("picker_select_account_via_tap_and_confirm_via_footer_restores_mouse", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+		var out mouseSyncBuffer
+		type res struct {
+			slot provider.Slot
+			err  error
+		}
+		doneCh := make(chan res, 1)
+		go func() {
+			s, err := PickAccountInteractive(context.Background(), pr, &out, PickOptions{
+				Title:    "Switch account",
+				Slots:    slots,
+				UseColor: true,
+				Now:      func() time.Time { return now },
+			})
+			doneCh <- res{slot: s, err: err}
+		}()
+
+		waitForMouseOutput(t, &out, "q/Esc cancel", 2*time.Second)
+
+		_, _, l := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+			HeaderTitle: "subhop",
+		}, makePalette(true), now, 50, 34)
+
+		// Tap account index 3 (cx_dev) using X10 fallback mouse protocol -> highlights without exiting!
+		col, row := firstHitCoords(t, l, tuiHitTarget{kind: hitAccount, index: 3})
+		_, _ = pw.Write(x10Mouse(0, col, row))
+		select {
+		case r := <-doneCh:
+			t.Fatalf("single tap on account row must not return immediately: %+v", r)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		// Tap footer "Enter switch" -> returns cx_dev cleanly!
+		_, _, l2 := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 3, "", tuiFrameMeta{
+			HeaderTitle: "subhop",
+		}, makePalette(true), now, 50, 34)
+		col, row = firstHitCoords(t, l2, tuiHitTarget{kind: hitAction, action: keyEnter})
+		_, _ = pw.Write(sgrPress(0, col, row))
+
+		select {
+		case r := <-doneCh:
+			if r.err != nil {
+				t.Fatalf("picker error: %v", r.err)
+			}
+			if r.slot.Record.ID != "cx_dev" {
+				t.Fatalf("expected cx_dev selected, got %q", r.slot.Record.ID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("picker did not return after footer Enter switch tap")
+		}
+		if !strings.HasSuffix(out.String(), tuiExitSeq) {
+			t.Fatalf("expected teardown sequence %q on picker return", tuiExitSeq)
+		}
+	})
+
+	t.Run("teardown_emitted_on_context_cancel_and_eof", func(t *testing.T) {
+		// Context cancel teardown.
+		pr1, pw1 := io.Pipe()
+		t.Cleanup(func() {
+			_ = pr1.Close()
+			_ = pw1.Close()
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		var out1 mouseSyncBuffer
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := PickAccountInteractive(ctx, pr1, &out1, PickOptions{
+				Slots: slots,
+				Now:   func() time.Time { return now },
+			})
+			errCh <- err
+		}()
+		waitForMouseOutput(t, &out1, "[sort:default]", 2*time.Second)
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrSelectionCancelled) {
+				t.Fatalf("expected ErrSelectionCancelled on ctx cancel, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ctx cancel timed out")
+		}
+		if !strings.HasSuffix(out1.String(), tuiExitSeq) {
+			t.Fatalf("missing mouse teardown %q on ctx cancel", tuiExitSeq)
+		}
+
+		// Bare Escape followed by EOF flushes Escape and emits teardown cleanly.
+		var out2 mouseSyncBuffer
+		_, err := PickAccountInteractive(context.Background(), bytes.NewReader([]byte{0x1b}), &out2, PickOptions{
+			Slots: slots,
+			Now:   func() time.Time { return now },
+		})
+		if !errors.Is(err, ErrSelectionCancelled) {
+			t.Fatalf("expected ErrSelectionCancelled on bare ESC+EOF, got %v", err)
+		}
+		if !strings.HasSuffix(out2.String(), tuiExitSeq) {
+			t.Fatalf("missing mouse teardown %q on ESC+EOF", tuiExitSeq)
+		}
+	})
+
+	t.Run("filter_and_alias_mode_footer_and_pill_taps", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+		var out mouseSyncBuffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- RunWatchTUI(context.Background(), pr, &out, PickOptions{
+				Slots:        slots,
+				UseColor:     false,
+				Now:          func() time.Time { return now },
+				TickInterval: time.Hour,
+				OnAlias: func(_ context.Context, s provider.Slot, newAlias string) (string, []provider.Slot, error) {
+					return "Saved " + s.Record.ID + "=" + newAlias, slots, nil
+				},
+			})
+		}()
+
+		waitForMouseOutput(t, &out, "[sort:default]", 2*time.Second)
+
+		// Enter filter mode via footer "/ filter" tap.
+		_, _, l := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+			HeaderTitle: "subhop watch",
+			Persistent:  true,
+			HasAlias:    true,
+		}, makePalette(false), now, 50, 34)
+		col, row := firstHitCoords(t, l, tuiHitTarget{kind: hitAction, action: keyFilter})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "[/_]", 2*time.Second)
+
+		// Type "alt", then tap "[/alt_]" filter pill to clear filter and return to normal mode.
+		_, _ = pw.Write([]byte("alt"))
+		waitForMouseOutput(t, &out, "[/alt_]", 2*time.Second)
+
+		_, _, lFilter := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+			HeaderTitle:  "subhop watch",
+			Persistent:   true,
+			HasAlias:     true,
+			FilterQuery:  "alt",
+			FilterActive: true,
+		}, makePalette(false), now, 50, 34)
+		col, row = firstHitCoords(t, lFilter, tuiHitTarget{kind: hitFilterPill})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "(4 accounts)", 2*time.Second)
+
+		// Enter alias mode via footer "a alias", tap "Esc cancel" in alias footer, then quit.
+		_, _, lNorm := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+			HeaderTitle: "subhop watch",
+			Persistent:  true,
+			HasAlias:    true,
+		}, makePalette(false), now, 50, 34)
+		col, row = firstHitCoords(t, lNorm, tuiHitTarget{kind: hitAction, action: keyAlias})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "Esc cancel", 2*time.Second)
+
+		_, _, lAlias := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+			HeaderTitle: "subhop watch",
+			Persistent:  true,
+			HasAlias:    true,
+			AliasPrompt: "Alias for claude/work (work@example.com): work_",
+		}, makePalette(false), now, 50, 34)
+		col, row = firstHitCoords(t, lAlias, tuiHitTarget{kind: hitAction, action: keyEsc})
+		_, _ = pw.Write(sgrPress(0, col, row))
+		waitForMouseOutput(t, &out, "Alias edit cancelled", 2*time.Second)
+
+		_, _ = pw.Write([]byte("q"))
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("RunWatchTUI failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RunWatchTUI did not exit")
+		}
+	})
+}
