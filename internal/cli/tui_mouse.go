@@ -22,6 +22,9 @@ const (
 	// tuiSeqFlushTimeout waits longer once a multi-byte escape or UTF-8 sequence has started so
 	// high-latency SSH/mosh splits do not discard the prefix and leak trailing bytes as keypresses.
 	tuiSeqFlushTimeout = 250 * time.Millisecond
+	// tuiResizePollInterval is the fallback polling interval that detects terminal resizes
+	// (such as mobile keyboard collapse or Windows console resize) even when SIGWINCH is absent.
+	tuiResizePollInterval = 250 * time.Millisecond
 )
 
 func tuiMouseEnabled() bool {
@@ -301,6 +304,36 @@ func (b *tuiLineBuilder) writeHit(s string, target tuiHitTarget) {
 	b.advance(s, &target)
 }
 
-func (b *tuiLineBuilder) string() string {
-	return b.buf.String()
+func (b *tuiLineBuilder) newline() {
+	b.buf.WriteString("\r\n")
+	b.row++
+	b.col = 0
+}
+
+// writeToken writes sep+token on the current row if it fits, or breaks cleanly onto
+// a new row before token (omitting sep) so tokens never split mid-word across lines.
+func (b *tuiLineBuilder) writeToken(sep, token string) {
+	b.writeTokenTarget(sep, token, nil)
+}
+
+// writeHitToken writes a clickable token with the same word-boundary wrapping as writeToken.
+func (b *tuiLineBuilder) writeHitToken(sep, token string, target tuiHitTarget) {
+	b.writeTokenTarget(sep, token, &target)
+}
+
+func (b *tuiLineBuilder) writeTokenTarget(sep, token string, target *tuiHitTarget) {
+	if b.col > 0 {
+		sepW := visibleWidth(sep)
+		tokW := visibleWidth(token)
+		if b.col+sepW+tokW > b.termWidth {
+			b.newline()
+		} else if sep != "" {
+			b.advance(sep, nil)
+		}
+	}
+	b.advance(token, target)
+}
+
+func (b *tuiLineBuilder) lines() []string {
+	return strings.Split(b.buf.String(), "\r\n")
 }

@@ -1090,3 +1090,68 @@ func TestTUINoMouseEnvAndZeroByteReadSafety(t *testing.T) {
 		t.Fatalf("SUBHOP_NO_MOUSE=1 must still enter/exit alt screen cleanly")
 	}
 }
+
+func TestTUINarrowReadabilityAndBottomPinnedViewportFill(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+
+	for _, tc := range []struct {
+		name   string
+		width  int
+		height int
+	}{
+		{name: "phone_44x48", width: 44, height: 48},
+		{name: "phone_62x54", width: 62, height: 54},
+		{name: "narrow_74x40", width: 74, height: 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := tuiFrameMeta{
+				HeaderTitle:       "subhop",
+				HasBest:           true,
+				HasAlias:          true,
+				HasToggleDisabled: true,
+				HasReload:         true,
+				SortMode:          tuiSortDefault,
+			}
+			frame, totalRows, layout := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", meta, makePalette(true), now, tc.width, tc.height)
+			if totalRows != tc.height {
+				t.Fatalf("expected frame to fill full viewport height=%d, got totalRows=%d", tc.height, totalRows)
+			}
+			grid := simulateTerminalGrid(frame, tc.width, tc.height)
+			if len(grid) != tc.height {
+				t.Fatalf("simulated grid height=%d, want %d", len(grid), tc.height)
+			}
+
+			// Every logical line in a narrow frame must fit within tc.width without ugly mid-token wraps.
+			for i, line := range strings.Split(frame, "\r\n") {
+				if vw := visibleWidth(line); vw > tc.width {
+					t.Fatalf("line %d exceeded width %d (vw=%d): %q", i+1, tc.width, vw, stripANSI(line))
+				}
+			}
+
+			// Sort badge and clickable footer buttons must stay contiguous on a single row (never split mid-word).
+			for _, target := range []tuiHitTarget{
+				{kind: hitSortBadge},
+				{kind: hitAction, action: keyEnter},
+				{kind: hitAction, action: keyCancel},
+				{kind: hitAction, action: keyRefresh},
+			} {
+				var matched []tuiHitbox
+				for _, b := range layout.hitboxes {
+					if b.target == target {
+						matched = append(matched, b)
+					}
+				}
+				if len(matched) != 1 {
+					t.Fatalf("target %+v split across %d hitboxes at width %d: %+v", target, len(matched), tc.width, matched)
+				}
+			}
+
+			// Footer cancel action must be pinned to the bottom row of the resized viewport.
+			_, cancelRow := firstHitCoords(t, layout, tuiHitTarget{kind: hitAction, action: keyCancel})
+			if cancelRow != tc.height {
+				t.Fatalf("expected footer pinned to bottom row %d, got cancelRow=%d", tc.height, cancelRow)
+			}
+		})
+	}
+}

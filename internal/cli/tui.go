@@ -552,12 +552,9 @@ func renderTUIFrameWithLayout(
 		effectiveWidth = 80
 	}
 	visible := visibleTUISlots(slots, filters[filterIdx].key, meta.FilterQuery, meta.SortMode)
-	ruleWidth := termWidth
+	ruleWidth := effectiveWidth
 	if ruleWidth > 78 {
 		ruleWidth = 78
-	}
-	if ruleWidth < 40 {
-		ruleWidth = 40
 	}
 	rule := fmt.Sprintf("%s%s%s", p.dim, strings.Repeat("─", ruleWidth), p.reset)
 
@@ -572,10 +569,11 @@ func renderTUIFrameWithLayout(
 
 	var layout tuiLayout
 	hb := newTUILineBuilder(1, effectiveWidth, &layout)
-	hb.write(fmt.Sprintf("%s%s%s  ", p.bold+p.cyan, title, p.reset))
+	hb.write(fmt.Sprintf("%s%s%s", p.bold+p.cyan, title, p.reset))
 	for i, f := range filters {
-		if i > 0 {
-			hb.write(" ")
+		sep := " "
+		if i == 0 {
+			sep = "  "
 		}
 		var tabStr string
 		if i == filterIdx {
@@ -587,26 +585,24 @@ func renderTUIFrameWithLayout(
 		} else {
 			tabStr = fmt.Sprintf("%s %s %s", p.dim, f.label, p.reset)
 		}
-		hb.writeHit(tabStr, tuiHitTarget{kind: hitFilterTab, index: i})
+		hb.writeHitToken(sep, tabStr, tuiHitTarget{kind: hitFilterTab, index: i})
 	}
 	acctWord := "accounts"
 	if len(visible) == 1 {
 		acctWord = "account"
 	}
-	hb.write(fmt.Sprintf("  %s(%d %s)%s ", p.dim, len(visible), acctWord, p.reset))
+	hb.writeToken("  ", fmt.Sprintf("%s(%d %s)%s", p.dim, len(visible), acctWord, p.reset))
 	sortStyle := p.dim
 	if meta.SortMode != tuiSortDefault {
 		sortStyle = p.cyan
 	}
-	hb.writeHit(fmt.Sprintf("%s[sort:%s]%s", sortStyle, meta.SortMode.String(), p.reset), tuiHitTarget{kind: hitSortBadge})
+	hb.writeHitToken(" ", fmt.Sprintf("%s[sort:%s]%s", sortStyle, meta.SortMode.String(), p.reset), tuiHitTarget{kind: hitSortBadge})
 	if meta.FilterActive {
-		hb.write(" ")
-		hb.writeHit(fmt.Sprintf("%s[/%s_]%s", p.cyan+p.bold, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
+		hb.writeHitToken(" ", fmt.Sprintf("%s[/%s_]%s", p.cyan+p.bold, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
 	} else if meta.FilterQuery != "" {
-		hb.write(" ")
-		hb.writeHit(fmt.Sprintf("%s[filter:%s]%s", p.cyan, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
+		hb.writeHitToken(" ", fmt.Sprintf("%s[filter:%s]%s", p.cyan, meta.FilterQuery, p.reset), tuiHitTarget{kind: hitFilterPill})
 	}
-	headerLines := []string{hb.string(), rule}
+	headerLines := append(hb.lines(), rule)
 
 	var footerPrefixLines []string
 	footerPrefixLines = append(footerPrefixLines, rule)
@@ -630,84 +626,72 @@ func renderTUIFrameWithLayout(
 	fb.write(p.dim)
 	switch {
 	case meta.AliasPrompt != "":
-		fb.write("Type alias (empty clears) · ")
-		fb.writeHit("Enter save", tuiHitTarget{kind: hitAction, action: keyEnter})
-		fb.write(" · ")
-		fb.writeHit("Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
-		fb.write(" · ")
-		fb.writeHit("Esc cancel", tuiHitTarget{kind: hitAction, action: keyEsc})
+		fb.write("Type alias (empty clears)")
+		fb.writeHitToken(" · ", "Enter save", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.writeHitToken(" · ", "Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
+		fb.writeHitToken(" · ", "Esc cancel", tuiHitTarget{kind: hitAction, action: keyEsc})
 	case meta.FilterActive:
-		fb.write("Type to filter (email/alias/provider/plan) · ")
+		fb.write("Type to filter")
+		if effectiveWidth >= 66 {
+			fb.write(" (email/alias/provider/plan)")
+		}
+		if fb.col > 0 && fb.col+visibleWidth(" · ")+visibleWidth("↑/↓ move") > fb.termWidth {
+			fb.newline()
+		} else {
+			fb.write(" · ")
+		}
 		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
 		fb.write("/")
 		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
-		fb.write(" move · ")
-		fb.writeHit("Enter select", tuiHitTarget{kind: hitAction, action: keyEnter})
-		fb.write(" · ")
-		fb.writeHit("Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
-		fb.write(" · ")
-		fb.writeHit("Esc clear", tuiHitTarget{kind: hitAction, action: keyEsc})
+		fb.write(" move")
+		fb.writeHitToken(" · ", "Enter select", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.writeHitToken(" · ", "Backspace edit", tuiHitTarget{kind: hitAction, action: keyBackspace})
+		fb.writeHitToken(" · ", "Esc clear", tuiHitTarget{kind: hitAction, action: keyEsc})
 	case meta.Persistent:
 		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
 		fb.write("/")
 		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
-		fb.write(" move · ")
-		fb.writeHit("Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
-		fb.write(" · ")
-		fb.writeHit("b best", tuiHitTarget{kind: hitAction, action: keyBest})
-		fb.write(" · ")
-		fb.writeHit("/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
-		fb.write(" · ")
-		fb.writeHit("s sort", tuiHitTarget{kind: hitAction, action: keySort})
-		fb.write(" · ")
-		fb.writeHit("a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
-		fb.write(" · ")
-		fb.writeHit("d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
-		fb.write(" · ")
-		fb.writeHit("r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
-		fb.write(" · ")
-		fb.writeHit("R reload", tuiHitTarget{kind: hitAction, action: keyReload})
-		fb.write(" · ")
-		fb.writeHit("Tab", tuiHitTarget{kind: hitAction, action: keyTab})
-		fb.write(" · ")
-		fb.writeHit("q/Esc quit", tuiHitTarget{kind: hitAction, action: keyCancel})
+		fb.write(" move")
+		fb.writeHitToken(" · ", "Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.writeHitToken(" · ", "b best", tuiHitTarget{kind: hitAction, action: keyBest})
+		fb.writeHitToken(" · ", "/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
+		fb.writeHitToken(" · ", "s sort", tuiHitTarget{kind: hitAction, action: keySort})
+		fb.writeHitToken(" · ", "a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
+		fb.writeHitToken(" · ", "d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
+		fb.writeHitToken(" · ", "r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
+		fb.writeHitToken(" · ", "R reload", tuiHitTarget{kind: hitAction, action: keyReload})
+		fb.writeHitToken(" · ", "Tab", tuiHitTarget{kind: hitAction, action: keyTab})
+		fb.writeHitToken(" · ", "q/Esc quit", tuiHitTarget{kind: hitAction, action: keyCancel})
 	default:
 		fb.writeHit("↑", tuiHitTarget{kind: hitAction, action: keyUp})
 		fb.write("/")
 		fb.writeHit("↓", tuiHitTarget{kind: hitAction, action: keyDown})
-		fb.write(" move · ")
-		fb.writeHit("Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
+		fb.write(" move")
+		fb.writeHitToken(" · ", "Enter switch", tuiHitTarget{kind: hitAction, action: keyEnter})
 		if meta.HasBest {
-			fb.write(" · ")
-			fb.writeHit("b best", tuiHitTarget{kind: hitAction, action: keyBest})
+			fb.writeHitToken(" · ", "b best", tuiHitTarget{kind: hitAction, action: keyBest})
 		}
-		fb.write(" · ")
-		fb.writeHit("/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
-		fb.write(" · ")
-		fb.writeHit("s sort", tuiHitTarget{kind: hitAction, action: keySort})
+		fb.writeHitToken(" · ", "/ filter", tuiHitTarget{kind: hitAction, action: keyFilter})
+		fb.writeHitToken(" · ", "s sort", tuiHitTarget{kind: hitAction, action: keySort})
 		if meta.HasAlias {
-			fb.write(" · ")
-			fb.writeHit("a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
+			fb.writeHitToken(" · ", "a alias", tuiHitTarget{kind: hitAction, action: keyAlias})
 		}
 		if meta.HasToggleDisabled {
-			fb.write(" · ")
-			fb.writeHit("d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
+			fb.writeHitToken(" · ", "d disable", tuiHitTarget{kind: hitAction, action: keyToggleDisabled})
 		}
-		fb.write(" · ")
-		fb.writeHit("r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
+		fb.writeHitToken(" · ", "r refresh", tuiHitTarget{kind: hitAction, action: keyRefresh})
 		if meta.HasReload {
-			fb.write(" · ")
-			fb.writeHit("R reload", tuiHitTarget{kind: hitAction, action: keyReload})
+			fb.writeHitToken(" · ", "R reload", tuiHitTarget{kind: hitAction, action: keyReload})
 		}
-		fb.write(" · ")
-		fb.writeHit("Tab", tuiHitTarget{kind: hitAction, action: keyTab})
-		fb.write(" · 1-9 · ")
-		fb.writeHit("q/Esc cancel", tuiHitTarget{kind: hitAction, action: keyCancel})
+		fb.writeHitToken(" · ", "Tab", tuiHitTarget{kind: hitAction, action: keyTab})
+		fb.writeToken(" · ", "1-9")
+		fb.writeHitToken(" · ", "q/Esc cancel", tuiHitTarget{kind: hitAction, action: keyCancel})
 	}
 	fb.write(p.reset)
-	footerLines := append(append([]string(nil), footerPrefixLines...), fb.string())
+	footerLines := append(append([]string(nil), footerPrefixLines...), fb.lines()...)
 
 	// Build each account block so we can window cleanly around cursor when terminal height is tight.
+	narrow := effectiveWidth < 66
 	blocks := make([][]string, len(visible))
 	for i, s := range visible {
 		selected := i == cursor
@@ -729,7 +713,10 @@ func renderTUIFrameWithLayout(
 			provTag = p.dim + "[" + s.Record.Provider + "]" + p.reset
 		}
 		provPad := ""
-		if len(s.Record.Provider) < 6 {
+		provGap := "  "
+		if effectiveWidth < 58 {
+			provGap = " "
+		} else if len(s.Record.Provider) < 6 {
 			provPad = strings.Repeat(" ", 6-len(s.Record.Provider))
 		}
 		name := accountDisplayName(s.Record.Alias, s.Record.Email, s.Record.ID)
@@ -751,15 +738,26 @@ func renderTUIFrameWithLayout(
 		if s.Record.Disabled {
 			badges = append(badges, p.dim+"[disabled]"+p.reset)
 		}
-		row := fmt.Sprintf("%s %s%d.%s %s%s  %s%s%s",
+		prefix := fmt.Sprintf("%s %s%d.%s %s%s%s",
 			pointer,
 			p.dim, i+1, p.reset,
-			provTag, provPad,
-			nameStyle, name, p.reset,
+			provTag, provPad, provGap,
 		)
+		badgeSuffix := ""
 		if len(badges) > 0 {
-			row += " " + strings.Join(badges, " ")
+			badgeSuffix = " " + strings.Join(badges, " ")
 		}
+		if narrow {
+			availName := effectiveWidth - visibleWidth(prefix) - visibleWidth(badgeSuffix)
+			if availName >= 8 && visibleWidth(name) > availName {
+				if s.Record.Alias != "" && visibleWidth(s.Record.Alias) <= availName {
+					name = s.Record.Alias
+				} else {
+					name = truncateDisplayWidth(name, availName)
+				}
+			}
+		}
+		row := fmt.Sprintf("%s%s%s%s%s", prefix, nameStyle, name, p.reset, badgeSuffix)
 		blk := make([]string, 0, 5)
 		blk = append(blk, row)
 		qPal := p
@@ -771,7 +769,7 @@ func renderTUIFrameWithLayout(
 			qPal.blue = p.dim
 			qPal.bold = p.dim
 		}
-		blk = append(blk, RenderQuotaLines(s.Record.Provider, s.Quota, qPal, now, "     ")...)
+		blk = append(blk, RenderQuotaLinesForWidth(s.Record.Provider, s.Quota, qPal, now, "     ", effectiveWidth)...)
 		blocks[i] = blk
 	}
 
@@ -860,6 +858,18 @@ func renderTUIFrameWithLayout(
 			layout.addRowRange(curRow, downRows, effectiveWidth, tuiHitTarget{kind: hitScrollDown, index: endIdx})
 			bodyLines = append(bodyLines, downLine)
 			curRow += downRows
+		}
+	}
+
+	// Fill the full terminal height when known so the footer stays pinned at the bottom
+	// (especially noticeable after collapsing a mobile keyboard or expanding the terminal window).
+	if termHeight > 0 {
+		usedRows := (curRow - 1) + physicalRows(footerLines, effectiveWidth)
+		if pad := termHeight - usedRows; pad > 0 {
+			for i := 0; i < pad; i++ {
+				bodyLines = append(bodyLines, "")
+			}
+			curRow += pad
 		}
 	}
 
@@ -998,6 +1008,8 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		closed      bool
 		paneSummary PaneSummary
 		lastLayout  tuiLayout
+		lastTermW   int
+		lastTermH   int
 	)
 
 	syncCursorLocked := func(selectedProv, selectedID string) {
@@ -1024,6 +1036,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		var sb strings.Builder
 		sb.WriteString("\x1b[H\x1b[J")
 		tw, th := terminalSize(out, in)
+		lastTermW, lastTermH = tw, th
 		aliasPrompt := ""
 		if inputMode == tuiModeAlias {
 			targetLabel := accountDisplayName(aliasTarget.Record.Alias, aliasTarget.Record.Email, aliasTarget.Record.ID)
@@ -1185,6 +1198,33 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		drawMu.Unlock()
 	}
 	startPaneProbe()
+
+	// Fallback terminal size watcher: detects resizes (e.g. mobile keyboard collapse, Windows
+	// console resize, or muxes that update TIOCGWINSZ without forwarding SIGWINCH) and redraws
+	// automatically to fill the new viewport.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		ticker := time.NewTicker(tuiResizePollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				tw, th := terminalSize(out, in)
+				drawMu.Lock()
+				if closed {
+					drawMu.Unlock()
+					return
+				}
+				if tw != lastTermW || th != lastTermH {
+					drawLocked(statusMsg)
+				}
+				drawMu.Unlock()
+			}
+		}
+	}()
 
 	// Persistent watch mode: periodic ticker updates countdowns and checks UsageCache cadence
 	// without ever busting freshness floors or active 429 backoffs.
