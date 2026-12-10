@@ -80,8 +80,10 @@ subhop reload --session work --dry-run
 Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
 - `↑` / `↓` (`j` / `k`), `PgUp` / `PgDn`, `Home` / `End` (`g` / `G`): move selection
 - `/` : live fuzzy filter by alias, email, provider, or plan (`Esc` clears filter first)
-- `s` : cycle sort order (`default` -> `headroom` -> `reset`)
-- `v` / `V` : cycle between 5 switchable layouts (`matrix` -> `table` -> `split` -> `cards` -> `classic`, persisted in `config.json` as `tui_layout`; also configurable via `--layout` or `SUBHOP_LAYOUT`)
+- `s` : cycle sort order (`default` -> `headroom` -> `reset`, remembered in `config.json` as `tui_sort`; override with `SUBHOP_TUI_SORT`)
+- `v` / `V` : cycle between 5 switchable layouts (`matrix` -> `table` -> `split` -> `cards` -> `classic`, remembered in `config.json` as `tui_layout`; override with `--layout` or `SUBHOP_LAYOUT`)
+- `Tab` / `Shift+Tab` (or clicking a provider tab): switch active provider tab (remembered in `config.json` as `tui_tab`; view-only, never alters CLI commands or `--auto` failover; override with `--provider` or `SUBHOP_TUI_TAB`)
+- `0` (or `subhop config reset-view`): reset remembered TUI view preferences back to defaults (`All` or `default_provider`, `sort:default`, `view:matrix`)
 - `b` : switch the active tab/provider to its `--best` healthy account (non-blocking, `Ctrl+C` cancels immediately)
 - `a` / `d` : set an alias or toggle `disabled` inline without leaving the TUI
 - `r` : refresh live quotas asynchronously (strictly honoring active HTTP 429 backoffs)

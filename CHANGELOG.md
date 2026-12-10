@@ -4,6 +4,16 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.8.1
+
+- Remember interactive TUI view preferences across sessions (`internal/config/settings.go`, `internal/cli/app.go`, `internal/cli/tui.go`, `internal/cli/commands_account.go`, `internal/cli/commands_watch.go`):
+  - Provider tab switches (`Tab`, `Shift+Tab`, clicking a tab pill, or `Show all`) are automatically remembered in `config.json` (`tui_tab`; env override `SUBHOP_TUI_TAB`), opening directly in your last-used tab on next launch while falling back to `All` if a remembered provider currently has no accounts.
+  - Sort order cycles (`s`, clicking `[sort:...]`) are automatically remembered in `config.json` (`tui_sort`; env override `SUBHOP_TUI_SORT`).
+  - Strictly view-only: remembered `tui_tab` and `tui_sort` never alter non-TUI CLI commands (`use --best`, `rotate`, `status`) or `watch --auto` provider scope; explicit one-shot flags (`--provider`, `--layout`) never clobber untouched saved preferences.
+  - Added easy one-step reset: press `0` inside the TUI (or select `Reset view defaults` in `?` help) or run `subhop config reset-view` to restore the default tab (`All`, or `default_provider` if configured), `default` sort, and `matrix` layout atomically.
+- Coalesced tab, sort, and layout writes into a single atomic `TUIViewPatch` persistence worker under `ToolLock` with retry-preserving patch merges and race-free separation from `watch --auto`.
+- Updated `subhop config`, `subhop config get/set` (`tui_tab`/`tab`, `tui_sort`/`sort`), `subhop config reset-view`, and bash/zsh/fish completions.
+
 ## v0.8.0
 
 - Added 5 switchable, responsive TUI layouts with live keyboard (`v` forward, `V` backward) and clickable `[view:...]` header / footer switching (`internal/cli/tui_layouts.go`, `internal/cli/tui.go`, `internal/cli/tui_mouse.go`):

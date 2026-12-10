@@ -18,6 +18,8 @@ type Settings struct {
 	DefaultProvider        string `json:"default_provider,omitempty"`
 	DefaultStrategy        string `json:"default_strategy,omitempty"`
 	TUILayout              string `json:"tui_layout,omitempty"`
+	TUITab                 string `json:"tui_tab,omitempty"`
+	TUISort                string `json:"tui_sort,omitempty"`
 	WarnPct                int    `json:"warn_pct,omitempty"`
 	UsageFreshnessSec      int    `json:"usage_freshness_sec,omitempty"`
 	EncryptSnapshots       bool   `json:"encrypt_snapshots"`
@@ -88,6 +90,18 @@ func (s Settings) NormalizeStored() Settings {
 		s.TUILayout = strings.ToLower(strings.TrimSpace(s.TUILayout))
 	default:
 		s.TUILayout = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(s.TUITab)) {
+	case "all", "claude", "agy", "codex":
+		s.TUITab = strings.ToLower(strings.TrimSpace(s.TUITab))
+	default:
+		s.TUITab = ""
+	}
+	switch strings.ToLower(strings.TrimSpace(s.TUISort)) {
+	case "headroom", "reset":
+		s.TUISort = strings.ToLower(strings.TrimSpace(s.TUISort))
+	default:
+		s.TUISort = ""
 	}
 	if s.WarnPct < 0 || s.WarnPct > 100 {
 		s.WarnPct = 0
@@ -176,8 +190,29 @@ func (s Settings) Normalize() Settings {
 	if envTruthy(os.Getenv("SUBHOP_AUTO_DISABLE")) {
 		s.AutoFailover = false
 	}
-	if layout := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT"))); layout == "matrix" || layout == "table" || layout == "split" || layout == "cards" || layout == "classic" {
-		s.TUILayout = layout
+	if layout := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT"))); layout != "" {
+		switch layout {
+		case "matrix", "table", "split", "cards", "classic":
+			s.TUILayout = layout
+		case "default":
+			s.TUILayout = ""
+		}
+	}
+	if tab := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB"))); tab != "" {
+		switch tab {
+		case "all", "claude", "agy", "codex":
+			s.TUITab = tab
+		case "default", "none", "unset":
+			s.TUITab = ""
+		}
+	}
+	if sortMode := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_TUI_SORT"))); sortMode != "" {
+		switch sortMode {
+		case "headroom", "reset":
+			s.TUISort = sortMode
+		case "default", "none", "unset":
+			s.TUISort = ""
+		}
 	}
 	return s
 }

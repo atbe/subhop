@@ -266,11 +266,13 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 	return 0
 }
 
-func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *store.Registry, title, initialFilter string) (provider.Slot, error) {
+func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *store.Registry, title, explicitFilter string) (provider.Slot, error) {
 	initialLayout, err := a.resolveTUILayout(g.Layout)
 	if err != nil {
 		return provider.Slot{}, err
 	}
+	initialTab, explicitTab := a.resolveTUITab(explicitFilter)
+	initialSort := a.resolveTUISort()
 	pickerProviders := a.Registry.All()
 	// Instant 0ms first frame from cache; live quotas stream in asynchronously.
 	cachedSlots, _, _ := a.buildSlotsWithOptions(ctx, reg, pickerProviders, true, quotaFetchOptions{
@@ -291,9 +293,12 @@ func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *stor
 	}
 	return PickAccountInteractive(ctx, a.Stdin, a.Stdout, PickOptions{
 		Title:          title,
-		InitialFilter:  initialFilter,
+		InitialFilter:  initialTab,
+		DefaultFilter:  a.Settings.DefaultProvider,
+		ExplicitFilter: explicitTab,
 		InitialLayout:  initialLayout,
-		OnLayoutChange: a.persistTUILayout,
+		InitialSort:    initialSort,
+		OnViewChange:   a.persistTUIView,
 		ProviderNames:  a.Registry.Names(),
 		Slots:          cachedSlots,
 		UseColor:       a.useColor(g),
@@ -483,7 +488,7 @@ func (a *App) cmdInteractiveDashboard(ctx context.Context, g GlobalFlags) int {
 	if _, err := a.resolveTUILayout(g.Layout); err != nil {
 		return a.fail(g, 2, err)
 	}
-	picked, err := a.runInteractivePicker(ctx, g, reg, "Switch account", a.Settings.DefaultProvider)
+	picked, err := a.runInteractivePicker(ctx, g, reg, "Switch account", "")
 	if err != nil {
 		if errors.Is(err, ErrSelectionCancelled) {
 			return 0

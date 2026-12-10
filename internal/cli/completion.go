@@ -127,7 +127,7 @@ _subhop_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmds="status statusline whoami current active list ls use switch best auto watch add login remove rm alias disable enable priority usage rotate run reload export import backup restore rebuild init doctor config completion shell-init upgrade update verify version help"
-  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
+  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -242,13 +242,15 @@ _subhop_completions() {
       ;;
     config)
       if [[ ${COMP_CWORD} -eq 2 ]]; then
-        COMPREPLY=( $(compgen -W "get set --init --force --path --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "get set reset-view --init --force --path --json" -- "${cur}") )
       elif [[ "${COMP_WORDS[2]}" == "get" || "${COMP_WORDS[2]}" == "set" ]]; then
         if [[ ${COMP_CWORD} -eq 3 ]]; then
           COMPREPLY=( $(compgen -W "${config_keys}" -- "${cur}") )
         else
           COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
         fi
+      elif [[ "${COMP_WORDS[2]}" == "reset-view" || "${COMP_WORDS[2]}" == "reset_view" ]]; then
+        COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
       else
         COMPREPLY=( $(compgen -W "--init --force --path --json" -- "${cur}") )
       fi
@@ -295,7 +297,7 @@ _subhop_config_keys() {
     auto_reload auto_failover auto_providers auto_strategy auto_bucket \
     auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec \
     auto_max_switches_per_hour auto_interval_sec auto_failover_reload \
-    default_provider default_strategy tui_layout storage_mode agy_desktop_sync \
+    default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync \
     warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check \
     share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention
 }
@@ -447,7 +449,7 @@ _subhop() {
       ;;
     config)
       if (( CURRENT == 3 )); then
-        _values 'subcommand' get set
+        _values 'subcommand' get set reset-view
         _arguments '--init[Write starter config.json]' '--force[Overwrite existing config.json]' '--path[Print config file path]' '--json[Output JSON]'
       elif [[ "$words[3]" == "get" || "$words[3]" == "set" ]]; then
         if (( CURRENT == 4 )); then
@@ -455,6 +457,8 @@ _subhop() {
         else
           _arguments '--json[Output JSON]'
         fi
+      elif [[ "$words[3]" == "reset-view" ]]; then
+        _arguments '--json[Output JSON]'
       fi
       ;;
     completion)
@@ -534,8 +538,9 @@ complete -c subhop -n "__fish_seen_subcommand_from statusline" -l max-age -x -d 
 complete -c subhop -n "__fish_seen_subcommand_from statusline" -l no-color -d "Disable ANSI colors"
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l fix -d "Safely repair deterministic local issues"
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l dry-run -d "Preview repairs without modifying files"
-complete -c subhop -n "__fish_seen_subcommand_from config" -n "not __fish_seen_subcommand_from get set" -a "get set" -d "Get or set a config key"
-complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
+complete -c subhop -n "__fish_seen_subcommand_from config" -n "not __fish_seen_subcommand_from get set reset-view reset_view" -a "get set reset-view" -d "Get, set, or reset TUI view config"
+complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from reset-view reset_view" -l json -d "Output JSON"
+complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
 complete -c subhop -n "__fish_seen_subcommand_from auto" -n "not __fish_seen_subcommand_from status tick run on off enable disable install uninstall" -a "status tick run on off enable disable install uninstall" -d "Auto-failover subcommand"
 complete -c subhop -n "__fish_seen_subcommand_from watch" -l auto -d "Auto-failover when active account hits limit"
 complete -c subhop -n "__fish_seen_subcommand_from watch use switch" -l layout -xa "matrix table split cards classic" -d "Interactive TUI layout"

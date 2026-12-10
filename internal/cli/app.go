@@ -371,14 +371,79 @@ func (a *App) resolveTUILayout(override string) (string, error) {
 	return defaultAppTUILayout, nil
 }
 
-func (a *App) persistTUILayout(layout string) error {
-	if a == nil || strings.TrimSpace(a.Paths.ConfigFile) == "" {
+// resolveTUITab resolves the initial provider tab for interactive TUI views.
+// Explicit CLI provider filters take precedence; otherwise remembered tui_tab wins
+// ("all" pins the All tab even if default_provider is set), falling back to default_provider.
+// This affects TUI presentation only and never alters non-TUI CLI behavior.
+func (a *App) resolveTUITab(explicitFilter string) (tab string, explicit bool) {
+	if raw := strings.ToLower(strings.TrimSpace(explicitFilter)); raw != "" {
+		return raw, true
+	}
+	if a == nil {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Settings.TUITab)) {
+	case "all":
+		return "", false
+	case "claude", "agy", "codex":
+		return strings.ToLower(strings.TrimSpace(a.Settings.TUITab)), false
+	default:
+		return strings.ToLower(strings.TrimSpace(a.Settings.DefaultProvider)), false
+	}
+}
+
+// resolveTUISort returns the remembered initial TUI sort mode ("default", "headroom", or "reset").
+func (a *App) resolveTUISort() string {
+	if a != nil {
+		if m, ok := parseTUISortMode(a.Settings.TUISort); ok {
+			return m.String()
+		}
+	}
+	return tuiSortDefault.String()
+}
+
+// persistTUIView atomically persists changed TUI view preferences to config.json
+// without mutating in-memory a.Settings (avoiding races with watch --auto).
+func (a *App) persistTUIView(patch TUIViewPatch) error {
+	if a == nil || strings.TrimSpace(a.Paths.ConfigFile) == "" || patch.empty() {
 		return nil
 	}
-	m, ok := parseTUILayout(layout)
-	if !ok {
-		return fmt.Errorf("invalid layout %q", layout)
+	var layoutVal string
+	if patch.SetLayout {
+		raw := strings.ToLower(strings.TrimSpace(patch.Layout))
+		if raw != "" && raw != "default" {
+			m, ok := parseTUILayout(raw)
+			if !ok {
+				return fmt.Errorf("invalid layout %q", patch.Layout)
+			}
+			layoutVal = m.String()
+		}
 	}
+	var tabVal string
+	if patch.SetTab {
+		raw := strings.ToLower(strings.TrimSpace(patch.Tab))
+		switch raw {
+		case "", "default", "none", "unset":
+			tabVal = ""
+		case "all", "claude", "agy", "codex":
+			tabVal = raw
+		default:
+			return fmt.Errorf("invalid tui_tab %q", patch.Tab)
+		}
+	}
+	var sortVal string
+	if patch.SetSort {
+		raw := strings.ToLower(strings.TrimSpace(patch.Sort))
+		switch raw {
+		case "", "default", "none", "unset":
+			sortVal = ""
+		case "headroom", "reset":
+			sortVal = raw
+		default:
+			return fmt.Errorf("invalid tui_sort %q", patch.Sort)
+		}
+	}
+
 	if strings.TrimSpace(a.Paths.ToolLock) != "" {
 		lctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -392,7 +457,15 @@ func (a *App) persistTUILayout(layout string) error {
 	if err != nil {
 		return fmt.Errorf("load settings: %w", err)
 	}
-	stored.TUILayout = m.String()
+	if patch.SetLayout {
+		stored.TUILayout = layoutVal
+	}
+	if patch.SetTab {
+		stored.TUITab = tabVal
+	}
+	if patch.SetSort {
+		stored.TUISort = sortVal
+	}
 	if err := config.SaveSettings(a.Paths.ConfigFile, stored); err != nil {
 		return fmt.Errorf("save settings: %w", err)
 	}

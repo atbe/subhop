@@ -15,7 +15,7 @@ const defaultWatchTickInterval = 5 * time.Second
 
 func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("watch")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "initial provider tab filter (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "initial provider tab filter (claude|agy|codex)")
 	layoutFlag := fs.String("layout", g.Layout, "initial TUI layout (matrix|table|split|cards|classic)")
 	intervalFlag := fs.Duration("interval", defaultWatchTickInterval, "local redraw and cache-cadence poll check interval")
 	autoFlag := fs.Bool("auto", false, "automatically switch away when an active account hits its configured limit")
@@ -36,11 +36,15 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 		return a.fail(g, 2, lerr)
 	}
 
-	provFilter := strings.ToLower(strings.TrimSpace(*provFlag))
-	if provFilter == "" && fs.NArg() == 1 && a.isProviderName(fs.Arg(0)) {
-		provFilter = strings.ToLower(fs.Arg(0))
+	explicitProv := strings.ToLower(strings.TrimSpace(*provFlag))
+	if explicitProv == "" && fs.NArg() == 1 && a.isProviderName(fs.Arg(0)) {
+		explicitProv = strings.ToLower(fs.Arg(0))
 	} else if fs.NArg() > 0 {
 		return a.fail(g, 2, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+	provFilter := explicitProv
+	if provFilter == "" {
+		provFilter = strings.ToLower(strings.TrimSpace(a.Settings.DefaultProvider))
 	}
 	if provFilter != "" {
 		if _, err := a.selectedProviders(provFilter); err != nil {
@@ -83,15 +87,20 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 		}
 	}
 
+	initialTab, explicitTab := a.resolveTUITab(explicitProv)
+	initialSort := a.resolveTUISort()
 	title := "subhop watch"
 	if *autoFlag {
 		title = "subhop watch [auto]"
 	}
 	err = RunWatchTUI(ctx, a.Stdin, a.Stdout, PickOptions{
 		HeaderTitle:    title,
-		InitialFilter:  provFilter,
+		InitialFilter:  initialTab,
+		DefaultFilter:  a.Settings.DefaultProvider,
+		ExplicitFilter: explicitTab,
 		InitialLayout:  initialLayout,
-		OnLayoutChange: a.persistTUILayout,
+		InitialSort:    initialSort,
+		OnViewChange:   a.persistTUIView,
 		ProviderNames:  a.Registry.Names(),
 		Slots:          cachedSlots,
 		UseColor:       a.useColor(g),

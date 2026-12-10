@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/provider"
 )
 
@@ -55,9 +56,11 @@ func TestTUILayoutCycleResizeAndCardClickOnLinuxPTY(t *testing.T) {
 			Slots:         slots,
 			UseColor:      true,
 			Now:           func() time.Time { return now },
-			OnLayoutChange: func(l string) error {
+			OnViewChange: func(p TUIViewPatch) error {
 				mu.Lock()
-				persisted = append(persisted, l)
+				if p.SetLayout {
+					persisted = append(persisted, p.Layout)
+				}
 				mu.Unlock()
 				return nil
 			},
@@ -132,5 +135,106 @@ func TestTUILayoutCycleResizeAndCardClickOnLinuxPTY(t *testing.T) {
 	defer mu.Unlock()
 	if len(persisted) == 0 || persisted[len(persisted)-1] != "cards" {
 		t.Fatalf("expected persisted layout 'cards', got %v", persisted)
+	}
+}
+
+func TestTUIRemembersTabSortAndLayoutAcrossReopenOnLinuxPTY(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.ResolvePathsFor(dir, dir)
+	if err := config.SaveSettings(paths.ConfigFile, config.DefaultSettings()); err != nil {
+		t.Fatalf("SaveSettings failed: %v", err)
+	}
+	now := time.Date(2026, 12, 10, 16, 15, 0, 0, time.UTC)
+	slots := makeLayoutTestSlots(now)
+
+	// Session 1: switch tab to Antigravity (Tab -> Claude, Tab -> Antigravity), cycle sort -> headroom, layout -> cards.
+	master1, slave1 := openLinuxPTY(t)
+	setPTYWinsizeLayout(t, slave1.Fd(), 114, 26)
+	var out1 syncBuffer
+	app1 := &App{Paths: paths, Settings: config.DefaultSettings()}
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := PickAccountInteractive(context.Background(), slave1, &out1, PickOptions{
+			HeaderTitle:   "subhop",
+			InitialLayout: "matrix",
+			Slots:         slots,
+			UseColor:      false,
+			Now:           func() time.Time { return now },
+			OnViewChange:  app1.persistTUIView,
+		})
+		done1 <- err
+	}()
+	waitStr := func(buf *syncBuffer, substr string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(stripANSI(buf.String()), substr) {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in PTY output:\n%s", substr, stripANSI(buf.String()))
+	}
+	waitStr(&out1, "[view:matrix]")
+	_, _ = master1.Write([]byte("\t\tsvvvq"))
+	if err := <-done1; err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("session 1 expected cancelled error, got %v", err)
+	}
+	_ = master1.Close()
+	_ = slave1.Close()
+
+	// Session 2: reload config.json and verify it opens directly in [Antigravity], [sort:headroom], [view:cards].
+	loaded, err := config.LoadSettings(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("LoadSettings failed: %v", err)
+	}
+	app2 := &App{Paths: paths, Settings: loaded}
+	initTab, explicitTab := app2.resolveTUITab("")
+	initLayout, err := app2.resolveTUILayout("")
+	if err != nil {
+		t.Fatalf("resolveTUILayout failed: %v", err)
+	}
+	initSort := app2.resolveTUISort()
+	if initTab != "agy" || explicitTab || initLayout != "cards" || initSort != "headroom" {
+		t.Fatalf("unexpected reloaded prefs: tab=%q explicit=%v layout=%q sort=%q", initTab, explicitTab, initLayout, initSort)
+	}
+
+	master2, slave2 := openLinuxPTY(t)
+	defer func() { _ = master2.Close() }()
+	defer func() { _ = slave2.Close() }()
+	setPTYWinsizeLayout(t, slave2.Fd(), 114, 26)
+	var out2 syncBuffer
+	done2 := make(chan error, 1)
+	go func() {
+		_, perr := PickAccountInteractive(context.Background(), slave2, &out2, PickOptions{
+			HeaderTitle:    "subhop",
+			InitialFilter:  initTab,
+			ExplicitFilter: explicitTab,
+			InitialLayout:  initLayout,
+			InitialSort:    initSort,
+			Slots:          slots,
+			UseColor:       false,
+			Now:            func() time.Time { return now },
+			OnViewChange:   app2.persistTUIView,
+		})
+		done2 <- perr
+	}()
+	waitStr(&out2, "[Antigravity]")
+	waitStr(&out2, "[sort:headroom]")
+	waitStr(&out2, "[view:cards]")
+
+	// Press '0' to reset view defaults cleanly in-session and quit.
+	_, _ = master2.Write([]byte("0"))
+	waitStr(&out2, "[All]")
+	waitStr(&out2, "[sort:default]")
+	waitStr(&out2, "[view:matrix]")
+	_, _ = master2.Write([]byte("q"))
+	if err := <-done2; err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("session 2 expected cancelled error, got %v", err)
+	}
+
+	afterReset, _ := config.LoadSettingsStored(paths.ConfigFile)
+	if afterReset.TUITab != "" || afterReset.TUISort != "" || afterReset.TUILayout != "" {
+		t.Fatalf("expected PTY '0' reset to clear persisted view prefs, got %+v", afterReset)
 	}
 }

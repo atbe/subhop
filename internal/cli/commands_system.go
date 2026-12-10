@@ -43,7 +43,7 @@ func (a *App) cmdInit(ctx context.Context, g GlobalFlags, args []string) int {
 	case *dryRun:
 		actions = append(actions, initAction{Step: "config", Status: "dry-run", Detail: "would create " + a.Paths.ConfigFile})
 	default:
-		if err := config.SaveSettings(a.Paths.ConfigFile, a.Settings); err != nil {
+		if err := config.SaveSettings(a.Paths.ConfigFile, config.DefaultSettings()); err != nil {
 			return a.fail(g, 1, err)
 		}
 		actions = append(actions, initAction{Step: "config", Status: "created", Detail: a.Paths.ConfigFile})
@@ -886,6 +886,8 @@ func configKeyList() []string {
 		"default_provider",
 		"default_strategy",
 		"tui_layout",
+		"tui_tab",
+		"tui_sort",
 		"storage_mode",
 		"agy_desktop_sync",
 		"warn_pct",
@@ -923,6 +925,10 @@ func canonicalConfigKey(raw string) (string, error) {
 		return "default_strategy", nil
 	case "tui_layout", "layout":
 		return "tui_layout", nil
+	case "tui_tab", "tab":
+		return "tui_tab", nil
+	case "tui_sort", "sort":
+		return "tui_sort", nil
 	case "storage_mode", "agy_storage_mode":
 		return "storage_mode", nil
 	case "agy_desktop_sync":
@@ -982,6 +988,10 @@ func getConfigValue(s config.Settings, key string) (any, string) {
 		return s.DefaultStrategy, s.DefaultStrategy
 	case "tui_layout":
 		return s.TUILayout, s.TUILayout
+	case "tui_tab":
+		return s.TUITab, s.TUITab
+	case "tui_sort":
+		return s.TUISort, s.TUISort
 	case "storage_mode":
 		return s.AgyStorageMode, s.AgyStorageMode
 	case "agy_desktop_sync":
@@ -1080,6 +1090,26 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 			s.TUILayout = v
 		default:
 			return fmt.Errorf("invalid tui_layout %q (expected matrix, table, split, cards, classic, or default)", rawVal)
+		}
+	case "tui_tab":
+		v := strings.ToLower(val)
+		switch v {
+		case "", "none", "unset", "default":
+			s.TUITab = ""
+		case "all", "claude", "agy", "codex":
+			s.TUITab = v
+		default:
+			return fmt.Errorf("invalid tui_tab %q (expected all, claude, agy, codex, or default)", rawVal)
+		}
+	case "tui_sort":
+		v := strings.ToLower(val)
+		switch v {
+		case "", "none", "unset", "default":
+			s.TUISort = ""
+		case "headroom", "reset":
+			s.TUISort = v
+		default:
+			return fmt.Errorf("invalid tui_sort %q (expected default, headroom, or reset)", rawVal)
 		}
 	case "storage_mode":
 		v := strings.ToLower(val)
@@ -1237,6 +1267,43 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 	return nil
 }
 
+func (a *App) cmdConfigResetView(g GlobalFlags, args []string) int {
+	fs := a.newFlagSet("config reset-view")
+	jsonOut := fs.Bool("json", g.JSON, "output JSON")
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		return 2
+	}
+	g.JSON = *jsonOut
+	if fs.NArg() != 0 {
+		return a.fail(g, 2, errors.New("usage: subhop config reset-view [--json]"))
+	}
+	if strings.TrimSpace(a.Paths.ConfigFile) == "" {
+		return a.fail(g, 1, errors.New("config file path is not configured"))
+	}
+	if err := a.persistTUIView(TUIViewPatch{
+		SetLayout: true, Layout: "",
+		SetTab: true, Tab: "",
+		SetSort: true, Sort: "",
+	}); err != nil {
+		return a.fail(g, 1, err)
+	}
+	effectiveTab := "all"
+	if dp := strings.ToLower(strings.TrimSpace(a.Settings.DefaultProvider)); dp != "" {
+		effectiveTab = dp
+	}
+	if g.JSON {
+		return writeJSON(a.Stdout, map[string]any{
+			"ok":         true,
+			"path":       a.Paths.ConfigFile,
+			"tui_layout": defaultAppTUILayout,
+			"tui_tab":    effectiveTab,
+			"tui_sort":   "default",
+		})
+	}
+	_, _ = fmt.Fprintf(a.Stdout, "Reset TUI view preferences to defaults (layout=%s, tab=%s, sort=default)\n", defaultAppTUILayout, effectiveTab)
+	return 0
+}
+
 func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub := strings.ToLower(strings.TrimSpace(args[0]))
@@ -1245,8 +1312,10 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 			return a.cmdConfigGet(g, args[1:])
 		case "set":
 			return a.cmdConfigSet(ctx, g, args[1:])
+		case "reset-view", "reset_view":
+			return a.cmdConfigResetView(g, args[1:])
 		default:
-			return a.fail(g, 2, fmt.Errorf("unknown config subcommand %q (expected get or set)", args[0]))
+			return a.fail(g, 2, fmt.Errorf("unknown config subcommand %q (expected get, set, or reset-view)", args[0]))
 		}
 	}
 
@@ -1304,6 +1373,18 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	if layoutLabel == "" {
 		layoutLabel = defaultAppTUILayout + " (default)"
 	}
+	tabLabel := settings.TUITab
+	if tabLabel == "" {
+		if settings.DefaultProvider != "" {
+			tabLabel = settings.DefaultProvider + " (default_provider)"
+		} else {
+			tabLabel = "all (default)"
+		}
+	}
+	sortLabel := settings.TUISort
+	if sortLabel == "" {
+		sortLabel = "default"
+	}
 	warnLabel := "15% (default)"
 	if settings.WarnPct > 0 {
 		warnLabel = fmt.Sprintf("%d%%", settings.WarnPct)
@@ -1321,7 +1402,7 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	_, _ = fmt.Fprintf(a.Stdout, "Auto failover:    %v (trigger<=%d%%, min>=%d%%, cooldown=%ds, reload=%v)\n",
 		settings.AutoFailover, settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoCooldownSec, settings.AutoFailoverReload)
 	_, _ = fmt.Fprintf(a.Stdout, "Default strategy: %s\n", strategyLabel)
-	_, _ = fmt.Fprintf(a.Stdout, "TUI layout:       %s\n", layoutLabel)
+	_, _ = fmt.Fprintf(a.Stdout, "TUI view:         layout=%s, tab=%s, sort=%s\n", layoutLabel, tabLabel, sortLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Warn threshold:   %s\n", warnLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Usage freshness:  %s\n", freshnessLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Rotate threshold: %d%% (min backup: %d%%)\n", settings.RotateThreshold, settings.MinBackupQuota)
