@@ -180,8 +180,10 @@ subhop watch --auto
 Keys (shared with the interactive `subhop` picker where applicable):
 - `↑` / `↓` (`j` / `k`), `PgUp` / `PgDn`, `Home` / `End` (`g` / `G`): move selection
 - `/`: live fuzzy filter matching alias, email, provider, or plan (`Esc` clears filter first)
-- `s`: cycle sort order (`default` -> `headroom` -> `reset`)
-- `v` / `V`: cycle forward/backward through 5 built-in layouts (`matrix`, `table`, `split`, `cards`, `classic`), automatically persisted to `config.json` (`tui_layout`; override with `--layout` or `SUBHOP_LAYOUT`)
+- `s`: cycle sort order (`default` -> `headroom` -> `reset`), automatically remembered in `config.json` (`tui_sort`; override with `SUBHOP_TUI_SORT`)
+- `v` / `V`: cycle forward/backward through 5 built-in layouts (`matrix`, `table`, `split`, `cards`, `classic`), automatically remembered in `config.json` (`tui_layout`; override with `--layout` or `SUBHOP_LAYOUT`)
+- `Tab` / `Shift+Tab` (or clicking a provider tab): filter by provider tab, automatically remembered in `config.json` (`tui_tab`; strictly view-only, never alters CLI behavior or `watch --auto`; override with `--provider` or `SUBHOP_TUI_TAB`)
+- `0` (or `subhop config reset-view`): reset remembered TUI tab, sort, and layout back to defaults (`All` or `default_provider`, `sort:default`, `view:matrix`)
 - `Enter`: switch to highlighted account in-place
 - `b`: switch active tab/highlighted provider to its `--best` account (non-blocking, `Ctrl+C` cancels immediately)
 - `a`: set or edit alias inline without leaving the TUI

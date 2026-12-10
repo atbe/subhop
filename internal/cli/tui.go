@@ -34,15 +34,48 @@ func platformEnableRawMode(in io.Reader) (func(), error) {
 	return enableFileRawMode(f.Fd())
 }
 
+// TUIViewPatch describes a partial update to persisted interactive TUI view preferences.
+// Only fields whose Set* flag is true are modified in config.json so one-shot CLI overrides
+// like --provider or --layout are never clobbered when another view setting changes.
+type TUIViewPatch struct {
+	SetLayout bool
+	Layout    string
+	SetTab    bool
+	Tab       string // "" clears override, "all" pins All tab, or provider key
+	SetSort   bool
+	Sort      string // "" clears to default, or "default"|"headroom"|"reset"
+}
+
+func (p TUIViewPatch) empty() bool {
+	return !p.SetLayout && !p.SetTab && !p.SetSort
+}
+
+func (p *TUIViewPatch) merge(next TUIViewPatch) {
+	if next.SetLayout {
+		p.SetLayout = true
+		p.Layout = next.Layout
+	}
+	if next.SetTab {
+		p.SetTab = true
+		p.Tab = next.Tab
+	}
+	if next.SetSort {
+		p.SetSort = true
+		p.Sort = next.Sort
+	}
+}
+
 // PickOptions configures the interactive raw-mode account picker and persistent watch dashboard.
 type PickOptions struct {
-	Title         string
-	HeaderTitle   string // defaults to "subhop" ("subhop watch" in Persistent mode)
-	InitialFilter string // "" (All), "claude", "agy", "codex", ...
-	ProviderNames []string
-	Slots         []provider.Slot
-	UseColor      bool
-	Now           func() time.Time
+	Title          string
+	HeaderTitle    string // defaults to "subhop" ("subhop watch" in Persistent mode)
+	InitialFilter  string // "" (All), "claude", "agy", "codex", ...
+	DefaultFilter  string // default tab restored on reset ("", "claude", "agy", "codex")
+	ExplicitFilter bool   // true when InitialFilter came from an explicit CLI flag/arg
+	ProviderNames  []string
+	Slots          []provider.Slot
+	UseColor       bool
+	Now            func() time.Time
 	// InitialFetch runs asynchronously right after the instant cached first frame renders.
 	InitialFetch func(ctx context.Context) ([]provider.Slot, error)
 	// Refresh runs on-demand when the user presses 'r' inside the TUI (honoring 429 backoff).
@@ -66,8 +99,10 @@ type PickOptions struct {
 	OnToggleDisabled func(ctx context.Context, slot provider.Slot) (string, []provider.Slot, error)
 	// InitialLayout selects the initial TUI body layout ("matrix"|"table"|"split"|"cards"|"classic").
 	InitialLayout string
-	// OnLayoutChange is called asynchronously when the user cycles layouts inside the TUI.
-	OnLayoutChange func(layout string) error
+	// InitialSort selects the initial TUI sort order ("default"|"headroom"|"reset").
+	InitialSort string
+	// OnViewChange is called asynchronously when the user changes layout, provider tab, or sort inside the TUI.
+	OnViewChange func(patch TUIViewPatch) error
 }
 
 type tuiFilter struct {
@@ -144,6 +179,7 @@ const (
 	keySort
 	keyLayoutNext
 	keyLayoutPrev
+	keyResetView
 	keyAlias
 	keyToggleDisabled
 	keyHelp
@@ -192,6 +228,19 @@ func (m tuiSortMode) String() string {
 
 func (m tuiSortMode) next() tuiSortMode {
 	return (m + 1) % 3
+}
+
+func parseTUISortMode(raw string) (tuiSortMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "default":
+		return tuiSortDefault, true
+	case "headroom":
+		return tuiSortHeadroom, true
+	case "reset":
+		return tuiSortReset, true
+	default:
+		return tuiSortDefault, false
+	}
 }
 
 func parseKeyEvents(data []byte) []keyEvent {
@@ -405,6 +454,8 @@ func parseNextInputEvent(data []byte, textMode bool, final bool) (keyEvent, int,
 		return keyEvent{kind: keyAlias}, 1, false
 	case b == 'd' || b == 'D':
 		return keyEvent{kind: keyToggleDisabled}, 1, false
+	case b == '0':
+		return keyEvent{kind: keyResetView}, 1, false
 	case b >= '1' && b <= '9':
 		return keyEvent{kind: keyJump, num: int(b - '0')}, 1, false
 	}
@@ -656,7 +707,10 @@ func buildTUIHelpItems(meta tuiFrameMeta, selectedLabel string) []tuiHelpItem {
 	if meta.Persistent || meta.HasReload {
 		items = append(items, tuiHelpItem{key: "R", desc: "Reload idle/stalled panes", action: keyReload})
 	}
-	items = append(items, tuiHelpItem{key: "Tab", desc: "Next provider filter", action: keyTab})
+	items = append(items,
+		tuiHelpItem{key: "Tab", desc: "Next provider filter", action: keyTab},
+		tuiHelpItem{key: "0", desc: "Reset view defaults (All · default sort · matrix)", action: keyResetView},
+	)
 	return items
 }
 
@@ -1165,6 +1219,9 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			break
 		}
 	}
+	if !opts.ExplicitFilter && filterIdx > 0 && len(filterSlotsByProvider(opts.Slots, filters[filterIdx].key)) == 0 {
+		filterIdx = 0
+	}
 
 	slots := append([]provider.Slot(nil), opts.Slots...)
 	statusMsg := ""
@@ -1176,6 +1233,9 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	cursor := 0
 	filterQuery := ""
 	sortMode := tuiSortDefault
+	if parsedSort, ok := parseTUISortMode(opts.InitialSort); ok {
+		sortMode = parsedSort
+	}
 	layoutMode := tuiLayoutClassic
 	if parsedLayout, ok := parseTUILayout(opts.InitialLayout); ok {
 		layoutMode = parsedLayout
@@ -1391,15 +1451,13 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	var (
 		readerWG        sync.WaitGroup
 		waitStdinReader = supportsPollInput(in)
-		layoutSaveMu    sync.Mutex
-		pendingLayout   string
-		hasPendingLay   bool
-		lastLayoutErr   error
-		lastLayoutVal   string
-		layoutSaveCh    = make(chan struct{}, 1)
-		layoutDoneCh    = make(chan struct{})
+		viewSaveMu      sync.Mutex
+		pendingView     TUIViewPatch
+		lastViewErr     error
+		viewSaveCh      = make(chan struct{}, 1)
+		viewDoneCh      = make(chan struct{})
 	)
-	if opts.OnLayoutChange != nil {
+	if opts.OnViewChange != nil {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -1419,32 +1477,33 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			}
 			defer stopRetry()
 
+			var saveErrMsg string
 			flush := func(final bool) {
 				for {
-					layoutSaveMu.Lock()
-					if !hasPendingLay {
-						layoutSaveMu.Unlock()
+					viewSaveMu.Lock()
+					if pendingView.empty() {
+						viewSaveMu.Unlock()
 						return
 					}
-					val := pendingLayout
-					hasPendingLay = false
-					layoutSaveMu.Unlock()
+					patch := pendingView
+					pendingView = TUIViewPatch{}
+					viewSaveMu.Unlock()
 
-					if err := opts.OnLayoutChange(val); err != nil {
-						layoutSaveMu.Lock()
-						lastLayoutErr = err
-						lastLayoutVal = val
-						if !hasPendingLay {
-							pendingLayout = val
-							hasPendingLay = true
-						}
-						layoutSaveMu.Unlock()
+					if err := opts.OnViewChange(patch); err != nil {
+						viewSaveMu.Lock()
+						lastViewErr = err
+						merged := patch
+						merged.merge(pendingView)
+						pendingView = merged
+						viewSaveMu.Unlock()
 						if final {
 							return
 						}
+						errBanner := "View preference not saved: " + ScrubError(err)
 						drawMu.Lock()
 						if !closed {
-							statusMsg = "Layout not saved: " + ScrubError(err)
+							saveErrMsg = errBanner
+							statusMsg = errBanner
 							drawLocked(statusMsg)
 						}
 						drawMu.Unlock()
@@ -1453,22 +1512,30 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 						retryCh = retryTimer.C
 						return
 					}
-					layoutSaveMu.Lock()
-					lastLayoutErr = nil
-					lastLayoutVal = ""
-					layoutSaveMu.Unlock()
+					viewSaveMu.Lock()
+					lastViewErr = nil
+					viewSaveMu.Unlock()
+					drawMu.Lock()
+					if !closed && saveErrMsg != "" && statusMsg == saveErrMsg {
+						statusMsg = ""
+						saveErrMsg = ""
+						drawLocked(statusMsg)
+					} else {
+						saveErrMsg = ""
+					}
+					drawMu.Unlock()
 					stopRetry()
 				}
 			}
 			for {
 				select {
-				case <-layoutSaveCh:
+				case <-viewSaveCh:
 					flush(false)
 				case <-retryCh:
 					retryTimer = nil
 					retryCh = nil
 					flush(false)
-				case <-layoutDoneCh:
+				case <-viewDoneCh:
 					stopRetry()
 					flush(true)
 					return
@@ -1476,23 +1543,55 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			}
 		}()
 	}
-	notifyLayoutChange := func(mode tuiLayoutMode) {
-		if opts.OnLayoutChange == nil {
+	notifyViewChange := func(patch TUIViewPatch) {
+		if opts.OnViewChange == nil || patch.empty() {
 			return
 		}
-		layoutSaveMu.Lock()
-		pendingLayout = mode.String()
-		hasPendingLay = true
-		layoutSaveMu.Unlock()
+		viewSaveMu.Lock()
+		pendingView.merge(patch)
+		viewSaveMu.Unlock()
 		select {
-		case layoutSaveCh <- struct{}{}:
+		case viewSaveCh <- struct{}{}:
 		default:
 		}
+	}
+	notifyTabChange := func(tabKey string) {
+		val := strings.ToLower(strings.TrimSpace(tabKey))
+		switch val {
+		case "":
+			val = "all"
+		case "all", "claude", "agy", "codex":
+		default:
+			return
+		}
+		notifyViewChange(TUIViewPatch{SetTab: true, Tab: val})
+	}
+	defaultTUILayoutMode := func() tuiLayoutMode {
+		if m, ok := parseTUILayout(defaultAppTUILayout); ok {
+			return m
+		}
+		return tuiLayoutMatrix
 	}
 	formatLayoutStatus := func(mode tuiLayoutMode) string {
 		msg := fmt.Sprintf("Layout: %s (%d/%d)", mode.String(), mode.position(), len(tuiLayoutOrder))
 		if strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT")) != "" {
 			msg += " (SUBHOP_LAYOUT overrides saved config)"
+		}
+		return msg
+	}
+	formatSortStatus := func(mode tuiSortMode) string {
+		msg := "Sort: " + mode.String()
+		if strings.TrimSpace(os.Getenv("SUBHOP_TUI_SORT")) != "" {
+			msg += " (SUBHOP_TUI_SORT overrides saved config)"
+		}
+		return msg
+	}
+	formatResetViewStatus := func(tabLabel string) string {
+		msg := fmt.Sprintf("View reset to defaults (%s · sort:default · view:%s)", tabLabel, defaultAppTUILayout)
+		if strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT")) != "" ||
+			strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" ||
+			strings.TrimSpace(os.Getenv("SUBHOP_TUI_SORT")) != "" {
+			msg += " (env overrides active)"
 		}
 		return msg
 	}
@@ -1503,19 +1602,18 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 	}
 
 	defer func() {
-		close(layoutDoneCh)
+		close(viewDoneCh)
 		bgCancel()
 		if waitStdinReader {
 			readerWG.Wait()
 		}
 		restoreTerm()
 		bgWG.Wait()
-		layoutSaveMu.Lock()
-		errVal := lastLayoutErr
-		layVal := lastLayoutVal
-		layoutSaveMu.Unlock()
+		viewSaveMu.Lock()
+		errVal := lastViewErr
+		viewSaveMu.Unlock()
 		if errVal != nil {
-			_, _ = fmt.Fprintf(out, "warning: could not save layout %q: %s\n", layVal, ScrubError(errVal))
+			_, _ = fmt.Fprintf(out, "warning: could not save view preference: %s\n", ScrubError(errVal))
 		}
 	}()
 
@@ -1806,7 +1904,12 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			if target.index >= 0 && target.index < len(filters) && target.index != filterIdx {
 				filterIdx = target.index
 				cursor = 0
-				statusMsg = ""
+				notifyTabChange(filters[filterIdx].key)
+				if strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" {
+					statusMsg = "Tab: " + filters[filterIdx].label + " (SUBHOP_TUI_TAB overrides saved config)"
+				} else {
+					statusMsg = ""
+				}
 				drawLocked(statusMsg)
 			}
 			return keyNone, true
@@ -1835,9 +1938,18 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			drawLocked(statusMsg)
 			return keyNone, true
 		case hitShowAll:
+			if filterIdx != 0 {
+				notifyTabChange("")
+				if strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" {
+					statusMsg = "Tab: " + filters[0].label + " (SUBHOP_TUI_TAB overrides saved config)"
+				} else {
+					statusMsg = ""
+				}
+			} else {
+				statusMsg = ""
+			}
 			filterIdx = 0
 			cursor = 0
-			statusMsg = ""
 			drawLocked(statusMsg)
 			return keyNone, true
 		case hitAccount, hitScrollUp, hitScrollDown:
@@ -1903,7 +2015,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					drawLocked(statusMsg)
 					drawMu.Unlock()
 					continue
-				case keyEnter, keyBest, keyFilter, keySort, keyLayoutNext, keyLayoutPrev, keyAlias, keyToggleDisabled, keyRefresh, keyReload, keyTab, keyShiftTab:
+				case keyEnter, keyBest, keyFilter, keySort, keyLayoutNext, keyLayoutPrev, keyResetView, keyAlias, keyToggleDisabled, keyRefresh, keyReload, keyTab, keyShiftTab:
 					inputMode = tuiModeNormal
 					// Fall through to execute the chosen action immediately.
 				default:
@@ -1990,19 +2102,20 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 						selID = visible[cursor].Record.ID
 					}
 					sortMode = sortMode.next()
+					notifyViewChange(TUIViewPatch{SetSort: true, Sort: sortMode.String()})
 					syncCursorLocked(selProv, selID)
-					statusMsg = "Sort: " + sortMode.String()
+					statusMsg = formatSortStatus(sortMode)
 					drawLocked(statusMsg)
 					drawMu.Unlock()
 				case keyLayoutNext:
 					layoutMode = layoutMode.next()
-					notifyLayoutChange(layoutMode)
+					notifyViewChange(TUIViewPatch{SetLayout: true, Layout: layoutMode.String()})
 					statusMsg = formatLayoutStatus(layoutMode)
 					drawLocked(statusMsg)
 					drawMu.Unlock()
 				case keyLayoutPrev:
 					layoutMode = layoutMode.prev()
-					notifyLayoutChange(layoutMode)
+					notifyViewChange(TUIViewPatch{SetLayout: true, Layout: layoutMode.String()})
 					statusMsg = formatLayoutStatus(layoutMode)
 					drawLocked(statusMsg)
 					drawMu.Unlock()
@@ -2057,11 +2170,23 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				case keyTab:
 					filterIdx = (filterIdx + 1) % len(filters)
 					cursor = 0
+					notifyTabChange(filters[filterIdx].key)
+					if strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" {
+						statusMsg = "Tab: " + filters[filterIdx].label + " (SUBHOP_TUI_TAB overrides saved config)"
+					} else {
+						clearIdleStatusLocked()
+					}
 					drawLocked(statusMsg)
 					drawMu.Unlock()
 				case keyShiftTab:
 					filterIdx = (filterIdx - 1 + len(filters)) % len(filters)
 					cursor = 0
+					notifyTabChange(filters[filterIdx].key)
+					if strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" {
+						statusMsg = "Tab: " + filters[filterIdx].label + " (SUBHOP_TUI_TAB overrides saved config)"
+					} else {
+						clearIdleStatusLocked()
+					}
 					drawLocked(statusMsg)
 					drawMu.Unlock()
 				case keyEnter:
@@ -2119,20 +2244,44 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 					selID = visible[cursor].Record.ID
 				}
 				sortMode = sortMode.next()
+				notifyViewChange(TUIViewPatch{SetSort: true, Sort: sortMode.String()})
 				syncCursorLocked(selProv, selID)
-				statusMsg = "Sort: " + sortMode.String()
+				statusMsg = formatSortStatus(sortMode)
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyLayoutNext:
 				layoutMode = layoutMode.next()
-				notifyLayoutChange(layoutMode)
+				notifyViewChange(TUIViewPatch{SetLayout: true, Layout: layoutMode.String()})
 				statusMsg = formatLayoutStatus(layoutMode)
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyLayoutPrev:
 				layoutMode = layoutMode.prev()
-				notifyLayoutChange(layoutMode)
+				notifyViewChange(TUIViewPatch{SetLayout: true, Layout: layoutMode.String()})
 				statusMsg = formatLayoutStatus(layoutMode)
+				drawLocked(statusMsg)
+				drawMu.Unlock()
+			case keyResetView:
+				resetIdx := 0
+				if defProv := strings.ToLower(strings.TrimSpace(opts.DefaultFilter)); defProv != "" {
+					for i, f := range filters {
+						if f.key == defProv && len(filterSlotsByProvider(slots, f.key)) > 0 {
+							resetIdx = i
+							break
+						}
+					}
+				}
+				filterIdx = resetIdx
+				filterQuery = ""
+				cursor = 0
+				sortMode = tuiSortDefault
+				layoutMode = defaultTUILayoutMode()
+				notifyViewChange(TUIViewPatch{
+					SetLayout: true, Layout: "",
+					SetTab: true, Tab: "",
+					SetSort: true, Sort: "",
+				})
+				statusMsg = formatResetViewStatus(filters[filterIdx].label)
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyAlias:
@@ -2215,13 +2364,23 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			case keyTab:
 				filterIdx = (filterIdx + 1) % len(filters)
 				cursor = 0
-				clearIdleStatusLocked()
+				notifyTabChange(filters[filterIdx].key)
+				if strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" {
+					statusMsg = "Tab: " + filters[filterIdx].label + " (SUBHOP_TUI_TAB overrides saved config)"
+				} else {
+					clearIdleStatusLocked()
+				}
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyShiftTab:
 				filterIdx = (filterIdx - 1 + len(filters)) % len(filters)
 				cursor = 0
-				clearIdleStatusLocked()
+				notifyTabChange(filters[filterIdx].key)
+				if strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB")) != "" {
+					statusMsg = "Tab: " + filters[filterIdx].label + " (SUBHOP_TUI_TAB overrides saved config)"
+				} else {
+					clearIdleStatusLocked()
+				}
 				drawLocked(statusMsg)
 				drawMu.Unlock()
 			case keyJump:
