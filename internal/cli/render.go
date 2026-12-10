@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/atbe/subhop/internal/provider"
@@ -295,7 +296,36 @@ func terminalSize(out io.Writer, in io.Reader) (int, int) {
 	return w, h
 }
 
-// visibleWidth computes the visible terminal columns of s, ignoring ANSI CSI sequences.
+// runeDisplayWidth returns the terminal cell width (0, 1, or 2) of r.
+func runeDisplayWidth(r rune) int {
+	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+		return 0
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	if isWideRune(r) {
+		return 2
+	}
+	return 1
+}
+
+func isWideRune(r rune) bool {
+	return (r >= 0x1100 && r <= 0x115F) ||
+		r == 0x2329 || r == 0x232A ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		(r >= 0x1F300 && r <= 0x1FAFF) ||
+		(r >= 0x20000 && r <= 0x3FFFD)
+}
+
+// visibleWidth computes the visible terminal columns of s, ignoring ANSI CSI sequences
+// and accounting for zero-width combining marks and double-width East Asian/emoji runes.
 func visibleWidth(s string) int {
 	width := 0
 	for i := 0; i < len(s); {
@@ -310,11 +340,50 @@ func visibleWidth(s string) int {
 			}
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
+		r, size := utf8.DecodeRuneInString(s[i:])
 		i += size
-		width++
+		width += runeDisplayWidth(r)
 	}
 	return width
+}
+
+// wrappedLineRows returns how many physical rows a single logical line occupies at termWidth,
+// matching VT100/DECAWM autowrap including double-width runes at the right margin.
+func wrappedLineRows(line string, termWidth int) int {
+	if termWidth < 1 {
+		termWidth = 80
+	}
+	rows := 1
+	col := 0
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b && i+1 < len(line) && line[i+1] == '[' {
+			i += 2
+			for i < len(line) {
+				b := line[i]
+				i++
+				if b >= '@' && b <= '~' {
+					break
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[i:])
+		i += size
+		w := runeDisplayWidth(r)
+		if w == 0 {
+			continue
+		}
+		if w > termWidth {
+			w = termWidth
+		}
+		if col+w > termWidth {
+			rows++
+			col = w
+		} else {
+			col += w
+		}
+	}
+	return rows
 }
 
 // physicalRows returns how many terminal rows lines occupy at termWidth columns,
@@ -325,12 +394,7 @@ func physicalRows(lines []string, termWidth int) int {
 	}
 	total := 0
 	for _, line := range lines {
-		vw := visibleWidth(line)
-		if vw == 0 {
-			total++
-			continue
-		}
-		total += (vw + termWidth - 1) / termWidth
+		total += wrappedLineRows(line, termWidth)
 	}
 	return total
 }

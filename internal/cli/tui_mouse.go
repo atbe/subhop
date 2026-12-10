@@ -1,11 +1,17 @@
 package cli
 
 import (
+	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
+	// tuiEnterAltScreenSeq enters alt screen and hides the cursor without mouse tracking.
+	tuiEnterAltScreenSeq = "\x1b[?1049h\x1b[?25l"
+	// tuiExitAltScreenSeq restores cursor visibility and exits alt screen without mouse sequences.
+	tuiExitAltScreenSeq = "\x1b[?25h\x1b[?1049l"
 	// tuiEnterSeq enters alt screen, hides the cursor, and enables VT200 + SGR 1006 mouse tracking.
 	tuiEnterSeq = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
 	// tuiExitSeq disables SGR 1006 + VT200 mouse tracking, restores cursor visibility, and exits alt screen.
@@ -13,7 +19,26 @@ const (
 
 	// tuiEscFlushTimeout disambiguates a bare Escape keypress from an escape sequence split across reads.
 	tuiEscFlushTimeout = 25 * time.Millisecond
+	// tuiSeqFlushTimeout waits longer once a multi-byte escape or UTF-8 sequence has started so
+	// high-latency SSH/mosh splits do not discard the prefix and leak trailing bytes as keypresses.
+	tuiSeqFlushTimeout = 250 * time.Millisecond
 )
+
+func tuiMouseEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_NO_MOUSE"))) {
+	case "1", "true", "yes", "on":
+		return false
+	default:
+		return true
+	}
+}
+
+func pendingFlushTimeout(pending []byte) time.Duration {
+	if len(pending) == 1 && pending[0] == 0x1b {
+		return tuiEscFlushTimeout
+	}
+	return tuiSeqFlushTimeout
+}
 
 type mouseAction int
 
@@ -35,6 +60,11 @@ type mouseEvent struct {
 // decodeMouseCode interprets the xterm/VT200/SGR button bitmask cb at 1-based (col, row).
 func decodeMouseCode(cb, col, row int, isRelease bool) (mouseEvent, bool) {
 	if cb < 0 || col < 1 || row < 1 {
+		return mouseEvent{}, false
+	}
+	// Bit 7 (128) and above encode extended buttons (e.g. buttons 8-11 Back/Forward);
+	// reject them so cb&3 never spoofs a primary left/middle/right click.
+	if cb >= 128 {
 		return mouseEvent{}, false
 	}
 	// Bit 5 (32) indicates pointer motion/drag; ignore to avoid accidental activations.
@@ -145,35 +175,6 @@ func (l tuiLayout) hitTest(col, row int) (tuiHitTarget, bool) {
 	return tuiHitTarget{}, false
 }
 
-// addWrappedSpan maps a 0-based visible column interval [startOff, endOff) within a logical
-// line beginning at 1-based startRow into one or more physical screen hitboxes at termWidth.
-func (l *tuiLayout) addWrappedSpan(startRow, termWidth, startOff, endOff int, target tuiHitTarget) {
-	if endOff <= startOff {
-		return
-	}
-	if termWidth < 1 {
-		termWidth = 80
-	}
-	pos := startOff
-	for pos < endOff {
-		rowIdx := pos / termWidth
-		colStart := (pos % termWidth) + 1
-		nextBoundary := (rowIdx + 1) * termWidth
-		segEnd := endOff
-		if segEnd > nextBoundary {
-			segEnd = nextBoundary
-		}
-		colEnd := colStart + (segEnd - pos) - 1
-		l.hitboxes = append(l.hitboxes, tuiHitbox{
-			row:      startRow + rowIdx,
-			colStart: colStart,
-			colEnd:   colEnd,
-			target:   target,
-		})
-		pos = segEnd
-	}
-}
-
 // addRowRange registers full-width hitboxes across rowCount physical rows starting at 1-based startRow.
 func (l *tuiLayout) addRowRange(startRow, rowCount, termWidth int, target tuiHitTarget) {
 	if rowCount <= 0 {
@@ -209,30 +210,95 @@ func (l *tuiLayout) shiftUp(overflow int) {
 
 type tuiLineBuilder struct {
 	buf       strings.Builder
-	off       int
-	startRow  int
+	row       int // 1-based current physical row
+	col       int // 0-based cells used on current row (0..termWidth)
 	termWidth int
 	layout    *tuiLayout
 }
 
 func newTUILineBuilder(startRow, termWidth int, layout *tuiLayout) *tuiLineBuilder {
+	if termWidth < 1 {
+		termWidth = 80
+	}
 	return &tuiLineBuilder{
-		startRow:  startRow,
+		row:       startRow,
 		termWidth: termWidth,
 		layout:    layout,
 	}
 }
 
-func (b *tuiLineBuilder) write(s string) {
+func (b *tuiLineBuilder) advance(s string, target *tuiHitTarget) {
 	b.buf.WriteString(s)
-	b.off += visibleWidth(s)
+	segRow := 0
+	segStart := 0
+	segEnd := 0
+	flushSeg := func() {
+		if target != nil && segStart > 0 && segEnd >= segStart {
+			b.layout.hitboxes = append(b.layout.hitboxes, tuiHitbox{
+				row:      segRow,
+				colStart: segStart,
+				colEnd:   segEnd,
+				target:   *target,
+			})
+		}
+		segRow = 0
+		segStart = 0
+		segEnd = 0
+	}
+
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) {
+				ch := s[i]
+				i++
+				if ch >= '@' && ch <= '~' {
+					break
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		w := runeDisplayWidth(r)
+		if w == 0 {
+			continue
+		}
+		if w > b.termWidth {
+			w = b.termWidth
+		}
+		if b.col+w > b.termWidth {
+			flushSeg()
+			b.row++
+			b.col = 0
+		}
+		cellStart := b.col + 1
+		cellEnd := b.col + w
+		b.col += w
+		if target != nil {
+			if segStart == 0 {
+				segRow = b.row
+				segStart = cellStart
+				segEnd = cellEnd
+			} else if segRow == b.row && cellStart == segEnd+1 {
+				segEnd = cellEnd
+			} else {
+				flushSeg()
+				segRow = b.row
+				segStart = cellStart
+				segEnd = cellEnd
+			}
+		}
+	}
+	flushSeg()
+}
+
+func (b *tuiLineBuilder) write(s string) {
+	b.advance(s, nil)
 }
 
 func (b *tuiLineBuilder) writeHit(s string, target tuiHitTarget) {
-	start := b.off
-	b.buf.WriteString(s)
-	b.off += visibleWidth(s)
-	b.layout.addWrappedSpan(b.startRow, b.termWidth, start, b.off, target)
+	b.advance(s, &target)
 }
 
 func (b *tuiLineBuilder) string() string {

@@ -938,10 +938,15 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		return PickAccount(in, out, opts.Title, initial, opts.UseColor, nowFn().UTC())
 	}
 
+	enterSeq, exitSeq := tuiEnterSeq, tuiExitSeq
+	if !tuiMouseEnabled() {
+		enterSeq, exitSeq = tuiEnterAltScreenSeq, tuiExitAltScreenSeq
+	}
+
 	var restoreOnce sync.Once
 	restoreTerm := func() {
 		restoreOnce.Do(func() {
-			_, _ = fmt.Fprint(out, tuiExitSeq)
+			_, _ = fmt.Fprint(out, exitSeq)
 			restoreRaw()
 		})
 	}
@@ -1049,10 +1054,12 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		closed = true
 	}
 
-	_, _ = fmt.Fprint(out, tuiEnterSeq)
-	drawMu.Lock()
-	drawLocked(statusMsg)
-	drawMu.Unlock()
+	_, _ = fmt.Fprint(out, enterSeq)
+	func() {
+		drawMu.Lock()
+		defer drawMu.Unlock()
+		drawLocked(statusMsg)
+	}()
 
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var (
@@ -1169,9 +1176,6 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 
 	defer func() {
 		bgCancel()
-		drawMu.Lock()
-		cancelActiveFetchLocked()
-		drawMu.Unlock()
 		bgWG.Wait()
 	}()
 
@@ -1259,12 +1263,10 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				cp = make([]byte, n)
 				copy(cp, buf[:n])
 			}
-			if n > 0 || readErr != nil {
-				select {
-				case inputCh <- inputChunk{data: cp, err: readErr}:
-				case <-bgCtx.Done():
-					return
-				}
+			select {
+			case inputCh <- inputChunk{data: cp, err: readErr}:
+			case <-bgCtx.Done():
+				return
 			}
 			if readErr != nil {
 				return
@@ -1718,9 +1720,11 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 			drawMu.Unlock()
 			return provider.Slot{}, ErrSelectionCancelled
 		case <-resizeCh:
-			drawMu.Lock()
-			drawLocked(statusMsg)
-			drawMu.Unlock()
+			func() {
+				drawMu.Lock()
+				defer drawMu.Unlock()
+				drawLocked(statusMsg)
+			}()
 		case <-escTimerCh:
 			escTimer = nil
 			escTimerCh = nil
@@ -1754,7 +1758,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				return slot, retErr
 			}
 			if len(pending) > 0 && escTimer == nil {
-				escTimer = time.NewTimer(tuiEscFlushTimeout)
+				escTimer = time.NewTimer(pendingFlushTimeout(pending))
 				escTimerCh = escTimer.C
 			}
 		}

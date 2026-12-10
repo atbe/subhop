@@ -189,7 +189,7 @@ Keys (shared with the interactive `subhop` picker where applicable):
 - `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex`)
 - `1`-`9`: jump to slot
 - `q` / `Esc` / `Ctrl+C`: quit cleanly and restore terminal state
-- Mouse & touch (SGR 1006 / X10): click or tap provider tabs (`All`, `Claude`, `Antigravity`, `Codex`), the `[sort:...]` badge, account rows (highlights without accidental switching), scroll wheel / swipe-scroll to move selection, and footer action hints (`Enter switch`, `b best`, `s sort`, `r refresh`, `R reload`, `q/Esc quit`)
+- Mouse & touch (SGR 1006 / X10): click or tap provider tabs (`All`, `Claude`, `Antigravity`, `Codex`), the `[sort:...]` badge, account rows (highlights without accidental switching), scroll wheel / swipe-scroll to move selection, and footer action hints (`Enter switch`, `b best`, `s sort`, `r refresh`, `R reload`, `q/Esc quit`); set `SUBHOP_NO_MOUSE=1` to opt out of mouse capture
 
 ### `subhop reload`
 

@@ -50,8 +50,9 @@ func stripANSI(s string) string {
 	return out.String()
 }
 
-// simulateTerminalGrid simulates VT100/DECAWM line wrapping and bottom-edge scrolling
-// for a rendered TUI frame, returning 0-indexed rows (row 0 = terminal row 1) of runes.
+// simulateTerminalGrid simulates VT100/DECAWM line wrapping (including double-width runes
+// and zero-width combining marks) and bottom-edge scrolling for a rendered TUI frame,
+// returning 0-indexed rows (row 0 = terminal row 1) of cell runes (0 marks continuation cells).
 func simulateTerminalGrid(frame string, termWidth, termHeight int) [][]rune {
 	if termWidth < 1 {
 		termWidth = 80
@@ -64,15 +65,25 @@ func simulateTerminalGrid(frame string, termWidth, termHeight int) [][]rune {
 			rows = append(rows, nil)
 			continue
 		}
-		for pos := 0; pos < len(plain); pos += termWidth {
-			end := pos + termWidth
-			if end > len(plain) {
-				end = len(plain)
+		var curRow []rune
+		for _, r := range plain {
+			w := runeDisplayWidth(r)
+			if w == 0 {
+				continue
 			}
-			row := make([]rune, end-pos)
-			copy(row, plain[pos:end])
-			rows = append(rows, row)
+			if w > termWidth {
+				w = termWidth
+			}
+			if len(curRow)+w > termWidth {
+				rows = append(rows, curRow)
+				curRow = nil
+			}
+			curRow = append(curRow, r)
+			for pad := 1; pad < w; pad++ {
+				curRow = append(curRow, 0)
+			}
 		}
+		rows = append(rows, curRow)
 	}
 	if termHeight > 0 && len(rows) > termHeight {
 		rows = rows[len(rows)-termHeight:]
@@ -92,7 +103,7 @@ func gridTextForTarget(grid [][]rune, layout tuiLayout, target tuiHitTarget) str
 		}
 		rowRunes := grid[b.row-1]
 		for col := b.colStart; col <= b.colEnd; col++ {
-			if col-1 >= 0 && col-1 < len(rowRunes) {
+			if col-1 >= 0 && col-1 < len(rowRunes) && rowRunes[col-1] != 0 {
 				out.WriteRune(rowRunes[col-1])
 			}
 		}
@@ -243,8 +254,13 @@ func TestMouseSGRParsing(t *testing.T) {
 			},
 		},
 		{
-			name: "drag_motion_and_horizontal_wheel_and_wheel_release_ignored",
-			raw:  bytes.Join([][]byte{sgrPress(32, 10, 5), sgrPress(35, 10, 5), sgrPress(66, 10, 5), sgrPress(67, 10, 5), sgrRelease(64, 10, 5), []byte("\x1b[A")}, nil),
+			name: "drag_motion_extended_buttons_and_wheel_release_ignored",
+			raw: bytes.Join([][]byte{
+				sgrPress(32, 10, 5), sgrPress(35, 10, 5),
+				sgrPress(66, 10, 5), sgrPress(67, 10, 5), sgrRelease(64, 10, 5),
+				sgrPress(128, 10, 5), sgrPress(129, 10, 5), sgrPress(130, 10, 5), sgrPress(131, 10, 5),
+				[]byte("\x1b[A"),
+			}, nil),
 			want: []keyEvent{{kind: keyUp}},
 		},
 		{
@@ -692,7 +708,7 @@ func TestTUIMouseTapTargetsWatchAndPickerModes(t *testing.T) {
 		l = layoutAt(0, 0, tuiSortDefault, "Sort: default")
 		col, row = firstHitCoords(t, l, tuiHitTarget{kind: hitAccount, index: 2})
 		_, _ = pw.Write(append(sgrPress(0, col, row), sgrRelease(0, col, row)...))
-		time.Sleep(40 * time.Millisecond)
+		waitForMouseOutput(t, &out, "▸ 3. agy", 2*time.Second)
 		if switchCalls.Load() != 0 {
 			t.Fatalf("tapping account row must NOT trigger switch, got %d switches", switchCalls.Load())
 		}
@@ -939,4 +955,138 @@ func TestTUIMouseTapTargetsWatchAndPickerModes(t *testing.T) {
 			t.Fatal("RunWatchTUI did not exit")
 		}
 	})
+}
+
+func TestTUIHitboxWideCharsAndCombiningMarks(t *testing.T) {
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+	// Wide CJK + emoji + combining mark alias forces an extra physical wrap at width 44.
+	slots[0].Record.Alias = "世界開発チーム東京支部テストcafe\u0301🚀"
+
+	frame, _, layout := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+		HeaderTitle:       "subhop watch",
+		Persistent:        true,
+		HasBest:           true,
+		HasAlias:          true,
+		HasToggleDisabled: true,
+		HasReload:         true,
+		FilterQuery:       "世界",
+		FilterActive:      false,
+	}, makePalette(true), now, 44, 36)
+	grid := simulateTerminalGrid(frame, 44, 36)
+
+	if got := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitFilterPill}); got != "[filter:世界]" {
+		t.Fatalf("wide filter pill hitbox text = %q, want %q", got, "[filter:世界]")
+	}
+	if got := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitAction, action: keyEnter}); got != "Enter switch" {
+		t.Fatalf("footer Enter switch hitbox drifted after wide alias: got %q, want %q", got, "Enter switch")
+	}
+	if got := gridTextForTarget(grid, layout, tuiHitTarget{kind: hitAction, action: keyToggleDisabled}); got != "d disable" {
+		t.Fatalf("footer d disable hitbox drifted after wide alias: got %q, want %q", got, "d disable")
+	}
+}
+
+func TestTUIDelayedSplitX10MouseDoesNotLeakQuit(t *testing.T) {
+	origRaw := enableRawMode
+	enableRawMode = func(_ io.Reader) (func(), error) { return func() {}, nil }
+	defer func() { enableRawMode = origRaw }()
+
+	t.Setenv("COLUMNS", "50")
+	t.Setenv("LINES", "34")
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+
+	var out mouseSyncBuffer
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- RunWatchTUI(context.Background(), pr, &out, PickOptions{
+			Slots:        slots,
+			UseColor:     false,
+			Now:          func() time.Time { return now },
+			TickInterval: time.Hour,
+		})
+	}()
+
+	waitForMouseOutput(t, &out, "[sort:default]", 2*time.Second)
+
+	// Send first 4 bytes of X10 mouse sequence (`\x1b[M `), sleep 60ms (> 25ms bare ESC timeout,
+	// < 250ms in-progress sequence timeout), then send `'q'` (col=81) and `'1'` (row=17).
+	// Must reassemble as a harmless mouse click, NOT flush early and leak 'q' to quit!
+	pkt := x10Mouse(0, 81, 17)
+	_, _ = pw.Write(pkt[:4])
+	time.Sleep(60 * time.Millisecond)
+	_, _ = pw.Write(pkt[4:])
+
+	select {
+	case err := <-doneCh:
+		t.Fatalf("delayed split X10 packet leaked 'q' and exited early: err=%v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	_, _ = pw.Write([]byte("q"))
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			t.Fatalf("RunWatchTUI failed on quit: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunWatchTUI did not exit on explicit 'q'")
+	}
+}
+
+type zeroThenDataReader struct {
+	step int
+	data []byte
+}
+
+func (r *zeroThenDataReader) Read(p []byte) (int, error) {
+	r.step++
+	if r.step == 1 {
+		return 0, nil
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestTUINoMouseEnvAndZeroByteReadSafety(t *testing.T) {
+	origRaw := enableRawMode
+	enableRawMode = func(_ io.Reader) (func(), error) { return func() {}, nil }
+	defer func() { enableRawMode = origRaw }()
+
+	t.Setenv("SUBHOP_NO_MOUSE", "1")
+	t.Setenv("COLUMNS", "80")
+	t.Setenv("LINES", "24")
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	slots := mouseTestSlots(now)
+
+	var out mouseSyncBuffer
+	reader := &zeroThenDataReader{data: []byte("q")}
+	_, err := PickAccountInteractive(context.Background(), reader, &out, PickOptions{
+		Slots: slots,
+		Now:   func() time.Time { return now },
+	})
+	if !errors.Is(err, ErrSelectionCancelled) {
+		t.Fatalf("expected ErrSelectionCancelled, got %v", err)
+	}
+	raw := out.String()
+	if strings.Contains(raw, "\x1b[?1000h") || strings.Contains(raw, "\x1b[?1006h") {
+		t.Fatalf("SUBHOP_NO_MOUSE=1 must not emit mouse enable sequences, got %q", raw)
+	}
+	if strings.Contains(raw, "\x1b[?1000l") || strings.Contains(raw, "\x1b[?1006l") {
+		t.Fatalf("SUBHOP_NO_MOUSE=1 must not emit mouse disable sequences, got %q", raw)
+	}
+	if !strings.HasPrefix(raw, tuiEnterAltScreenSeq) || !strings.HasSuffix(raw, tuiExitAltScreenSeq) {
+		t.Fatalf("SUBHOP_NO_MOUSE=1 must still enter/exit alt screen cleanly")
+	}
 }
