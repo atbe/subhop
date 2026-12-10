@@ -100,7 +100,7 @@ func TestPickerLivePaneBadgeAndInlineRReloadOnLinuxPTY(t *testing.T) {
 	if reloadCalls.Load() != 1 {
 		t.Fatalf("expected ReloadPanes called once, got %d", reloadCalls.Load())
 	}
-	rendered := out.String()
+	rendered := stripANSI(out.String())
 	for _, want := range []string{"2 agy panes (1 idle, 1 busy)", "Reloaded 1 agy pane", "R reload"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("expected TUI output to contain %q:\n%s", want, rendered)

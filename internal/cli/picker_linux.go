@@ -3,6 +3,8 @@
 package cli
 
 import (
+	"context"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -96,6 +98,68 @@ func platformTerminalSize(fd uintptr) (int, int) {
 		return int(ws.Col), int(ws.Row)
 	}
 	return 0, 0
+}
+
+type linuxPollFD struct {
+	Fd      int32
+	Events  int16
+	Revents int16
+}
+
+func supportsPollInput(in io.Reader) bool {
+	f, ok := in.(*os.File)
+	if !ok {
+		return false
+	}
+	var st syscall.Termios
+	_, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		f.Fd(),
+		uintptr(syscall.TCGETS),
+		uintptr(unsafe.Pointer(&st)),
+	)
+	return errno == 0
+}
+
+// waitInputReadable polls a Linux TTY file descriptor in short slices so the stdin reader
+// goroutine exits cleanly on context cancellation without ever blocking in in.Read and
+// stealing input from subsequent terminal prompts.
+func waitInputReadable(ctx context.Context, in io.Reader) (bool, bool) {
+	f, ok := in.(*os.File)
+	if !ok {
+		return true, false
+	}
+	const pollIN int16 = 0x0001
+	fd := int32(f.Fd())
+	for {
+		if ctx.Err() != nil {
+			return false, true
+		}
+		pfd := linuxPollFD{Fd: fd, Events: pollIN}
+		ts := syscall.Timespec{Nsec: 40_000_000} // 40ms slice
+		r1, _, errno := syscall.Syscall6(
+			syscall.SYS_PPOLL,
+			uintptr(unsafe.Pointer(&pfd)),
+			1,
+			uintptr(unsafe.Pointer(&ts)),
+			0,
+			0,
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return true, false
+		}
+		if r1 > 0 {
+			return true, true
+		}
+	}
+}
+
+func enableOutputVT(_ io.Writer) func() {
+	return func() {}
 }
 
 func notifyResize(ch chan<- os.Signal) {

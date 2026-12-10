@@ -4,6 +4,21 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.7.0
+
+- Eliminated TUI flicker, mosh redraw churn, and mouse/resize race conditions (`internal/cli/tui.go`, `internal/cli/tui_mouse.go`, `internal/cli/render.go`, `internal/cli/picker_windows.go`):
+  - Bracketed TUI redraws in DEC Mode 2026 synchronized output (`\x1b[?2026h` / `\x1b[?2026l`) with per-line EL (`\x1b[K`, skipped on exact-width lines to avoid VT100 pending-wrap last-column erase) and trailing ED (`\x1b[J`), and skipped writing identical frames on unchanged watch ticks.
+  - Activated exit/action buttons on matching press+release (preventing delayed mouse release packets over SSH/mosh from leaking into post-switch `[Y/n]` prompts or shells, while enabling native drag-off cancellation).
+  - Guarded mouse taps against stale terminal geometry by checking live terminal dimensions before hit-testing, redrawing and dropping taps that race a resize.
+  - Moved picker `b` (`ResolveBest`) off the input loop into a cancellable background goroutine so `Ctrl+C`, `q`, `Esc`, and `SIGTERM` remain responsive during slow quota lookups.
+  - Enabled `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`0x0004`) on native Windows console output and restored the original console mode on exit.
+  - Sanitized status messages (stripping CSI/OSC/control sequences and collapsing newlines to one width-capped line), styled error statuses in red, and replaced UTF-8 byte-slice truncation in `classifyQuotaError` with display-width-aware truncation.
+- Upgraded mobile, short-screen, and keyboard TUI ergonomics:
+  - Collapsed non-selected accounts on short viewports (such as mobile terminals with soft keyboards open) into crisp 1-line compact summaries (`████░░ 76% 6d`) while keeping the highlighted account expanded, with exact 0/1/2-row scroll-hint budgeting.
+  - Added compact narrow header tab labels (`< 56` cols), keycap-styled footer actions with 3-cell padded `[↑]`/`[↓]` touch targets, a concise `< 56`-col mobile footer bar, and an interactive `?` Actions & Shortcuts overlay with tappable full-width action rows.
+  - Added direct empty-state recovery pills (`[Clear filter]` and `[Show All]`), an inline tappable `[Reload]` pill on the `sessions:` badge when idle/reloadable panes exist, and viewport navigation keys (`PgUp`, `PgDn`, `Home`, `End`, `g`, `G`).
+- Expanded unit and Linux PTY regression coverage for press/release leak prevention, drag-off cancellation, stale-size tap drops, async `ResolveBest` cancellation, flicker-free frame deduplication, viewport navigation keys, `?` action menu, empty-state buttons, `[Reload]` pill taps, and status/UTF-8 sanitization.
+
 ## v0.6.0
 
 - Added stdlib-only mouse and touch-tap interactions across the interactive `subhop`, `subhop use`, and `subhop watch` TUIs (`internal/cli/tui_mouse.go`, `internal/cli/tui.go`, #6):

@@ -8,14 +8,19 @@ import (
 )
 
 const (
+	// tuiSyncBegin and tuiSyncEnd bracket a redraw in DEC Mode 2026 synchronized output
+	// so supporting terminals paint the entire frame atomically without tearing or blanking.
+	tuiSyncBegin = "\x1b[?2026h"
+	tuiSyncEnd   = "\x1b[?2026l"
+
 	// tuiEnterAltScreenSeq enters alt screen and hides the cursor without mouse tracking.
 	tuiEnterAltScreenSeq = "\x1b[?1049h\x1b[?25l"
-	// tuiExitAltScreenSeq restores cursor visibility and exits alt screen without mouse sequences.
-	tuiExitAltScreenSeq = "\x1b[?25h\x1b[?1049l"
+	// tuiExitAltScreenSeq ends synchronized output, restores cursor visibility, and exits alt screen.
+	tuiExitAltScreenSeq = "\x1b[?2026l\x1b[?25h\x1b[?1049l"
 	// tuiEnterSeq enters alt screen, hides the cursor, and enables VT200 + SGR 1006 mouse tracking.
 	tuiEnterSeq = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
-	// tuiExitSeq disables SGR 1006 + VT200 mouse tracking, restores cursor visibility, and exits alt screen.
-	tuiExitSeq = "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+	// tuiExitSeq ends synchronized output, disables SGR 1006 + VT200 mouse tracking, restores cursor, and exits alt screen.
+	tuiExitSeq = "\x1b[?2026l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
 
 	// tuiEscFlushTimeout disambiguates a bare Escape keypress from an escape sequence split across reads.
 	tuiEscFlushTimeout = 25 * time.Millisecond
@@ -26,6 +31,48 @@ const (
 	// (such as mobile keyboard collapse or Windows console resize) even when SIGWINCH is absent.
 	tuiResizePollInterval = 250 * time.Millisecond
 )
+
+// formatFlickerFreeFrame wraps frame in DEC Mode 2026 synchronized update markers and
+// overwrites lines in-place from row 1 col 1 with per-line EL (\x1b[K).
+// EL is skipped when a line's visible width is a non-zero multiple of termWidth so terminals
+// in VT100 pending-wrap state never erase the final column. Trailing ED (\x1b[J) is only
+// emitted when the frame is shorter than termHeight (or termHeight is unknown), and steps
+// onto the next row first if the final line fills termWidth so the bottom-right cell stays intact.
+func formatFlickerFreeFrame(frame string, termWidth, termHeight int) string {
+	if termWidth < 1 {
+		termWidth = 80
+	}
+	lines := strings.Split(frame, "\r\n")
+	var sb strings.Builder
+	sb.Grow(len(frame) + len(lines)*4 + 32)
+	sb.WriteString(tuiSyncBegin)
+	sb.WriteString("\x1b[H")
+	lastExactWidth := false
+	for i, line := range lines {
+		if i > 0 {
+			sb.WriteString("\r\n")
+		}
+		sb.WriteString(line)
+		vw := visibleWidth(line)
+		exactWidth := vw > 0 && vw%termWidth == 0
+		if !exactWidth {
+			sb.WriteString("\x1b[K")
+		}
+		if i == len(lines)-1 {
+			lastExactWidth = exactWidth
+		}
+	}
+	totalRows := physicalRows(lines, termWidth)
+	if termHeight <= 0 || totalRows < termHeight {
+		if lastExactWidth {
+			sb.WriteString("\r\n\x1b[J")
+		} else {
+			sb.WriteString("\x1b[J")
+		}
+	}
+	sb.WriteString(tuiSyncEnd)
+	return sb.String()
+}
 
 func tuiMouseEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_NO_MOUSE"))) {
@@ -147,7 +194,20 @@ const (
 	hitScrollUp
 	hitScrollDown
 	hitAction
+	hitClearFilter
+	hitShowAll
+	hitHelpAction
+	hitHelpClose
 )
+
+func isReleaseActivatedTarget(kind tuiHitKind) bool {
+	switch kind {
+	case hitAction, hitHelpAction, hitHelpClose:
+		return true
+	default:
+		return false
+	}
+}
 
 type tuiHitTarget struct {
 	kind   tuiHitKind
@@ -163,7 +223,8 @@ type tuiHitbox struct {
 }
 
 type tuiLayout struct {
-	hitboxes []tuiHitbox
+	hitboxes        []tuiHitbox
+	visibleAccounts int
 }
 
 func (l tuiLayout) hitTest(col, row int) (tuiHitTarget, bool) {

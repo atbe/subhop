@@ -81,10 +81,10 @@ func TestInteractiveAgySwitchPromptsInlineReloadAndAutoReload(t *testing.T) {
 
 func TestTUIParseKeyEventsMultiByteCSI(t *testing.T) {
 	// Multi-byte CSI sequences (PageUp \x1b[5~, Shift+Up \x1b[1;2A, SGR mouse \x1b[<0;10;5M)
-	// MUST NOT leak digits into keyJump, and valid SGR mouse parses as keyMouse.
+	// MUST NOT leak digits into keyJump; PageUp maps to keyPageUp and valid SGR mouse parses as keyMouse.
 	evs := parseKeyEvents([]byte("\x1b[5~\x1b[1;2A\x1b[<0;10;5M\x1b[B"))
-	if len(evs) != 2 || evs[0].kind != keyMouse || evs[0].mouse != (mouseEvent{action: mousePress, button: 0, col: 10, row: 5}) || evs[1].kind != keyDown {
-		t.Fatalf("expected mouse press + keyDown without leaked digits, got %+v", evs)
+	if len(evs) != 3 || evs[0].kind != keyPageUp || evs[1].kind != keyMouse || evs[1].mouse != (mouseEvent{action: mousePress, button: 0, col: 10, row: 5}) || evs[2].kind != keyDown {
+		t.Fatalf("expected keyPageUp + mouse press + keyDown without leaked digits, got %+v", evs)
 	}
 }
 

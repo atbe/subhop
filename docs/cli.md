@@ -177,19 +177,20 @@ subhop watch --auto
 ```
 
 Keys (shared with the interactive `subhop` picker where applicable):
-- `↑` / `↓` (`j` / `k`): move selection
+- `↑` / `↓` (`j` / `k`), `PgUp` / `PgDn`, `Home` / `End` (`g` / `G`): move selection
 - `/`: live fuzzy filter matching alias, email, provider, or plan (`Esc` clears filter first)
 - `s`: cycle sort order (`default` -> `headroom` -> `reset`)
 - `Enter`: switch to highlighted account in-place
-- `b`: switch active tab/highlighted provider to its `--best` account
+- `b`: switch active tab/highlighted provider to its `--best` account (non-blocking, `Ctrl+C` cancels immediately)
 - `a`: set or edit alias inline without leaving the TUI
 - `d`: toggle `disabled` state on the highlighted account inline
 - `r`: manual quota refresh (strictly honoring active HTTP 429 backoffs)
-- `R`: reload idle/stalled `agy`/`codex` panes inline without leaving the TUI
+- `R`: reload idle/stalled `agy`/`codex` panes inline without leaving the TUI (or tap the inline `[Reload]` pill on the `sessions:` badge)
+- `?`: open the interactive Actions & Shortcuts menu (tap any row to execute, or press `Esc`/`?`/`q` to close)
 - `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex`)
 - `1`-`9`: jump to slot
 - `q` / `Esc` / `Ctrl+C`: quit cleanly and restore terminal state
-- Mouse & touch (SGR 1006 / X10): click or tap provider tabs (`All`, `Claude`, `Antigravity`, `Codex`), the `[sort:...]` badge, account rows (highlights without accidental switching), scroll wheel / swipe-scroll to move selection, and footer action hints (`Enter switch`, `b best`, `s sort`, `r refresh`, `R reload`, `q/Esc quit`); set `SUBHOP_NO_MOUSE=1` to opt out of mouse capture
+- Mouse & touch (SGR 1006 / X10): click or tap provider tabs, `[sort:...]`, account rows (highlights without accidental switching), scroll wheel / swipe-scroll, empty-state `[Clear filter]` / `[Show All]` buttons, and keycap footer actions (press-and-release with drag-off cancellation); set `SUBHOP_NO_MOUSE=1` to opt out of mouse capture
 
 ### `subhop reload`
 

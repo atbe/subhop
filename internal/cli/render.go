@@ -329,12 +329,104 @@ func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) s
 		}
 		return "fetch in progress"
 	default:
-		clean := ScrubSecrets(trimmed)
-		if len(clean) > 44 {
-			clean = clean[:41] + "..."
-		}
-		return clean
+		clean := sanitizeSingleLine(ScrubSecrets(trimmed))
+		return truncateDisplayWidth(clean, 44)
 	}
+}
+
+// sanitizeSingleLine strips terminal escape sequences (CSI/OSC/ESC) and control characters,
+// collapsing newlines and tabs into single spaces so untrusted status/error text cannot inject
+// terminal escapes or break row-based hitbox geometry.
+func sanitizeSingleLine(s string) string {
+	if s == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	lastSpace := false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b == 0x1b {
+			if i+1 < len(s) && s[i+1] == '[' {
+				i += 2
+				for i < len(s) {
+					ch := s[i]
+					i++
+					if ch >= '@' && ch <= '~' {
+						break
+					}
+				}
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == ']' {
+				i += 2
+				for i < len(s) {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+				continue
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !lastSpace && out.Len() > 0 {
+				out.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+			continue
+		}
+		out.WriteRune(r)
+		lastSpace = false
+	}
+	return strings.TrimSpace(out.String())
+}
+
+// RenderCompactSlotSummary renders a concise inline quota badge (e.g. "████░░ 76% 6d")
+// for single-line collapsed account rows on short terminals.
+func RenderCompactSlotSummary(q *provider.QuotaSnapshot, p palette, now time.Time) string {
+	if q == nil || len(q.Buckets) == 0 {
+		reason := FormatQuotaReason(q, now)
+		col := p.amber
+		if q == nil || q.Source == "loading" {
+			col = p.dim
+			if q != nil && q.Source == "loading" {
+				reason = "loading…"
+			}
+		}
+		return fmt.Sprintf("%s%s%s", col, truncateDisplayWidth(reason, 14), p.reset)
+	}
+	rem, _ := provider.ComputeBinding(q.Buckets)
+	if rem == nil {
+		return ""
+	}
+	bar := RenderQuotaBarWidth(*rem, 6, p)
+	var earliest *time.Time
+	for i := range q.Buckets {
+		rt := q.Buckets[i].ResetsAt
+		if rt == nil || rt.IsZero() {
+			continue
+		}
+		if earliest == nil || rt.Before(*earliest) {
+			earliest = rt
+		}
+	}
+	if earliest != nil {
+		return fmt.Sprintf("%s %s%s%s", bar, p.dim, FormatCompactCountdown(earliest, now), p.reset)
+	}
+	return bar
 }
 
 func terminalSize(out io.Writer, in io.Reader) (int, int) {
