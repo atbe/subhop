@@ -26,20 +26,21 @@ func (s *stringSliceFlag) Set(v string) error {
 }
 
 type reloadRequest struct {
-	Provider      string
-	MuxKind       string
-	Session       string
-	PaneIDs       []string
-	Force         bool
-	IncludeIdle   bool
-	IncludeSelf   bool
-	ResumeExited  bool
-	RecoverOnly   bool
-	RecoveryHints map[string]mux.RecoveryHint
-	Prompt        string
-	NoPrompt      bool
-	DryRun        bool
-	Timeout       time.Duration
+	Provider           string
+	MuxKind            string
+	Session            string
+	PaneIDs            []string
+	Force              bool
+	IncludeIdle        bool
+	IncludeIdlePaneIDs map[string]bool
+	IncludeSelf        bool
+	ResumeExited       bool
+	RecoverOnly        bool
+	RecoveryHints      map[string]mux.RecoveryHint
+	Prompt             string
+	NoPrompt           bool
+	DryRun             bool
+	Timeout            time.Duration
 }
 
 type reloadOutcome struct {
@@ -85,6 +86,7 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	opts.PaneIDs = req.PaneIDs
 	opts.Force = req.Force
 	opts.IncludeIdle = req.IncludeIdle
+	opts.IncludeIdlePaneIDs = req.IncludeIdlePaneIDs
 	opts.IncludeSelf = req.IncludeSelf
 	opts.ResumeExited = req.ResumeExited
 	opts.RecoverOnly = req.RecoverOnly
@@ -146,14 +148,10 @@ func (a *App) probeProviderPaneSummary(ctx context.Context, prov string) PaneSum
 		return PaneSummary{}
 	}
 	rep := out.Report
-	matched := rep.Summary.MatchedPanes
-	if matched == 0 && rep.Summary.AgyPanes > 0 {
-		matched = rep.Summary.AgyPanes
-	}
 	sum := PaneSummary{
 		Available:  true,
 		MuxName:    rep.Mux,
-		TotalAgy:   matched,
+		TotalAgy:   rep.Summary.MatchedPanes,
 		Reloadable: rep.Summary.WouldReload,
 	}
 	for _, r := range rep.Results {
@@ -240,9 +238,9 @@ func FormatPaneBadge(s PaneSummary, p palette) string {
 	return p.dim + text + p.reset
 }
 
-// reloadIdleAgyPanesInline reloads quota-stalled agy (and codex when active) panes from inside the TUI,
+// reloadStalledPanesInline reloads quota-stalled agy (and codex when active) panes from inside the TUI,
 // leaving idle (non-working) and busy panes alone.
-func (a *App) reloadIdleAgyPanesInline(ctx context.Context) (string, PaneSummary, error) {
+func (a *App) reloadStalledPanesInline(ctx context.Context) (string, PaneSummary, error) {
 	out, err := a.executeReload(ctx, reloadRequest{
 		Provider: "agy",
 		MuxKind:  "auto",
@@ -253,7 +251,7 @@ func (a *App) reloadIdleAgyPanesInline(ctx context.Context) (string, PaneSummary
 	}
 
 	var msgs []string
-	if !out.Skipped && out.Report != nil && (out.Report.Summary.MatchedPanes > 0 || out.Report.Summary.AgyPanes > 0) {
+	if !out.Skipped && out.Report != nil && out.Report.Summary.MatchedPanes > 0 {
 		rep := out.Report
 		if rep.Summary.Reloaded > 0 || rep.Summary.Failed > 0 {
 			noun := "panes"
@@ -273,7 +271,7 @@ func (a *App) reloadIdleAgyPanesInline(ctx context.Context) (string, PaneSummary
 			Provider: "codex",
 			MuxKind:  "auto",
 			Prompt:   mux.DefaultContinuationPrompt,
-		}); cxErr == nil && !cxOut.Skipped && cxOut.Report != nil && (cxOut.Report.Summary.MatchedPanes > 0 || cxOut.Report.Summary.AgyPanes > 0) {
+		}); cxErr == nil && !cxOut.Skipped && cxOut.Report != nil && cxOut.Report.Summary.MatchedPanes > 0 {
 			rep := cxOut.Report
 			if rep.Summary.Reloaded > 0 || rep.Summary.Failed > 0 {
 				noun := "panes"

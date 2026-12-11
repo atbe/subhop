@@ -118,24 +118,25 @@ type RecoveryHint struct {
 
 // ReloadOptions controls pane selection, interruption, timeouts, and continuation prompting.
 type ReloadOptions struct {
-	Provider      string // "agy" (default) or "codex"
-	Session       string
-	PaneIDs       []string
-	Force         bool
-	IncludeIdle   bool
-	IncludeSelf   bool
-	ResumeExited  bool
-	RecoverOnly   bool
-	RecoveryHints map[string]RecoveryHint
-	Prompt        string
-	NoPrompt      bool
-	DryRun        bool
-	Timeout       time.Duration
-	ExitTimeout   time.Duration
-	ResumeTimeout time.Duration
-	PollInterval  time.Duration
-	SettleDelay   time.Duration
-	SendDelay     time.Duration
+	Provider           string // "agy" (default) or "codex"
+	Session            string
+	PaneIDs            []string
+	Force              bool
+	IncludeIdle        bool
+	IncludeIdlePaneIDs map[string]bool
+	IncludeSelf        bool
+	ResumeExited       bool
+	RecoverOnly        bool
+	RecoveryHints      map[string]RecoveryHint
+	Prompt             string
+	NoPrompt           bool
+	DryRun             bool
+	Timeout            time.Duration
+	ExitTimeout        time.Duration
+	ResumeTimeout      time.Duration
+	PollInterval       time.Duration
+	SettleDelay        time.Duration
+	SendDelay          time.Duration
 	// InspectArgv optionally overrides OS process argv inspection for deterministic tests.
 	InspectArgv func(ctx context.Context, muxName string, pane Pane) ([]string, error)
 	// BeforeRelaunch optionally synchronizes with an in-flight account switch lock before relaunching.
@@ -575,6 +576,7 @@ func isQuotaStalled(lines []string) bool {
 		"quota exhausted",
 		"quota limit reached",
 		"quota limit exceeded",
+		"individual quota reached",
 		"hit your quota",
 		"model quota exceeded",
 		"model quota exhausted",
@@ -585,7 +587,6 @@ func isQuotaStalled(lines []string) bool {
 		"exceeded your usage limit",
 		"rate limit exceeded",
 		"rate limit reached",
-		"rate limited",
 		"hit your rate limit",
 		"resource_exhausted",
 		"model_capacity_exhausted",
@@ -593,15 +594,17 @@ func isQuotaStalled(lines []string) bool {
 		"capacity exhausted",
 		"reached your limit",
 		"reached your quota",
+		"reached your daily",
 		"reached your weekly",
 		"reached your 5-hour",
 		"hit your limit",
-		"limit reached",
-		"limit exceeded",
 		"out of quota",
+		"out of credits",
 		"no quota remaining",
 		"weekly limit reached",
+		"weekly limit exceeded",
 		"5-hour limit reached",
+		"5-hour limit exceeded",
 		"credit limit reached",
 		"credit limit exceeded",
 	)
@@ -861,7 +864,8 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		res.Reason = "self pane (pass --include-self to include)"
 		return res
 	}
-	if analysis.ScreenState == StateIdle && !opts.IncludeIdle {
+	allowIdle := opts.IncludeIdle || opts.IncludeIdlePaneIDs[pane.ID]
+	if analysis.ScreenState == StateIdle && !allowIdle {
 		res.Status = StatusSkipped
 		res.Reason = opts.Provider + " pane is idle (not currently working; pass --include-idle or --all to reload)"
 		return res

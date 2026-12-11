@@ -135,12 +135,32 @@ OpenAI Codex (v0.174.0)
 	stalledCap := `
 OpenAI Codex (v0.174.0)
 You've hit your usage limit. Please try again later.
-› 
+›
   gpt-5.4 · 90% context left · ? for shortcuts
 `
 	anStalled := ClassifyCodexPane(Pane{ID: "%2s"}, stalledCap)
 	if anStalled.State != StateStalled || anStalled.ScreenState != StateStalled {
 		t.Fatalf("expected quota-stalled codex pane, got %+v", anStalled)
+	}
+
+	outOfCreditsCap := `
+OpenAI Codex (v0.174.0)
+You are out of credits. Add credits to continue.
+›
+  gpt-5.4 · 90% context left · ? for shortcuts
+`
+	if anCred := ClassifyCodexPane(Pane{ID: "%2c"}, outOfCreditsCap); anCred.State != StateStalled {
+		t.Fatalf("expected out-of-credits codex pane to classify as StateStalled, got %+v", anCred)
+	}
+
+	busyWithStaleQuotaCap := `
+OpenAI Codex (v0.174.0)
+Usage limit reached earlier on previous turn.
+⠋ Working (12s • esc to interrupt)
+  gpt-5.4 · 88% context left
+`
+	if anBusyStale := ClassifyCodexPane(Pane{ID: "%2b"}, busyWithStaleQuotaCap); anBusyStale.State != StateBusy || anBusyStale.ScreenState != StateBusy {
+		t.Fatalf("busy codex pane with stale quota text must classify as StateBusy, got %+v", anBusyStale)
 	}
 
 	selfAn := ClassifyCodexPane(Pane{ID: "%3", IsSelf: true}, idleCap)

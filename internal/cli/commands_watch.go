@@ -233,7 +233,7 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 			return a.tuiToggleDisabled(dctx, watchProviders, slot)
 		},
 		ProbePanes:  a.probePaneSummary,
-		ReloadPanes: a.reloadIdleAgyPanesInline,
+		ReloadPanes: a.reloadStalledPanesInline,
 	})
 	if err != nil {
 		return a.fail(g, 1, err)

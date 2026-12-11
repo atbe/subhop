@@ -479,11 +479,11 @@ func fuzzySubsequence(haystack, needle string) bool {
 	if needle == "" {
 		return true
 	}
-	hRunes := []rune(strings.ToLower(haystack))
+	hLower := strings.ToLower(haystack)
 	for _, tok := range strings.Fields(strings.ToLower(needle)) {
 		nRunes := []rune(tok)
 		ni := 0
-		for _, hr := range hRunes {
+		for _, hr := range hLower {
 			if hr == nRunes[ni] {
 				ni++
 				if ni == len(nRunes) {
@@ -783,22 +783,6 @@ func buildCompactAccountRow(i int, s provider.Slot, selected bool, p palette, no
 	return fmt.Sprintf("%s%s%s%s%s%s", prefix, nameStyle, name, p.reset, activeTag, summaryPart)
 }
 
-func renderTUIFrame(
-	slots []provider.Slot,
-	filters []tuiFilter,
-	filterIdx int,
-	cursor int,
-	statusMsg string,
-	meta tuiFrameMeta,
-	p palette,
-	now time.Time,
-	termWidth int,
-	termHeight int,
-) (string, int) {
-	frame, rows, _ := renderTUIFrameWithLayout(slots, filters, filterIdx, cursor, statusMsg, meta, p, now, termWidth, termHeight)
-	return frame, rows
-}
-
 func renderTUIFrameWithLayout(
 	slots []provider.Slot,
 	filters []tuiFilter,
@@ -890,7 +874,7 @@ func renderTUIFrameWithLayout(
 					sb.write(fmt.Sprintf("%s[%s]%s ", p.dim, meta.PaneSummary.MuxName, p.reset))
 				}
 				sb.write(badge)
-				if meta.HasReload && (meta.PaneSummary.Stalled > 0 || meta.PaneSummary.Reloadable > 0 || meta.PaneSummary.CodexStalled > 0 || meta.PaneSummary.CodexReloadable > 0) {
+				if meta.HasReload && (meta.PaneSummary.Reloadable > 0 || meta.PaneSummary.CodexReloadable > 0) {
 					sb.writeHitToken(" ", fmt.Sprintf("%s[Reload]%s", p.cyan+p.bold, p.reset), tuiHitTarget{kind: hitAction, action: keyReload})
 				}
 				fLines = append(fLines, sb.lines()...)

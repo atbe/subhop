@@ -332,15 +332,23 @@ func TestWatchNonTTYValidationAndTUIHelpers(t *testing.T) {
 		t.Fatalf("unexpected pane summary: %+v", sum)
 	}
 
-	// TUI [Reload] pill must be hidden when only idle panes exist, and shown when stalled panes exist.
-	idleOnlyFrame, _ := renderTUIFrame(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+	// TUI [Reload] pill must be hidden when only idle panes or non-reloadable stalled panes exist,
+	// and shown only when reloadable quota-stalled panes exist.
+	idleOnlyFrame, _, _ := renderTUIFrameWithLayout(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
 		HasReload:   true,
 		PaneSummary: PaneSummary{Available: true, MuxName: "rex", TotalAgy: 2, Idle: 2, Reloadable: 0},
 	}, makePalette(false), time.Now(), 100, 24)
 	if strings.Contains(idleOnlyFrame, "[Reload]") {
 		t.Fatalf("expected [Reload] pill hidden when only idle panes exist, got:\n%s", idleOnlyFrame)
 	}
-	stalledFrame, _ := renderTUIFrame(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+	unreloadableStalledFrame, _, _ := renderTUIFrameWithLayout(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+		HasReload:   true,
+		PaneSummary: PaneSummary{Available: true, MuxName: "rex", TotalAgy: 1, Stalled: 1, Reloadable: 0},
+	}, makePalette(false), time.Now(), 100, 24)
+	if strings.Contains(unreloadableStalledFrame, "[Reload]") {
+		t.Fatalf("expected [Reload] pill hidden when stalled pane is not reloadable, got:\n%s", unreloadableStalledFrame)
+	}
+	stalledFrame, _, _ := renderTUIFrameWithLayout(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
 		HasReload:   true,
 		PaneSummary: PaneSummary{Available: true, MuxName: "rex", TotalAgy: 2, Stalled: 1, Idle: 1, Reloadable: 1},
 	}, makePalette(false), time.Now(), 100, 24)

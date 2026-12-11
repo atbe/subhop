@@ -488,8 +488,9 @@ func ClassifyCodexPane(pane Pane, capture string) PaneAnalysis {
 	hasCodexPrompt := hasCodexInputPrompt(last6)
 	hasSpinner := hasBusySpinner(tailSlice(bottom, 10))
 	hasActiveWork := hasActiveWorkSpinner(tailSlice(bottom, 10)) || containsAnyFold(tailSlice(bottom, 6), "working (", "thinking")
+	hasRetrySpin := hasRetryingSpinner(tailSlice(bottom, 10))
 	hasQuotaStall := isQuotaStalled(tailSlice(lines, 8))
-	hasHardQuotaStall := isHardQuotaStalled(tailSlice(lines, 8)) || containsAnyFold(tailSlice(lines, 8), "you've hit your usage limit", "usage limit reached")
+	hasHardQuotaStall := isHardQuotaStalled(tailSlice(lines, 8)) || containsAnyFold(tailSlice(lines, 8), "you've hit your usage limit", "out of credits")
 
 	isCodex := hasCodexBrand ||
 		hasContextLeft ||
@@ -504,13 +505,17 @@ func ClassifyCodexPane(pane Pane, capture string) PaneAnalysis {
 	var reason string
 	modalOpen := hasModalClose
 
+	// Never treat an actively working or interruptible codex pane as quota-stalled just
+	// because recent scrollback still displays a prior usage-limit message.
 	quotaStalledReloadable := false
 	switch {
-	case hasActiveWork && !hasHardQuotaStall:
+	case hasActiveWork || hasInterrupt:
 		quotaStalledReloadable = false
+	case hasRetrySpin && hasQuotaStall:
+		quotaStalledReloadable = true
 	case hasHardQuotaStall:
 		quotaStalledReloadable = true
-	case hasQuotaStall && !hasInterrupt && !hasSpinner:
+	case hasQuotaStall && !hasSpinner:
 		quotaStalledReloadable = true
 	}
 

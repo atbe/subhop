@@ -169,7 +169,7 @@ func TestCodexCLIWorkflow(t *testing.T) {
 	}
 
 	// TUI frame includes Codex filter tab.
-	frame, rows := renderTUIFrame(nil, defaultTUIFilters, 3, 0, "", tuiFrameMeta{}, makePalette(false), time.Now(), 80, 24)
+	frame, rows, _ := renderTUIFrameWithLayout(nil, defaultTUIFilters, 3, 0, "", tuiFrameMeta{}, makePalette(false), time.Now(), 80, 24)
 	if !strings.Contains(frame, "[Codex]") || rows <= 0 {
 		t.Fatalf("expected [Codex] tab and positive rows (%d) in TUI frame, got:\n%s", rows, frame)
 	}

@@ -305,7 +305,7 @@ func (a *App) runInteractivePicker(ctx context.Context, g GlobalFlags, reg *stor
 		Now:            a.Now,
 		InitialFetch:   initialFetch,
 		ProbePanes:     a.probePaneSummary,
-		ReloadPanes:    a.reloadIdleAgyPanesInline,
+		ReloadPanes:    a.reloadStalledPanesInline,
 		ResolveBest: func(bctx context.Context, provName string, curSlots []provider.Slot) (provider.Slot, string, error) {
 			return a.tuiResolveBestSlot(bctx, provName, curSlots)
 		},

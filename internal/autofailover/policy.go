@@ -98,6 +98,7 @@ type PendingReload struct {
 	TargetID       string    `json:"target_id"`
 	QueuedAt       time.Time `json:"queued_at"`
 	Attempts       int       `json:"attempts,omitempty"`
+	AllowIdleDrain bool      `json:"allow_idle_drain,omitempty"`
 	RecoverExited  bool      `json:"recover_exited,omitempty"`
 	Executable     string    `json:"executable,omitempty"`
 	ConversationID string    `json:"conversation_id,omitempty"`

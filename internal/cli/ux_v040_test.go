@@ -281,7 +281,7 @@ func TestTUIFilterSortAndRenderingHelpers(t *testing.T) {
 	}
 
 	// Header pills and disabled badge render cleanly.
-	frame, _ := renderTUIFrame(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+	frame, _, _ := renderTUIFrameWithLayout(slots, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
 		HeaderTitle:  "subhop",
 		FilterQuery:  "pro",
 		FilterActive: true,

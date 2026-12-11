@@ -167,9 +167,41 @@ _subhop_completions() {
   esac
 
   case "${cmd}" in
-    use|switch|remove|rm|alias|run|disable|enable|priority)
+    use|switch)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-idle --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-idle --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
+      else
+        local prov="" cand=""
+        if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
+          prov="${COMP_WORDS[2]}"
+        fi
+        while IFS= read -r cand; do
+          [[ -n "${cand}" && "${cand}" == "${cur}"* ]] && COMPREPLY+=( "${cand}" )
+        done <<< "$(subhop __complete providers 2>/dev/null)"
+        while IFS= read -r cand; do
+          [[ -n "${cand}" && "${cand}" == "${cur}"* ]] && COMPREPLY+=( "${cand}" )
+        done <<< "$(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
+      fi
+      ;;
+    run)
+      if [[ "${cur}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "--provider --best --strategy --bucket --min-pct --follow-active --cross-account-resume --resume --share-history" -- "${cur}") )
+      else
+        local prov="" cand=""
+        if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
+          prov="${COMP_WORDS[2]}"
+        fi
+        while IFS= read -r cand; do
+          [[ -n "${cand}" && "${cand}" == "${cur}"* ]] && COMPREPLY+=( "${cand}" )
+        done <<< "$(subhop __complete providers 2>/dev/null)"
+        while IFS= read -r cand; do
+          [[ -n "${cand}" && "${cand}" == "${cur}"* ]] && COMPREPLY+=( "${cand}" )
+        done <<< "$(subhop __complete accounts "${prov}" "${cur}" 2>/dev/null)"
+      fi
+      ;;
+    remove|rm|alias|disable|enable|priority)
+      if [[ "${cur}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "--provider --yes --json" -- "${cur}") )
       else
         local prov="" cand=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then

@@ -20,6 +20,7 @@ CONSTANTS
 
 PaneKinds == {
     "idle",
+    "idle_quota_text",
     "stalled",
     "busy",
     "busy_quota_text",
@@ -78,7 +79,7 @@ vars == <<
 >>
 
 IsAgyPane == paneKind # "other"
-IsIdleKind == paneKind \in {"idle", "modal", "wrapper_idle"}
+IsIdleKind == paneKind \in {"idle", "idle_quota_text", "modal", "wrapper_idle"}
 IsBusyKind == paneKind \in {"busy", "busy_quota_text"}
 IsSelfKind == paneKind = "self"
 
@@ -87,7 +88,7 @@ Init ==
     /\ forceMode \in BOOLEAN
     /\ includeIdle \in BOOLEAN
     /\ includeSelf \in BOOLEAN
-    /\ paneHasFlags = (paneKind \in {"idle", "stalled", "busy", "busy_quota_text", "modal", "self", "wrapper_idle"})
+    /\ paneHasFlags = (paneKind \in {"idle", "idle_quota_text", "stalled", "busy", "busy_quota_text", "modal", "self", "wrapper_idle"})
     /\ capturedFlags = FALSE
     /\ activeAccount = "A"
     /\ switchInFlight = FALSE

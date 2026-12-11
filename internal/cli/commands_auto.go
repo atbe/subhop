@@ -471,20 +471,23 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			out.Switched = swRes.Switched
 
 			reloadedCount := 0
+			prevActive := autofailover.PrunePendingReloads(st.Providers[p.Name()].PendingReloads, now, "")
+			prevIdleEligible := allowIdleDrainPaneIDs(prevActive)
 			prevRecover := filterRecoverExitedPending(autofailover.PrunePendingReloads(st.Providers[p.Name()].PendingReloads, now, dec.TargetID))
 			var deferredItems []autofailover.PendingReload
 			var reloadReport *mux.Report
 			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
 				prevHints := recoveryHintsFromPending(prevRecover)
 				rOut, rerr := a.executeReload(ctx, reloadRequest{
-					Provider:      p.Name(),
-					MuxKind:       opts.MuxKind,
-					Force:         false,
-					IncludeSelf:   false,
-					RecoveryHints: prevHints,
-					Prompt:        opts.Prompt,
-					NoPrompt:      opts.NoPrompt,
-					DryRun:        false,
+					Provider:           p.Name(),
+					MuxKind:            opts.MuxKind,
+					Force:              false,
+					IncludeIdlePaneIDs: prevIdleEligible,
+					IncludeSelf:        false,
+					RecoveryHints:      prevHints,
+					Prompt:             opts.Prompt,
+					NoPrompt:           opts.NoPrompt,
+					DryRun:             false,
 				})
 				if rerr != nil {
 					if isNoMuxAvailableError(rerr) {
@@ -607,6 +610,7 @@ func collectDeferredReloadItems(provName string, rep *mux.Report) []autofailover
 		if isDeferrableReloadResult(r) && strings.TrimSpace(r.PaneID) != "" {
 			item := autofailover.PendingReload{
 				PaneID:         r.PaneID,
+				AllowIdleDrain: r.State == mux.StateBusy,
 				RecoverExited:  r.Status == mux.StatusFailed && r.ExitSent,
 				Executable:     r.Executable,
 				ConversationID: r.ConversationID,
@@ -706,6 +710,20 @@ func recoveryHintsFromPending(pending []autofailover.PendingReload) map[string]m
 	return hints
 }
 
+func allowIdleDrainPaneIDs(pending []autofailover.PendingReload) map[string]bool {
+	var ids map[string]bool
+	for _, item := range pending {
+		if !item.AllowIdleDrain || strings.TrimSpace(item.PaneID) == "" {
+			continue
+		}
+		if ids == nil {
+			ids = make(map[string]bool)
+		}
+		ids[item.PaneID] = true
+	}
+	return ids
+}
+
 func pendingReloadsEqual(a, b []autofailover.PendingReload) bool {
 	if len(a) != len(b) {
 		return false
@@ -714,6 +732,7 @@ func pendingReloadsEqual(a, b []autofailover.PendingReload) bool {
 		if a[i].PaneID != b[i].PaneID ||
 			a[i].TargetID != b[i].TargetID ||
 			a[i].Attempts != b[i].Attempts ||
+			a[i].AllowIdleDrain != b[i].AllowIdleDrain ||
 			a[i].RecoverExited != b[i].RecoverExited ||
 			a[i].Executable != b[i].Executable ||
 			a[i].ConversationID != b[i].ConversationID ||
@@ -764,21 +783,25 @@ func (a *App) drainPendingReloads(
 		return nil, nil, nil
 	}
 
-	// Drain deferred panes that were actively working (busy), draft-holding while stalled,
-	// or exited after /exit at failover time: allow IncludeIdle once they finish or stall,
-	// since panes that were already idle at failover time were never queued.
+	// Drain deferred panes cleanly: only panes previously observed busy (AllowIdleDrain)
+	// may be reloaded once they finish into StateIdle. Panes queued due to a transient
+	// capture failure or unsent draft on a stalled pane are never restarted if idle.
+	var idleDrainIDs map[string]bool
+	if !recoverOnly {
+		idleDrainIDs = allowIdleDrainPaneIDs(livePending)
+	}
 	rOut, rerr := a.executeReload(ctx, reloadRequest{
-		Provider:      provName,
-		MuxKind:       opts.MuxKind,
-		PaneIDs:       liveIDs,
-		Force:         false,
-		IncludeIdle:   !recoverOnly,
-		IncludeSelf:   false,
-		RecoverOnly:   recoverOnly,
-		RecoveryHints: recoveryHintsFromPending(livePending),
-		Prompt:        opts.Prompt,
-		NoPrompt:      opts.NoPrompt,
-		DryRun:        false,
+		Provider:           provName,
+		MuxKind:            opts.MuxKind,
+		PaneIDs:            liveIDs,
+		Force:              false,
+		IncludeIdlePaneIDs: idleDrainIDs,
+		IncludeSelf:        false,
+		RecoverOnly:        recoverOnly,
+		RecoveryHints:      recoveryHintsFromPending(livePending),
+		Prompt:             opts.Prompt,
+		NoPrompt:           opts.NoPrompt,
+		DryRun:             false,
 	})
 	if rerr != nil {
 		return nil, livePending, rerr
@@ -828,6 +851,9 @@ func (a *App) drainPendingReloads(
 			continue
 		}
 		if isDeferrableReloadResult(res) {
+			if res.State == mux.StateBusy {
+				item.AllowIdleDrain = true
+			}
 			remaining = append(remaining, item)
 		}
 	}

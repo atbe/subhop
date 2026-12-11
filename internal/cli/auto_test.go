@@ -661,3 +661,148 @@ func TestAutoTickUnhealthyRecoverOnlySkipsStillRunningPaneAndPreservesRecoverAcr
 		t.Fatalf("expected RecoverExited hint preserved with Attempts=1 on --no-reload switch, got %+v", pend)
 	}
 }
+
+type flakyCaptureMux struct {
+	*cliFakeMux
+	failOnce map[string]bool
+}
+
+func (f *flakyCaptureMux) Capture(ctx context.Context, paneID string) (string, error) {
+	f.mu.Lock()
+	shouldFail := f.failOnce[paneID]
+	if shouldFail {
+		delete(f.failOnce, paneID)
+	}
+	f.mu.Unlock()
+	if shouldFail {
+		return "", errors.New("transient capture error")
+	}
+	return f.cliFakeMux.Capture(ctx, paneID)
+}
+
+func TestAutoTickCaptureFailureDoesNotBypassIdleGuardAndCarriesBusyAcrossFailover(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	reg.UpsertAccount(store.AccountRecord{ID: "agy-3", Provider: "agy", Alias: "third", Email: "third@example.com"})
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	p0 := 0.0
+	p50 := 50.0
+	p90 := 90.0
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 50}},
+		BindingRemPct: &p50, LimitingGroup: "Gemini 5h",
+	}
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+
+	base := newCLIFakeMux()
+	base.panes = []mux.Pane{
+		{ID: "block:flaky-idle", Session: "s1", Window: "0", Label: "flaky-idle"},
+		{ID: "block:busy-carry", Session: "s1", Window: "1", Label: "busy-carry"},
+		{ID: "block:plain-idle", Session: "s1", Window: "2", Label: "plain-idle"},
+	}
+	base.screens = map[string]string{
+		"block:flaky-idle": testAgyIdle,
+		"block:busy-carry": testAgyBusy,
+		"block:plain-idle": testAgyIdle,
+	}
+	fm := &flakyCaptureMux{
+		cliFakeMux: base,
+		failOnce:   map[string]bool{"block:flaky-idle": true},
+	}
+	h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) {
+		return fm, nil
+	}
+	h.app.ReloadDefaults = mux.ReloadOptions{
+		ExitTimeout:   200 * time.Millisecond,
+		ResumeTimeout: 200 * time.Millisecond,
+		PollInterval:  5 * time.Millisecond,
+		SettleDelay:   5 * time.Millisecond,
+		SendDelay:     5 * time.Millisecond,
+	}
+
+	// Tick 1: switch agy-1 -> agy-2.
+	// - block:flaky-idle fails CapturePane (queued with AllowIdleDrain=false)
+	// - block:busy-carry is busy (queued with AllowIdleDrain=true)
+	// - block:plain-idle is idle (skipped, never queued)
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	st, err := autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	byID := map[string]autofailover.PendingReload{}
+	for _, p := range st.Providers["agy"].PendingReloads {
+		byID[p.PaneID] = p
+	}
+	if len(byID) != 2 || byID["block:flaky-idle"].AllowIdleDrain || !byID["block:busy-carry"].AllowIdleDrain {
+		t.Fatalf("unexpected pending AllowIdleDrain flags after tick 1: %+v", st.Providers["agy"].PendingReloads)
+	}
+
+	// Tick 2: agy-2 is healthy. Capture succeeds on block:flaky-idle (it is StateIdle),
+	// while block:busy-carry is still busy.
+	// block:flaky-idle MUST NOT be reloaded and must be pruned from pending reloads.
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep2 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep2); err != nil {
+		t.Fatalf("decode tick 2 json: %v\n%s", err, out)
+	}
+	if rep2.CatchUpReloaded != 0 {
+		t.Fatalf("flaky-idle pane must NOT be reloaded on catch-up tick, got %+v", rep2)
+	}
+	st, err = autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState tick 2: %v", err)
+	}
+	if len(st.Providers["agy"].PendingReloads) != 1 || st.Providers["agy"].PendingReloads[0].PaneID != "block:busy-carry" {
+		t.Fatalf("expected only busy-carry remaining after flaky-idle pruned, got %+v", st.Providers["agy"].PendingReloads)
+	}
+
+	// Tick 3: busy-carry finishes into StateIdle right as agy-2 hits 0% and fails over to agy-3 (90%).
+	// Carried AllowIdleDrain ensures busy-carry reloads onto agy-3 while plain-idle and flaky-idle stay untouched.
+	base.mu.Lock()
+	base.screens["block:busy-carry"] = testAgyIdle
+	base.mu.Unlock()
+	h.agy.quotas["agy-2"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-2",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 0}},
+		BindingRemPct: &p0, LimitingGroup: "Gemini 5h",
+	}
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 90}},
+		BindingRemPct: &p90, LimitingGroup: "Gemini 5h",
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 3 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep3 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep3); err != nil {
+		t.Fatalf("decode tick 3 json: %v\n%s", err, out)
+	}
+	if rep3.SwitchedCount != 1 || rep3.Providers[0].Reload == nil || rep3.Providers[0].Reload.Report == nil ||
+		rep3.Providers[0].Reload.Report.Summary.Reloaded != 1 {
+		t.Fatalf("expected carried busy-carry pane reloaded on agy-2->agy-3 switch (and idle panes skipped), got %+v", rep3)
+	}
+	base.mu.Lock()
+	sentLog := strings.Join(base.sent, "\n")
+	base.mu.Unlock()
+	if strings.Contains(sentLog, "block:flaky-idle:") || strings.Contains(sentLog, "block:plain-idle:") {
+		t.Fatalf("idle panes must never receive input, sent:\n%s", sentLog)
+	}
+}

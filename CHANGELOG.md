@@ -4,6 +4,16 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.9.0
+
+- Separated quota-stalled panes (`StateStalled` / JSON `state: "stalled"`) from plain idle panes (`StateIdle` / JSON `state: "idle"`) across `internal/mux`, `subhop reload`, `subhop auto`, `subhop use --reload`, `subhop best --reload`, and TUI `R` (#11):
+  - Default reload now restarts only active quota-stalled sessions and leaves idle (non-working) panes untouched with zero terminal input.
+  - Added `--include-idle` to `subhop reload`, `subhop use`, `subhop best`, and bash/zsh/fish completions; `--all` reloads busy and idle panes together while `--force` interrupts busy panes.
+  - Tightened `isQuotaStalled` and `ClassifyCodexPane` so normal tool/conversation output (`Memory limit exceeded`, `recursion limit reached`, `/usage` modals, or stale Codex errors while `Working (... esc to interrupt)` is active) never false-positives as stalled, while recognizing Antigravity `Individual quota reached`, Gemini daily quota limits, and Codex `out of credits` banners.
+  - Scoped `subhop auto` catch-up idle drain (`PendingReload.AllowIdleDrain` + `ReloadOptions.IncludeIdlePaneIDs`) strictly to panes previously observed `busy` at failover time (carried safely across back-to-back failovers), preventing transient capture failures on idle panes from bypassing the idle guard.
+  - Updated live session badges to report `stalled` separately (e.g. `3 agy panes (1 stalled, 1 idle, 1 busy)`) and gated the TUI `[Reload]` pill and post-switch `[Y/n]` prompt on actual reloadable stalled panes.
+  - Extended `specs/ReloadHandoff.tla` with `GuardIdle`, `idle_quota_text`, `NeverRestartIdleWithoutFlag`, and counterexample `specs/ReloadHandoffBuggyRestartIdle.cfg` in `Taskfile.yaml` and CI.
+
 ## v0.8.2
 
 - Updated the default `subhop reload` / auto-failover continuation prompt (`internal/mux/mux.go`, `docs/cli.md`) to let resumed sessions know quota limits have likely recovered: `"this session was restarted, please continue where you left off, and if you hit quota limits those have likely gone back up now"`.

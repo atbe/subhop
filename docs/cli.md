@@ -169,7 +169,7 @@ subhop auto uninstall                                # remove background schedul
 
 ### `subhop watch`
 
-Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `2 agy panes (1 idle, 1 busy)`). Pass `--auto` to run automatic limit failover on each refresh cycle.
+Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `3 agy panes (1 stalled, 1 idle, 1 busy)`). Pass `--auto` to run automatic limit failover on each refresh cycle.
 
 ```sh
 subhop watch

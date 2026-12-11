@@ -1040,3 +1040,86 @@ func TestIdlePaneLeftAloneByDefaultAndNotMisclassifiedByProse(t *testing.T) {
 		t.Fatalf("idle pane must receive zero terminal events by default, got %+v", fm.EventsFor(pane.ID))
 	}
 }
+
+func TestIdlePaneNonQuotaLimitOutputNotMisclassifiedAndNewQuotaBannersDetected(t *testing.T) {
+	nonQuotaCases := []struct {
+		name string
+		line string
+	}{
+		{"memory_limit_exceeded", "Error: Memory limit exceeded while compiling package"},
+		{"recursion_limit_reached", "RecursionError: maximum recursion limit reached"},
+		{"rate_limited_prose", "The upstream endpoint is rate limited when burst > 100 req/s."},
+	}
+	for _, tc := range nonQuotaCases {
+		t.Run("idle_"+tc.name, func(t *testing.T) {
+			capText := strings.Join([]string{
+				"Antigravity CLI 1.5.26",
+				tc.line,
+				"────────────────────────────────────────────────────────────────────────────────",
+				">",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"? for shortcuts                                             Gemini 4 Neon · high",
+			}, "\n")
+			pane := Pane{ID: "block:" + tc.name, Session: "work"}
+			an := ClassifyPane(pane, capText)
+			if an.State != StateIdle || an.ScreenState != StateIdle {
+				t.Fatalf("%s must classify as StateIdle, got %+v", tc.name, an)
+			}
+			fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {capText}})
+			res := ReloadPane(context.Background(), fm, pane, fastOpts())
+			if res.Status != StatusSkipped || res.State != StateIdle || len(fm.EventsFor(pane.ID)) != 0 {
+				t.Fatalf("%s must be skipped with zero events, got res=%+v events=%v", tc.name, res, fm.EventsFor(pane.ID))
+			}
+		})
+	}
+
+	stalledCases := []struct {
+		name string
+		line string
+	}{
+		{"individual_quota_reached", "⚠ Individual quota reached for this model. Try again later."},
+		{"daily_gemini_quota", "⚠ You have reached your daily Gemini quota limit."},
+		{"weekly_limit_exceeded", "⚠ Weekly limit exceeded. Resets in 2d 4h."},
+	}
+	for _, tc := range stalledCases {
+		t.Run("stalled_"+tc.name, func(t *testing.T) {
+			capText := strings.Join([]string{
+				"Antigravity CLI 1.5.26",
+				tc.line,
+				"────────────────────────────────────────────────────────────────────────────────",
+				">",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"? for shortcuts                                             Gemini 4 Neon · high",
+			}, "\n")
+			an := ClassifyPane(Pane{ID: "block:" + tc.name}, capText)
+			if an.State != StateStalled || an.ScreenState != StateStalled {
+				t.Fatalf("%s must classify as StateStalled, got %+v", tc.name, an)
+			}
+		})
+	}
+}
+
+func TestIncludeIdlePaneIDsScopesIdleReloadStrictly(t *testing.T) {
+	p1 := Pane{ID: "block:idle-allowed", Session: "work"}
+	p2 := Pane{ID: "block:idle-other", Session: "work"}
+	fm := newFakeMux("rex", []Pane{p1, p2}, map[string][]string{
+		p1.ID: {sampleIdleScreen},
+		p2.ID: {sampleIdleScreen},
+	})
+	opts := fastOpts()
+	opts.DryRun = true
+	opts.IncludeIdlePaneIDs = map[string]bool{p1.ID: true}
+	rep, err := ReloadAll(context.Background(), fm, opts)
+	if err != nil {
+		t.Fatalf("ReloadAll: %v", err)
+	}
+	if len(rep.Results) != 2 {
+		t.Fatalf("expected 2 results, got %+v", rep.Results)
+	}
+	if rep.Results[0].Status != StatusWouldReload || rep.Results[0].State != StateIdle {
+		t.Fatalf("expected p1 would_reload via IncludeIdlePaneIDs, got %+v", rep.Results[0])
+	}
+	if rep.Results[1].Status != StatusSkipped || rep.Results[1].State != StateIdle {
+		t.Fatalf("expected p2 skipped as idle, got %+v", rep.Results[1])
+	}
+}
