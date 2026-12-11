@@ -962,3 +962,13 @@ func TestP1RegressionGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultContinuationPromptIncludesQuotaNote(t *testing.T) {
+	want := "this session was restarted, please continue where you left off, and if you hit quota limits those have likely gone back up now"
+	if DefaultContinuationPrompt != want {
+		t.Fatalf("DefaultContinuationPrompt = %q, want %q", DefaultContinuationPrompt, want)
+	}
+	if got := sanitizePrompt(DefaultContinuationPrompt); got != want {
+		t.Fatalf("sanitizePrompt(DefaultContinuationPrompt) = %q, want %q", got, want)
+	}
+}

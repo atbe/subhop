@@ -13,7 +13,7 @@ import (
 )
 
 // DefaultContinuationPrompt is sent to a resumed agy session unless overridden or disabled.
-const DefaultContinuationPrompt = "this session was restarted, please continue where you left off"
+const DefaultContinuationPrompt = "this session was restarted, please continue where you left off, and if you hit quota limits those have likely gone back up now"
 
 const (
 	defaultExitTimeout   = 20 * time.Second
