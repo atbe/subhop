@@ -20,8 +20,8 @@ func TestInteractiveAgySwitchPromptsInlineReloadAndAutoReload(t *testing.T) {
 	t.Run("inline_prompt_yes_reloads_sessions", func(t *testing.T) {
 		h := newHarness(t)
 		fm := newCLIFakeMux()
-		fm.panes = append(fm.panes, mux.Pane{ID: "block:idle-2", Session: "demo", Label: "shell"})
-		fm.screens["block:idle-2"] = testAgyIdle
+		fm.panes = append(fm.panes, mux.Pane{ID: "block:stalled-2", Session: "demo", Label: "shell"})
+		fm.screens["block:stalled-2"] = testAgyStalled
 		attachFakeMux(h, fm)
 
 		h.app.IsTTY = func() bool { return true }
@@ -32,7 +32,7 @@ func TestInteractiveAgySwitchPromptsInlineReloadAndAutoReload(t *testing.T) {
 		if code != 0 || errOut != "" {
 			t.Fatalf("interactive use agy failed: code=%d err=%q out=%q", code, errOut, out)
 		}
-		if !strings.Contains(out, "Reload 2 idle/stalled agy session(s) now? [Y/n]:") {
+		if !strings.Contains(out, "Reload 2 quota-stalled agy session(s) now? [Y/n]:") {
 			t.Fatalf("expected inline reload prompt in output, got:\n%s", out)
 		}
 		if !strings.Contains(out, "2 reloaded") {
@@ -52,7 +52,7 @@ func TestInteractiveAgySwitchPromptsInlineReloadAndAutoReload(t *testing.T) {
 		if code != 0 || errOut != "" {
 			t.Fatalf("interactive use agy (decline reload) failed: code=%d err=%q out=%q", code, errOut, out)
 		}
-		if !strings.Contains(out, "Reload 1 idle/stalled agy session(s) now? [Y/n]:") {
+		if !strings.Contains(out, "Reload 1 quota-stalled agy session(s) now? [Y/n]:") {
 			t.Fatalf("expected inline reload prompt, got:\n%s", out)
 		}
 		if strings.Contains(out, "1 reloaded") {

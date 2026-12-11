@@ -82,7 +82,7 @@ type PickOptions struct {
 	Refresh func(ctx context.Context) ([]provider.Slot, error)
 	// ProbePanes runs asynchronously in the background to show live rex/tmux pane badges.
 	ProbePanes func(ctx context.Context) PaneSummary
-	// ReloadPanes runs asynchronously when the user presses 'R' to reload idle/stalled panes inline.
+	// ReloadPanes runs asynchronously when the user presses 'R' to reload quota-stalled panes inline.
 	ReloadPanes func(ctx context.Context) (string, PaneSummary, error)
 
 	// Persistent enables `subhop watch` dashboard mode (Enter/b act in-place, ticker refreshes on cache cadence).
@@ -705,7 +705,7 @@ func buildTUIHelpItems(meta tuiFrameMeta, selectedLabel string) []tuiHelpItem {
 	}
 	items = append(items, tuiHelpItem{key: "r", desc: "Refresh live quotas", action: keyRefresh})
 	if meta.Persistent || meta.HasReload {
-		items = append(items, tuiHelpItem{key: "R", desc: "Reload idle/stalled panes", action: keyReload})
+		items = append(items, tuiHelpItem{key: "R", desc: "Reload stalled panes", action: keyReload})
 	}
 	items = append(items,
 		tuiHelpItem{key: "Tab", desc: "Next provider filter", action: keyTab},
@@ -890,7 +890,7 @@ func renderTUIFrameWithLayout(
 					sb.write(fmt.Sprintf("%s[%s]%s ", p.dim, meta.PaneSummary.MuxName, p.reset))
 				}
 				sb.write(badge)
-				if meta.HasReload && (meta.PaneSummary.Idle > 0 || meta.PaneSummary.Reloadable > 0 || meta.PaneSummary.CodexIdle > 0 || meta.PaneSummary.CodexReloadable > 0) {
+				if meta.HasReload && (meta.PaneSummary.Stalled > 0 || meta.PaneSummary.Reloadable > 0 || meta.PaneSummary.CodexStalled > 0 || meta.PaneSummary.CodexReloadable > 0) {
 					sb.writeHitToken(" ", fmt.Sprintf("%s[Reload]%s", p.cyan+p.bold, p.reset), tuiHitTarget{kind: hitAction, action: keyReload})
 				}
 				fLines = append(fLines, sb.lines()...)
@@ -2397,7 +2397,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 				drawMu.Unlock()
 			case keyReload:
 				if opts.ReloadPanes != nil {
-					startActionLocked("Reloading idle/stalled agy panes...", func(actx context.Context) (string, []provider.Slot, *PaneSummary, error) {
+					startActionLocked("Reloading stalled agy/codex panes...", func(actx context.Context) (string, []provider.Slot, *PaneSummary, error) {
 						msg, sum, rerr := opts.ReloadPanes(actx)
 						return msg, nil, &sum, rerr
 					})

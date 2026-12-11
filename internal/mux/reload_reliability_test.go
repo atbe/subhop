@@ -97,7 +97,7 @@ func TestReloadPanePreservesOrigArgvUUIDWhenExitPrintsNoUUID(t *testing.T) {
 	const origUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	pane := Pane{ID: "b-orig-uuid", Session: "s1"}
 	cleanShell := "user@host /tmp\n> $\n"
-	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 
 	stage := 0
 	fm.onKey = func(paneID string, key Key) {
@@ -144,7 +144,7 @@ func TestReloadPaneRecoversPartialExitDropAndNeverPoisonsInputBox(t *testing.T) 
 ? for shortcuts                                             Gemini 4 Neon · high
 `
 		exited := "Resume with -c or:\nagy --conversation=" + sampleValidUUID + "\n> $\n"
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 
 		var (
 			mu       sync.Mutex
@@ -212,7 +212,7 @@ func TestReloadPaneRecoversPartialExitDropAndNeverPoisonsInputBox(t *testing.T) 
 ────────────────────────────────────────────────────────────────────────────────
 ? for shortcuts                                             Gemini 4 Neon · high
 `
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		fm.onKey = func(paneID string, key Key) {
 			fm.mu.Lock()
 			defer fm.mu.Unlock()
@@ -249,7 +249,7 @@ func TestReloadPaneRetriesSwallowedRelaunchAndDroppedEnter(t *testing.T) {
 	t.Run("swallowed_relaunch_retries_cleanly", func(t *testing.T) {
 		pane := Pane{ID: "b-swallow", Session: "s1"}
 		exited := "Resume with -c or:\nagy --conversation=" + sampleValidUUID + "\n> $\n"
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 
 		var (
 			mu            sync.Mutex
@@ -303,7 +303,7 @@ func TestReloadPaneRetriesSwallowedRelaunchAndDroppedEnter(t *testing.T) {
 	t.Run("typed_without_enter_only_sends_enter", func(t *testing.T) {
 		pane := Pane{ID: "b-dropped-enter", Session: "s1"}
 		exited := "Resume with -c or:\nagy --conversation=" + sampleValidUUID + "\n> $\n"
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 
 		var (
 			mu            sync.Mutex
@@ -544,7 +544,7 @@ func TestReloadPaneGoodbyeEmptyExitDoesNotReuseStaleOrigUUID(t *testing.T) {
 	const staleUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	pane := Pane{ID: "b-goodbye", Session: "s1"}
 	goodbyeShell := "Goodbye!\nuser@host ~/ws\n> $\n"
-	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 	stage := 0
 	fm.onKey = func(paneID string, key Key) {
 		fm.mu.Lock()
@@ -589,7 +589,7 @@ func TestRelaunchRefusesDuplicateSendIntoBootingTUIOrNonShell(t *testing.T) {
 	t.Run("booting_tui_screen_changed_never_resends", func(t *testing.T) {
 		pane := Pane{ID: "b-booting", Session: "s1"}
 		bootingScreen := "Initializing Antigravity runtime...\nConnecting...\n"
-		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 
 		var (
 			mu            sync.Mutex
@@ -637,7 +637,7 @@ func TestRelaunchRefusesDuplicateSendIntoBootingTUIOrNonShell(t *testing.T) {
 
 	t.Run("non_shell_foreground_process_never_resends", func(t *testing.T) {
 		pane := Pane{ID: "b-nonshell", Session: "s1"}
-		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		scm := &shellCheckMux{fakeMux: fm, atShell: false, confirmed: true}
 
 		var (

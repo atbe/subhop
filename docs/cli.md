@@ -69,7 +69,7 @@ For `agy` and `codex`, `subhop use` updates the active account for all new launc
 ```sh
 subhop use                                # interactive TTY picker
 subhop use claude work                    # switch by provider + alias
-subhop use agy main --reload              # switch and live-reload idle agy panes
+subhop use agy main --reload              # switch and live-reload active/quota-stalled agy panes
 subhop use personal@example.com           # unambiguous email across providers
 subhop use claude -                       # toggle back to previous Claude account
 subhop use agy paygo --dry-run            # preview without writing live files
@@ -87,11 +87,12 @@ Flags:
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
 - `--close-desktop`: (`agy`) stop running Desktop / `agy --hub` before syncing
 - `--relaunch`: (`agy`) relaunch Desktop after syncing
-- `--reload`: (`agy`, `codex`) reload running multiplexer panes (`rex`/`tmux`) after switching
+- `--reload`: (`agy`, `codex`) reload active (quota-stalled) multiplexer panes (`rex`/`tmux`) after switching, leaving idle panes alone
 - `--mux <auto|rex|tmux>`: multiplexer backend for `--reload` (default `auto`)
 - `--session <name>`: restrict `--reload` to one multiplexer session
 - `--pane <id>` / `--block <id>`: restrict `--reload` to specific pane/block IDs (repeatable)
-- `--all`: with `--reload`, also interrupt and reload busy panes
+- `--include-idle`: with `--reload`, also reload idle panes that are not currently working
+- `--all`: with `--reload`, reload all panes (interrupt busy panes and include idle panes)
 - `--include-self`: with `--reload`, include caller's own block/pane if running the target CLI
 - `--prompt <text>` / `--no-prompt`: customize or disable the post-resume continuation prompt
 - `--timeout <duration>`: per-pane reload timeout override
@@ -121,7 +122,7 @@ Flags:
 - `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: skip accounts at or below this remaining % (default `5`)
 - `--dry-run`: print ranked candidates per provider without switching
-- `--reload` (plus `--mux`, `--session`, `--pane`, `--block`, `--all`, `--force`, `--include-self`, `--prompt`, `--no-prompt`, `--timeout`): reload live multiplexer panes after switching
+- `--reload` (plus `--mux`, `--session`, `--pane`, `--block`, `--include-idle`, `--all`, `--force`, `--include-self`, `--prompt`, `--no-prompt`, `--timeout`): reload active multiplexer panes after switching
 - `--json`, `--no-color`, `--color`
 
 ### `subhop statusline`
@@ -152,7 +153,7 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Hysteresis**: candidate must have remaining headroom `>= min_pct` (default `5%`) AND `>= active_pct + min_gain_pct` (default `+5%`).
 - **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
 - **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
-- **Safe reload**: after switching `agy` or `codex`, reloads only idle/stalled `rex`/`tmux` panes by default (never interrupting busy panes or self; cleanly skips if no multiplexer is running). `claude` hot-swaps natively.
+- **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
 - **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
 
 ```sh
@@ -189,7 +190,7 @@ Keys (shared with the interactive `subhop` picker where applicable):
 - `a`: set or edit alias inline without leaving the TUI
 - `d`: toggle `disabled` state on the highlighted account inline
 - `r`: manual quota refresh (strictly honoring active HTTP 429 backoffs)
-- `R`: reload idle/stalled `agy`/`codex` panes inline without leaving the TUI (or tap the inline `[Reload]` pill on the `sessions:` badge)
+- `R`: reload quota-stalled `agy`/`codex` panes inline without leaving the TUI (or tap the inline `[Reload]` pill on the `sessions:` badge when stalled panes exist)
 - `?`: open the interactive Actions & Shortcuts menu (tap any row to execute, or press `Esc`/`?`/`q` to close)
 - `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex`)
 - `1`-`9`: jump to slot
@@ -201,7 +202,7 @@ Keys (shared with the interactive `subhop` picker where applicable):
 Reload running `agy` or `codex` TUI panes in `rex` or `tmux` so they pick up newly switched credentials without losing conversation context or startup flags (`--dangerously-skip-permissions`, `--mode`, `--model`, `--effort`, `--add-dir`, `--agent`, `--project`, `--sandbox`, `--remote-control`, `--settings`, etc.).
 
 Before exiting each pane, `subhop reload`:
-1. Classifies panes as `idle` (including quota-stalled panes), `busy`, `self` (`REX_BLOCK` / `TMUX_PANE`), or `other` (non-target shells, always ignored).
+1. Classifies panes as `stalled` (quota-stalled mid-work, reloaded by default), `busy` (actively streaming or running tools, skipped by default or deferred by `subhop auto`), `idle` (sitting at prompt and not currently working, left alone by default), `self` (`REX_BLOCK` / `TMUX_PANE`), or `other` (non-target shells, always ignored).
 2. Captures the live process argv (via `/proc/<pid>/cmdline` on Linux or `ps` on macOS) and strips only old resume/initial-prompt flags (`-c`, `--continue`, `-r`, `--resume`, `--conversation`, `-i`, `--prompt-interactive`, `-p`, `--print`, `--prompt`).
 3. Dismisses open modals (`Escape`), sends `/exit`, waits for shell return, and extracts the exact conversation UUID using a strict canonical UUID regex (rejecting any non-UUID text to prevent shell injection).
 4. Relaunches with preserved flags and conversation resume in the same pane (preserving cwd and environment), waits for the prompt, dismisses any startup toast, and sends the continuation prompt.
@@ -211,8 +212,10 @@ Note: `claude` adopts credential switches natively without restart (`subhop relo
 ```sh
 subhop reload --dry-run                   # preview detected agy panes and preserved flags
 subhop reload --provider codex --dry-run  # preview detected codex panes
-subhop reload --session work              # reload idle & quota-stalled panes in session "work"
+subhop reload --session work              # reload quota-stalled panes in session "work" (leaves idle alone)
+subhop reload --include-idle              # also reload idle panes that are not currently working
 subhop reload --block 01a25828 --force    # interrupt and reload a specific busy block
+subhop reload --all                       # reload all panes (stalled, busy, and idle)
 subhop reload --no-prompt                 # resume without sending a continuation prompt
 subhop reload --prompt "resume task"      # custom continuation prompt
 ```
@@ -222,7 +225,9 @@ Flags:
 - `--mux <auto|rex|tmux>`: terminal multiplexer backend (default `auto`)
 - `--session <name>`: restrict to one multiplexer session
 - `--pane <id>` / `--block <id>`: target specific pane/block IDs (repeatable)
-- `--all` / `--force`: also interrupt and reload busy panes
+- `--include-idle`: also reload idle panes that are not currently working
+- `--force`: also interrupt and reload busy panes
+- `--all`: reload all panes (interrupt busy panes and include idle panes)
 - `--include-self`: include caller's own block/pane if running the target CLI
 - `--prompt <text>`: continuation prompt (default `"this session was restarted, please continue where you left off, and if you hit quota limits those have likely gone back up now"`)
 - `--no-prompt`: skip sending a continuation prompt after resume
@@ -454,7 +459,7 @@ subhop verify
 | `SUBHOP_HOME` | Override vault directory (default: `~/.config/subhop` on Linux, `~/Library/Application Support/subhop` on macOS, `%APPDATA%\subhop` on Windows) |
 | `NO_COLOR` | Disable ANSI colors when set |
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
-| `SUBHOP_AUTO_RELOAD` | Auto-reload idle `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
+| `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
 | `SUBHOP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
 | `SUBHOP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |
 | `SUBHOP_AGY_CLIENT_ID` / `SUBHOP_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |

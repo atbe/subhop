@@ -91,7 +91,7 @@ func TestCodexCLIWorkflow(t *testing.T) {
 					Session: "work",
 				}},
 				captures: map[string]string{
-					"%9": "OpenAI Codex (v0.174.0)\n› \n  gpt-5.4 · 90% context left · ? for shortcuts\n",
+					"%9": "OpenAI Codex (v0.174.0)\nYou've hit your usage limit.\n› \n  gpt-5.4 · 90% context left · ? for shortcuts\n",
 				},
 			}, nil
 		},

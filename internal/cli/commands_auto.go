@@ -236,7 +236,7 @@ func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickO
 	cf.minGainPct = fs.Float64("min-gain-pct", defaults.MinGainPct, "minimum %% headroom gain over active account required to switch")
 	cf.cooldown = fs.Duration("cooldown", defaults.Cooldown, "minimum time between automatic switches per provider")
 	cf.maxPerHour = fs.Int("max-per-hour", defaults.MaxPerHour, "maximum automatic switches per provider in a rolling 1h window")
-	cf.reload = fs.Bool("reload", defaults.Reload, "reload idle/stalled agy/codex multiplexer panes after switching")
+	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex multiplexer panes after switching")
 	cf.noReload = fs.Bool("no-reload", false, "skip reloading multiplexer panes after switching")
 	cf.muxKind = fs.String("mux", defaults.MuxKind, "multiplexer backend for reload (auto|rex|tmux)")
 	cf.prompt = fs.String("prompt", defaults.Prompt, "continuation prompt sent after reload resume")
@@ -764,11 +764,15 @@ func (a *App) drainPendingReloads(
 		return nil, nil, nil
 	}
 
+	// Drain deferred panes that were actively working (busy), draft-holding while stalled,
+	// or exited after /exit at failover time: allow IncludeIdle once they finish or stall,
+	// since panes that were already idle at failover time were never queued.
 	rOut, rerr := a.executeReload(ctx, reloadRequest{
 		Provider:      provName,
 		MuxKind:       opts.MuxKind,
 		PaneIDs:       liveIDs,
 		Force:         false,
+		IncludeIdle:   !recoverOnly,
 		IncludeSelf:   false,
 		RecoverOnly:   recoverOnly,
 		RecoveryHints: recoveryHintsFromPending(livePending),

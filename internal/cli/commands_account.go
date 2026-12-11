@@ -535,13 +535,13 @@ func (a *App) executeSwitchWithReload(
 
 	printedSwitch := false
 	// Interactive one-flow reload UX for agy/codex switches in TUI/interactive `subhop use`:
-	// probe live idle/stalled panes and offer inline [Y/n] reload without a second command.
+	// probe live quota-stalled panes and offer inline [Y/n] reload without a second command.
 	if reloadReq == nil && offerInteractiveReload && (rec.Provider == "agy" || rec.Provider == "codex") && (res.Switched || opts.Force) &&
 		!opts.DryRun && !g.JSON && !g.Quiet && a.IsTTY() {
 		if n := a.probeReloadablePanes(ctx, rec.Provider); n > 0 {
 			a.printSwitchResultText(g, rec, res, opts, true)
 			printedSwitch = true
-			prompt := fmt.Sprintf("Reload %d idle/stalled %s session(s) now?", n, rec.Provider)
+			prompt := fmt.Sprintf("Reload %d quota-stalled %s session(s) now?", n, rec.Provider)
 			ok, cerr := ConfirmDefaultYes(a.Stdin, a.Stdout, prompt, true)
 			if cerr == nil && ok {
 				reloadReq = &reloadRequest{
@@ -678,7 +678,8 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	var paneFlags stringSliceFlag
 	fs.Var(&paneFlags, "pane", "restrict --reload to specific pane/block ID (repeatable)")
 	fs.Var(&paneFlags, "block", "alias for --pane when using --reload (repeatable)")
-	allFlag := fs.Bool("all", false, "with --reload, also interrupt and reload busy panes")
+	allFlag := fs.Bool("all", false, "with --reload, also interrupt busy panes and include idle panes")
+	includeIdle := fs.Bool("include-idle", false, "with --reload, also reload idle panes that are not currently working")
 	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy")
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after --reload resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending continuation prompt after --reload resume")
@@ -758,6 +759,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 				Session:     *sessionFlag,
 				PaneIDs:     paneFlags,
 				Force:       *force || reloadBusyAll,
+				IncludeIdle: *includeIdle || reloadBusyAll,
 				IncludeSelf: *includeSelf,
 				Prompt:      *promptFlag,
 				NoPrompt:    *noPrompt,
@@ -857,6 +859,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 			Session:     *sessionFlag,
 			PaneIDs:     paneFlags,
 			Force:       *force || *allFlag,
+			IncludeIdle: *includeIdle || *allFlag,
 			IncludeSelf: *includeSelf,
 			Prompt:      *promptFlag,
 			NoPrompt:    *noPrompt,

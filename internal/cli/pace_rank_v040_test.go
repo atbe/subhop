@@ -265,7 +265,7 @@ func TestBestInteractiveInlineReloadPromptAndAutoReload(t *testing.T) {
 		if code != 0 || strings.Contains(errOut, "error:") {
 			t.Fatalf("best agy interactive reload failed: code=%d err=%q out=%q", code, errOut, out)
 		}
-		if !strings.Contains(out, "Reload 1 idle/stalled agy session(s) now?") || !strings.Contains(out, "1 reloaded") {
+		if !strings.Contains(out, "Reload 1 quota-stalled agy session(s) now?") || !strings.Contains(out, "1 reloaded") {
 			t.Fatalf("expected inline reload prompt and reload report, got:\n%s", out)
 		}
 	})
@@ -291,7 +291,7 @@ func TestBestInteractiveInlineReloadPromptAndAutoReload(t *testing.T) {
 		if code != 0 || strings.Contains(errOut, "error:") {
 			t.Fatalf("best agy decline reload failed: code=%d err=%q out=%q", code, errOut, out)
 		}
-		if !strings.Contains(out, "Reload 1 idle/stalled agy session(s) now?") || !strings.Contains(out, "subhop reload") {
+		if !strings.Contains(out, "Reload 1 quota-stalled agy session(s) now?") || !strings.Contains(out, "subhop reload") {
 			t.Fatalf("expected prompt + adoption note on decline, got:\n%s", out)
 		}
 		if len(fm.sent) != 0 {
@@ -327,7 +327,7 @@ func TestBestInteractiveInlineReloadPromptAndAutoReload(t *testing.T) {
 
 		cm := &fakeCodexReloadMux{
 			pane:   mux.Pane{ID: "block:cx-1", Session: "dev", Label: "codex"},
-			screen: "OpenAI Codex (v0.174.0)\n› \n  gpt-5.4 · 90% context left · ? for shortcuts\n",
+			screen: "OpenAI Codex (v0.174.0)\nYou've hit your usage limit.\n› \n  gpt-5.4 · 90% context left · ? for shortcuts\n",
 		}
 		h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) { return cm, nil }
 		h.app.ReloadDefaults = mux.ReloadOptions{

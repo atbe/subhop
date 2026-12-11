@@ -516,7 +516,7 @@ func ClassifyCodexPane(pane Pane, capture string) PaneAnalysis {
 
 	switch {
 	case quotaStalledReloadable:
-		screenState = StateIdle
+		screenState = StateStalled
 		reason = "codex quota-stalled (reloadable)"
 	case hasInterrupt || hasSpinner || hasActiveWork:
 		screenState = StateBusy

@@ -87,7 +87,7 @@ Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
 - `b` : switch the active tab/provider to its `--best` healthy account (non-blocking, `Ctrl+C` cancels immediately)
 - `a` / `d` : set an alias or toggle `disabled` inline without leaving the TUI
 - `r` : refresh live quotas asynchronously (strictly honoring active HTTP 429 backoffs)
-- `R` : reload idle/stalled `rex`/`tmux` panes inline while showing live session badges (plus a tappable `[Reload]` pill when idle panes exist)
+- `R` : reload quota-stalled `rex`/`tmux` panes inline while showing live session badges (plus a tappable `[Reload]` pill when stalled panes exist)
 - `?` : open the interactive Actions & Shortcuts overlay (tappable full-width action rows and shortcut legend)
 - `Tab` (`←` / `→`): filter `All` / `Claude` / `Antigravity` / `Codex`; `1`-`9` jumps to a slot; `Enter` switches; `q` / `Esc` exits
 - Mouse & touch (SGR 1006 / X10): click or tap top provider tabs, `[sort:...]`, `[view:...]`, account rows or 2-column bento cards (selects without accidental switching), scroll wheel to move selection, empty-state `[Clear filter]` / `[Show All]`, or keycap footer actions (`[↑]` `[↓]`, `Enter switch`, `b best`, `v view`, `/ filter`, `r refresh`, `? more`, `q quit` with press-and-release drag-off cancel); set `SUBHOP_NO_MOUSE=1` to disable mouse capture

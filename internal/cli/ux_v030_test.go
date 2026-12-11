@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -305,9 +304,9 @@ func TestWatchNonTTYValidationAndTUIHelpers(t *testing.T) {
 	}
 
 	// Live pane badge formatting.
-	badge := FormatPaneBadge(PaneSummary{Available: true, MuxName: "rex", TotalAgy: 2, Idle: 1, Busy: 1, Reloadable: 1}, makePalette(false))
-	if badge != "2 agy panes (1 idle, 1 busy)" {
-		t.Fatalf("FormatPaneBadge = %q, want %q", badge, "2 agy panes (1 idle, 1 busy)")
+	badge := FormatPaneBadge(PaneSummary{Available: true, MuxName: "rex", TotalAgy: 3, Stalled: 1, Idle: 1, Busy: 1, Reloadable: 1}, makePalette(false))
+	if badge != "3 agy panes (1 stalled, 1 idle, 1 busy)" {
+		t.Fatalf("FormatPaneBadge = %q, want %q", badge, "3 agy panes (1 stalled, 1 idle, 1 busy)")
 	}
 	if empty := FormatPaneBadge(PaneSummary{}, makePalette(false)); empty != "" {
 		t.Fatalf("expected empty badge when unavailable, got %q", empty)
@@ -325,14 +324,28 @@ func TestWatchNonTTYValidationAndTUIHelpers(t *testing.T) {
 		t.Fatalf("expected Codex tab in dynamic filters, got %+v", filters)
 	}
 
-	// Probe pane summary against fake mux.
+	// Probe pane summary against fake mux (1 stalled reloadable, 1 idle skipped, 1 busy skipped).
 	fm := newCLIFakeMux()
-	fm.panes = append(fm.panes, mux.Pane{ID: "block:busy-1", Session: "demo", Label: "worker"})
-	fm.screens["block:busy-1"] = "⠋ Generating response...\nGemini 3.1 Pro · High   esc to cancel\n"
 	attachFakeMux(h, fm)
 	sum := h.app.probePaneSummary(context.Background())
-	if !sum.Available || sum.TotalAgy != 2 || sum.Idle != 1 || sum.Busy != 1 || sum.Reloadable != 1 {
+	if !sum.Available || sum.TotalAgy != 3 || sum.Stalled != 1 || sum.Idle != 1 || sum.Busy != 1 || sum.Reloadable != 1 {
 		t.Fatalf("unexpected pane summary: %+v", sum)
+	}
+
+	// TUI [Reload] pill must be hidden when only idle panes exist, and shown when stalled panes exist.
+	idleOnlyFrame, _ := renderTUIFrame(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+		HasReload:   true,
+		PaneSummary: PaneSummary{Available: true, MuxName: "rex", TotalAgy: 2, Idle: 2, Reloadable: 0},
+	}, makePalette(false), time.Now(), 100, 24)
+	if strings.Contains(idleOnlyFrame, "[Reload]") {
+		t.Fatalf("expected [Reload] pill hidden when only idle panes exist, got:\n%s", idleOnlyFrame)
+	}
+	stalledFrame, _ := renderTUIFrame(nil, defaultTUIFilters, 0, 0, "", tuiFrameMeta{
+		HasReload:   true,
+		PaneSummary: PaneSummary{Available: true, MuxName: "rex", TotalAgy: 2, Stalled: 1, Idle: 1, Reloadable: 1},
+	}, makePalette(false), time.Now(), 100, 24)
+	if !strings.Contains(stalledFrame, "[Reload]") {
+		t.Fatalf("expected [Reload] pill visible when stalled panes exist, got:\n%s", stalledFrame)
 	}
 }
 

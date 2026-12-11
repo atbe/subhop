@@ -99,6 +99,7 @@ jobs:
 
           for cfg in \
             specs/ReloadHandoffBuggyKillBusyOrSelf.cfg \
+            specs/ReloadHandoffBuggyRestartIdle.cfg \
             specs/ReloadHandoffBuggyDropFlags.cfg \
             specs/ReloadHandoffBuggyShellInject.cfg \
             specs/ReloadHandoffBuggyOrphanedPane.cfg \

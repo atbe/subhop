@@ -328,7 +328,7 @@ func TestAutoTickDefersBusyPaneAndCatchesUpOnceIdle(t *testing.T) {
 	fm := newCLIFakeMux()
 	attachFakeMux(h, fm)
 
-	// Tick 1: agy-1 (0%) -> agy-2 (60%). block:idle-1 reloads immediately; block:busy-1 is skipped and queued.
+	// Tick 1: agy-1 (0%) -> agy-2 (60%). block:stalled-1 reloads immediately; block:idle-1 is left alone; block:busy-1 is skipped and queued.
 	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
 	if code != 0 {
 		t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
@@ -341,10 +341,10 @@ func TestAutoTickDefersBusyPaneAndCatchesUpOnceIdle(t *testing.T) {
 		t.Fatalf("unexpected tick 1 report: %+v", rep1)
 	}
 	if rep1.Providers[0].Reload == nil || rep1.Providers[0].Reload.Report.Summary.Reloaded != 1 {
-		t.Fatalf("expected 1 pane reloaded immediately on tick 1, got %+v", rep1.Providers[0].Reload)
+		t.Fatalf("expected 1 stalled pane reloaded immediately on tick 1, got %+v", rep1.Providers[0].Reload)
 	}
 	if rep1.Providers[0].PendingReloads != 1 {
-		t.Fatalf("expected 1 busy pane queued for catch-up, got %+v", rep1.Providers[0])
+		t.Fatalf("expected 1 busy pane queued for catch-up (idle pane must NOT be queued), got %+v", rep1.Providers[0])
 	}
 
 	// Tick 2: agy-2 is healthy (60%), block:busy-1 is STILL busy -> stays queued, never interrupted.
@@ -367,9 +367,10 @@ func TestAutoTickDefersBusyPaneAndCatchesUpOnceIdle(t *testing.T) {
 		t.Fatalf("expected pending reload badge in auto status, got code=%d out=%s", code, stOut)
 	}
 
-	// Tick 3: block:busy-1 finishes work and stalls on old account's quota -> catch-up reloads ONLY block:busy-1.
+	// Tick 3: block:busy-1 finishes work cleanly (returning to idle prompt) -> catch-up reloads ONLY block:busy-1,
+	// while block:idle-1 (which was already idle at failover time) is NEVER touched!
 	fm.mu.Lock()
-	fm.screens["block:busy-1"] = "⚠ You have exhausted your capacity on this model.\n" + testAgyIdle
+	fm.screens["block:busy-1"] = testAgyIdle
 	fm.mu.Unlock()
 	h.now = h.now.Add(1 * time.Minute)
 	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
@@ -383,6 +384,14 @@ func TestAutoTickDefersBusyPaneAndCatchesUpOnceIdle(t *testing.T) {
 	if rep3.SwitchedCount != 0 || rep3.CatchUpReloaded != 1 || rep3.Providers[0].PendingReloads != 0 {
 		t.Fatalf("expected deferred busy pane caught up on tick 3, got %+v", rep3)
 	}
+	fm.mu.Lock()
+	for _, ev := range fm.sent {
+		if strings.HasPrefix(ev, "block:idle-1:") {
+			fm.mu.Unlock()
+			t.Fatalf("already-idle pane block:idle-1 must NEVER receive input during auto-failover, got %q", ev)
+		}
+	}
+	fm.mu.Unlock()
 
 	// Tick 4: queue is now empty; neither pane is reloaded again (idempotent, zero restart loop).
 	h.now = h.now.Add(1 * time.Minute)
@@ -444,7 +453,7 @@ func TestAutoTickRecoversLateExitedPaneInsteadOfOrphaning(t *testing.T) {
 	const origUUID = "deadbeef-1111-2222-3333-444455556666"
 	base := newCLIFakeMux()
 	base.panes = []mux.Pane{{ID: "block:slow-exit", Session: "demo", Label: "shell"}}
-	base.screens = map[string]string{"block:slow-exit": testAgyIdle}
+	base.screens = map[string]string{"block:slow-exit": testAgyStalled}
 	lm := &lateExitFakeMux{
 		cliFakeMux: base,
 		stallExit:  map[string]bool{"block:slow-exit": true},
@@ -552,7 +561,7 @@ func TestAutoTickUnhealthyRecoverOnlySkipsStillRunningPaneAndPreservesRecoverAcr
 	const origUUID = "cccccccc-dddd-eeee-ffff-111111111111"
 	base := newCLIFakeMux()
 	base.panes = []mux.Pane{{ID: "block:still-running", Session: "s1", Window: "0", Label: "still-running"}}
-	base.screens = map[string]string{"block:still-running": testAgyIdle}
+	base.screens = map[string]string{"block:still-running": testAgyStalled}
 	lm := &lateExitFakeMux{
 		cliFakeMux: base,
 		stallExit:  map[string]bool{"block:still-running": true},

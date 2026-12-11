@@ -73,7 +73,7 @@ func TestExtractConversationIDUnwrapsNarrowPane(t *testing.T) {
 func TestReloadPaneRecoversCleanEmptyExitWithoutOrphaning(t *testing.T) {
 	pane := Pane{ID: "b-empty", Session: "s1"}
 	cleanEmptyExit := "user@host /tmp\n> $\n"
-	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 	stage := 0
 	fm.onKey = func(paneID string, key Key) {
 		fm.mu.Lock()
@@ -110,6 +110,7 @@ func TestReloadPaneRecoversCleanEmptyExitWithoutOrphaning(t *testing.T) {
 func TestReloadPaneSkipsUnsentDraftAndCopyModeAndCallsBeforeRelaunch(t *testing.T) {
 	t.Run("skips_unsent_draft", func(t *testing.T) {
 		draftScreen := `
+⚠ You have exhausted your capacity on this model.
 ────────────────────────────────────────────────────────────────────────────────
 > please refactor auth middleware
 ────────────────────────────────────────────────────────────────────────────────
@@ -138,7 +139,7 @@ func TestReloadPaneSkipsUnsentDraftAndCopyModeAndCallsBeforeRelaunch(t *testing.
 	t.Run("before_relaunch_hook_runs_before_relaunch_cmd", func(t *testing.T) {
 		pane := Pane{ID: "b-sync", Session: "s1"}
 		exited := "────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n> $\n"
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		var hookCalled atomic.Bool
 		var relaunchSawHook atomic.Bool
 		stage := 0

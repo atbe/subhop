@@ -47,6 +47,15 @@ const (
 ────────────────────────────────────────────────────────────────────────────────
 esc to cancel                                               Gemini 4 Neon · high
 `
+	sampleStalledScreen = `
+────────────────────────────────────────────────────────────
+> Continue building
+⚠ You have exhausted your capacity on this model. Your quota will reset after 1h58m30s.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                             Gemini 4 Neon · high
+`
 	sampleShellScreen = `
 dev@host /tmp/project [16:00:00]
 > $ ls -la
@@ -183,6 +192,7 @@ func TestClassifyPane(t *testing.T) {
 		{"idle_with_toast", Pane{ID: "p2"}, sampleToastIdleScreen, StateIdle, true},
 		{"modal_open", Pane{ID: "p3"}, sampleModalScreen, StateIdle, true},
 		{"busy_generating", Pane{ID: "p4"}, sampleBusyScreen, StateBusy, false},
+		{"quota_stalled", Pane{ID: "p4s"}, sampleStalledScreen, StateStalled, false},
 		{"self_idle", Pane{ID: "p5", IsSelf: true}, sampleIdleScreen, StateSelf, false},
 		{"self_shell_ignored", Pane{ID: "p6", IsSelf: true}, sampleShellScreen, StateOther, false},
 		{"plain_shell", Pane{ID: "p7"}, sampleShellScreen, StateOther, false},
@@ -277,6 +287,7 @@ func TestReloadPaneFullSequenceWithModalAndToast(t *testing.T) {
 	}
 
 	opts := fastOpts()
+	opts.IncludeIdle = true
 	res := ReloadPane(context.Background(), fm, pane, opts)
 	if res.Status != StatusReloaded {
 		t.Fatalf("Status = %q, want %q (err=%q, reason=%q)", res.Status, StatusReloaded, res.Error, res.Reason)
@@ -314,7 +325,7 @@ func TestReloadPaneNoPromptAndCustomPromptSanitization(t *testing.T) {
 	exitedScreen := "────────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n$ \n"
 
 	t.Run("no_prompt", func(t *testing.T) {
-		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		stage := 0
 		fm.onKey = func(paneID string, key Key) {
 			fm.mu.Lock()
@@ -343,7 +354,7 @@ func TestReloadPaneNoPromptAndCustomPromptSanitization(t *testing.T) {
 	})
 
 	t.Run("custom_prompt_sanitized", func(t *testing.T) {
-		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("tmux", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		stage := 0
 		fm.onKey = func(paneID string, key Key) {
 			fm.mu.Lock()
@@ -374,40 +385,72 @@ func TestReloadPaneNoPromptAndCustomPromptSanitization(t *testing.T) {
 
 func TestReloadAllDryRunAndFiltering(t *testing.T) {
 	panes := []Pane{
+		{ID: "b0", Session: "work", Label: "agy-stalled"},
 		{ID: "b1", Session: "work", Label: "agy-idle"},
 		{ID: "b2", Session: "work", Label: "agy-busy"},
 		{ID: "b3", Session: "work", Label: "agy-self", IsSelf: true},
 		{ID: "b4", Session: "work", Label: "shell"},
 	}
 	fm := newFakeMux("rex", panes, map[string][]string{
+		"b0": {sampleStalledScreen},
 		"b1": {sampleIdleScreen},
 		"b2": {sampleBusyScreen},
 		"b3": {sampleIdleScreen},
 		"b4": {sampleShellScreen},
 	})
 
+	// Default reload targets only quota-stalled panes; idle, busy, self, and shell are skipped.
 	opts := fastOpts()
 	opts.DryRun = true
 	rep, err := ReloadAll(context.Background(), fm, opts)
 	if err != nil {
 		t.Fatalf("ReloadAll: %v", err)
 	}
-	if rep.Summary.TotalPanes != 4 || rep.Summary.AgyPanes != 3 || rep.Summary.WouldReload != 1 || rep.Summary.Skipped != 3 || rep.Summary.Failed != 0 {
-		t.Fatalf("unexpected summary: %+v", rep.Summary)
+	if rep.Summary.TotalPanes != 5 || rep.Summary.AgyPanes != 4 || rep.Summary.WouldReload != 1 || rep.Summary.Skipped != 4 || rep.Summary.Failed != 0 {
+		t.Fatalf("unexpected default summary: %+v", rep.Summary)
+	}
+	if rep.Results[0].State != StateStalled || rep.Results[0].Status != StatusWouldReload {
+		t.Fatalf("expected stalled pane b0 to be would_reload, got %+v", rep.Results[0])
+	}
+	if rep.Results[1].State != StateIdle || rep.Results[1].Status != StatusSkipped {
+		t.Fatalf("expected idle pane b1 to be skipped by default, got %+v", rep.Results[1])
 	}
 	if len(fm.events) != 0 {
 		t.Fatalf("dry-run must not send any terminal input, got %+v", fm.events)
 	}
 
-	// IncludeSelf + Force should mark all 3 agy panes as would_reload, still skipping plain shell.
+	// IncludeIdle adds idle panes while still skipping busy, self, and shell.
+	idleOpts := opts
+	idleOpts.IncludeIdle = true
+	repIdle, err := ReloadAll(context.Background(), fm, idleOpts)
+	if err != nil {
+		t.Fatalf("ReloadAll include-idle: %v", err)
+	}
+	if repIdle.Summary.WouldReload != 2 || repIdle.Summary.Skipped != 3 {
+		t.Fatalf("unexpected summary with include-idle: %+v", repIdle.Summary)
+	}
+
+	// Force interrupts busy panes while still leaving idle, self, and shell alone.
+	forceOpts := opts
+	forceOpts.Force = true
+	repForce, err := ReloadAll(context.Background(), fm, forceOpts)
+	if err != nil {
+		t.Fatalf("ReloadAll force: %v", err)
+	}
+	if repForce.Summary.WouldReload != 2 || repForce.Summary.Skipped != 3 {
+		t.Fatalf("unexpected summary with force: %+v", repForce.Summary)
+	}
+
+	// IncludeSelf + Force + IncludeIdle should mark all 4 agy panes as would_reload, still skipping plain shell.
 	opts.IncludeSelf = true
+	opts.IncludeIdle = true
 	opts.Force = true
 	rep2, err := ReloadAll(context.Background(), fm, opts)
 	if err != nil {
-		t.Fatalf("ReloadAll force+self: %v", err)
+		t.Fatalf("ReloadAll force+idle+self: %v", err)
 	}
-	if rep2.Summary.WouldReload != 3 || rep2.Summary.Skipped != 1 {
-		t.Fatalf("unexpected summary with force+self: %+v", rep2.Summary)
+	if rep2.Summary.WouldReload != 4 || rep2.Summary.Skipped != 1 {
+		t.Fatalf("unexpected summary with force+idle+self: %+v", rep2.Summary)
 	}
 }
 
@@ -445,7 +488,7 @@ func TestReloadPaneBusyForceAndTimeouts(t *testing.T) {
 
 	t.Run("exit_timeout_fails_cleanly", func(t *testing.T) {
 		pane := Pane{ID: "b-stuck", Session: "s1"}
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		opts := fastOpts()
 		opts.ExitTimeout = 80 * time.Millisecond
 		res := ReloadPane(context.Background(), fm, pane, opts)
@@ -457,7 +500,7 @@ func TestReloadPaneBusyForceAndTimeouts(t *testing.T) {
 	t.Run("injection_output_after_exit_rejected", func(t *testing.T) {
 		pane := Pane{ID: "b-inj", Session: "s1"}
 		injectedExit := "────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "; touch /tmp/pwned\n$ \n"
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		fm.onKey = func(paneID string, key Key) {
 			if key == KeyEnter {
 				fm.mu.Lock()
@@ -482,7 +525,7 @@ func TestReloadPaneBusyForceAndTimeouts(t *testing.T) {
 	t.Run("resume_timeout_fails_cleanly", func(t *testing.T) {
 		pane := Pane{ID: "b-noresume", Session: "s1"}
 		exited := "────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n$ \n"
-		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleIdleScreen}})
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
 		fm.onKey = func(paneID string, key Key) {
 			if key == KeyEnter {
 				fm.mu.Lock()
@@ -539,7 +582,7 @@ case "$cmd" in
     fi
     case "$st" in
       idle)
-        printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+        printf '⚠ You have exhausted your capacity on this model.\n────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
         ;;
       exited)
         printf '────────────────────────────────────\nResume with -c:\nagy --conversation=` + sampleValidUUID + `\n\nuser@host /tmp\n> $\n'
@@ -650,7 +693,7 @@ case "$cmd" in
     st=$(cat "$STATE_FILE")
     case "$st" in
       idle)
-        printf '────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
+        printf '⚠ You have exhausted your capacity on this model.\n────────────────────────────────────\n>\n────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high\n'
         ;;
       exited)
         printf '────────────────────────────────────\nResume with -c:\nagy --conversation=` + sampleSecondUUID + `\n\nuser@host /tmp\n$ \n'
@@ -817,8 +860,8 @@ esc to cancel                                               Gemini 4 Neon · hig
 `
 	pane := Pane{ID: "block:q1", Session: "fleet", Label: "shell"}
 	an := ClassifyPane(pane, quotaStalledScreen)
-	if an.State != StateIdle || !an.ModalOpen {
-		t.Fatalf("expected quota-stalled pane to classify as reloadable idle with modalOpen=true, got %+v", an)
+	if an.State != StateStalled || !an.ModalOpen {
+		t.Fatalf("expected quota-stalled pane to classify as StateStalled with modalOpen=true, got %+v", an)
 	}
 
 	exitedScreen := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
@@ -957,8 +1000,8 @@ func TestP1RegressionGuards(t *testing.T) {
 			"Gemini 4 Neon · High   ? for shortcuts",
 		}, "\n")
 		a := ClassifyPane(Pane{ID: "%1"}, capText)
-		if a.State != StateIdle || !strings.Contains(a.Reason, "quota-stalled") {
-			t.Fatalf("expected quota-stalled idle state, got %+v", a)
+		if a.State != StateStalled || !strings.Contains(a.Reason, "quota-stalled") {
+			t.Fatalf("expected quota-stalled state, got %+v", a)
 		}
 	})
 }
@@ -970,5 +1013,30 @@ func TestDefaultContinuationPromptIncludesQuotaNote(t *testing.T) {
 	}
 	if got := sanitizePrompt(DefaultContinuationPrompt); got != want {
 		t.Fatalf("sanitizePrompt(DefaultContinuationPrompt) = %q, want %q", got, want)
+	}
+}
+
+func TestIdlePaneLeftAloneByDefaultAndNotMisclassifiedByProse(t *testing.T) {
+	idleProse := strings.Join([]string{
+		"Antigravity CLI 1.5.26",
+		"I added HTTP 429 rate limit handling and usage limit docs to the README.",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"? for shortcuts                                             Gemini 4 Neon · high",
+	}, "\n")
+	pane := Pane{ID: "block:idle-prose", Session: "work"}
+	an := ClassifyPane(pane, idleProse)
+	if an.State != StateIdle || an.ScreenState != StateIdle {
+		t.Fatalf("idle pane with rate/usage limit prose must classify as StateIdle, got %+v", an)
+	}
+
+	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {idleProse}})
+	res := ReloadPane(context.Background(), fm, pane, fastOpts())
+	if res.Status != StatusSkipped || res.State != StateIdle {
+		t.Fatalf("idle pane must be skipped by default, got %+v", res)
+	}
+	if len(fm.EventsFor(pane.ID)) != 0 {
+		t.Fatalf("idle pane must receive zero terminal events by default, got %+v", fm.EventsFor(pane.ID))
 	}
 }

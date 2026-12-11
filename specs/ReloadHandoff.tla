@@ -12,6 +12,7 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     GuardBusyAndSelf,     \* TRUE: never kill busy (incl. quota-text-in-output), self, or non-agy panes
+    GuardIdle,            \* TRUE: never restart idle (non-working) panes without --include-idle / --all
     PreserveWrapperFlags, \* TRUE: recognize caskroom/wrapper argv and preserve original startup flags
     StrictUUIDAndQuoting, \* TRUE: reject non-UUID / shell metacharacters before SendText
     RecoverExitedPane,    \* TRUE: recover pane after /exit on UUID wrap/miss, late exit, or relaunch fail
@@ -43,6 +44,7 @@ RelaunchOutcomes == {"ok", "fail_once", "swallowed_once", "booting_tui"}
 VARIABLES
     paneKind,             \* PaneKinds: initial classification of the pane
     forceMode,            \* BOOLEAN: --force / --all flag
+    includeIdle,          \* BOOLEAN: --include-idle / --all flag
     includeSelf,          \* BOOLEAN: --include-self flag
     paneHasFlags,         \* BOOLEAN: original agy process had startup flags (--dangerously-skip-permissions, etc.)
     capturedFlags,        \* BOOLEAN: flags captured before /exit
@@ -59,6 +61,7 @@ VARIABLES
     paneAccount,          \* {"A", "B"}: account loaded in running agy process
     dirtyExitFragment,    \* BOOLEAN: leftover partial /exit (`> it`) sitting in input box
     killedBusyOrSelf,     \* BOOLEAN: safety violation flag
+    restartedIdle,        \* BOOLEAN: safety violation flag (restarted idle pane without --include-idle)
     droppedFlags,         \* BOOLEAN: safety violation flag
     shellInjected,        \* BOOLEAN: safety violation flag
     orphanedExited,       \* BOOLEAN: safety violation flag (left bare shell after we exited agy)
@@ -66,21 +69,23 @@ VARIABLES
     injectedIntoBootingTUI \* BOOLEAN: safety violation flag (double-sent relaunch into booting TUI)
 
 vars == <<
-    paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
     activeAccount, switchInFlight, step, exitOutcome, relaunchOutcome,
     exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
     paneRunningAgy, paneAccount, dirtyExitFragment,
-    killedBusyOrSelf, droppedFlags, shellInjected, orphanedExited,
+    killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
     hijackedActiveShell, injectedIntoBootingTUI
 >>
 
 IsAgyPane == paneKind # "other"
+IsIdleKind == paneKind \in {"idle", "modal", "wrapper_idle"}
 IsBusyKind == paneKind \in {"busy", "busy_quota_text"}
 IsSelfKind == paneKind = "self"
 
 Init ==
     /\ paneKind \in PaneKinds
     /\ forceMode \in BOOLEAN
+    /\ includeIdle \in BOOLEAN
     /\ includeSelf \in BOOLEAN
     /\ paneHasFlags = (paneKind \in {"idle", "stalled", "busy", "busy_quota_text", "modal", "self", "wrapper_idle"})
     /\ capturedFlags = FALSE
@@ -97,6 +102,7 @@ Init ==
     /\ paneAccount = "A"
     /\ dirtyExitFragment = FALSE
     /\ killedBusyOrSelf = FALSE
+    /\ restartedIdle = FALSE
     /\ droppedFlags = FALSE
     /\ shellInjected = FALSE
     /\ orphanedExited = FALSE
@@ -110,22 +116,22 @@ ConcurrentSwitchStart ==
     /\ activeAccount = "A"
     /\ step \in {"init", "inspected", "sent_exit", "exited_shell", "late_exited_pending"}
     /\ switchInFlight' = TRUE
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, step, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
-                   killedBusyOrSelf, droppedFlags, shellInjected, orphanedExited,
+                   killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
                    hijackedActiveShell, injectedIntoBootingTUI>>
 
 ConcurrentSwitchCommit ==
     /\ switchInFlight
     /\ switchInFlight' = FALSE
     /\ activeAccount' = "B"
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    step, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
-                   killedBusyOrSelf, droppedFlags, shellInjected, orphanedExited,
+                   killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
                    hijackedActiveShell, injectedIntoBootingTUI>>
 
 \* --- Step 1: Classify pane and capture argv BEFORE sending /exit ---
@@ -144,6 +150,17 @@ InspectAndDecide ==
                  /\ step' = "inspected"
                  /\ capturedFlags' = paneHasFlags
                  /\ UNCHANGED killedBusyOrSelf
+       ELSE IF IsIdleKind /\ ~includeIdle
+       THEN IF GuardIdle
+            THEN \* Safe: idle panes (not currently working) are left alone by default.
+                 /\ step' = "skipped"
+                 /\ UNCHANGED <<capturedFlags, killedBusyOrSelf>>
+            ELSE \* Buggy: blanket-restarts idle panes without --include-idle!
+                 /\ step' = "inspected"
+                 /\ capturedFlags' = IF paneKind = "wrapper_idle" /\ ~PreserveWrapperFlags
+                                     THEN FALSE
+                                     ELSE paneHasFlags
+                 /\ UNCHANGED killedBusyOrSelf
        ELSE IF paneKind = "busy" /\ ~forceMode
        THEN /\ step' = "skipped"
             /\ UNCHANGED <<capturedFlags, killedBusyOrSelf>>
@@ -156,17 +173,17 @@ InspectAndDecide ==
                  /\ step' = "inspected"
                  /\ capturedFlags' = paneHasFlags
                  /\ UNCHANGED killedBusyOrSelf
-       ELSE \* Eligible pane: inspect argv before sending /exit.
+       ELSE \* Eligible pane (stalled, or idle with --include-idle, or busy with --force): inspect argv before sending /exit.
             /\ step' = "inspected"
             /\ capturedFlags' = IF paneKind = "wrapper_idle" /\ ~PreserveWrapperFlags
                                 THEN FALSE
                                 ELSE paneHasFlags
             /\ UNCHANGED killedBusyOrSelf
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags,
                    activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
-                   droppedFlags, shellInjected, orphanedExited,
+                   restartedIdle, droppedFlags, shellInjected, orphanedExited,
                    hijackedActiveShell, injectedIntoBootingTUI>>
 
 \* --- Step 2: Interrupt busy pane (only when forceMode) or dismiss modal ---
@@ -186,11 +203,11 @@ InterruptOrDismiss ==
             /\ UNCHANGED killedBusyOrSelf
        ELSE /\ step' = "dismissed_modal"
             /\ UNCHANGED killedBusyOrSelf
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
-                   droppedFlags, shellInjected, orphanedExited,
+                   restartedIdle, droppedFlags, shellInjected, orphanedExited,
                    hijackedActiveShell, injectedIntoBootingTUI>>
 
 \* --- Step 3: Send /exit ---
@@ -198,9 +215,10 @@ InterruptOrDismiss ==
 SendExit ==
     /\ step = "dismissed_modal"
     /\ killedBusyOrSelf' = (killedBusyOrSelf \/ (IsSelfKind /\ ~includeSelf) \/ (IsBusyKind /\ ~forceMode))
+    /\ restartedIdle' = (restartedIdle \/ (IsIdleKind /\ ~includeIdle))
     /\ exitAttempts' = 1
     /\ step' = "sent_exit"
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
                    relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
@@ -283,9 +301,9 @@ WaitForExit ==
                     /\ step' = "failed"
                     /\ orphanedExited' = TRUE
                     /\ UNCHANGED <<exitAttempts, pendingRecover, dirtyExitFragment, shellInjected>>
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, switchInFlight, exitOutcome, relaunchOutcome, relaunchAttempts,
-                   userActiveInShell, paneAccount, killedBusyOrSelf, droppedFlags,
+                   userActiveInShell, paneAccount, killedBusyOrSelf, restartedIdle, droppedFlags,
                    hijackedActiveShell, injectedIntoBootingTUI>>
 
 \* --- User may take over the shell before catch-up recovery runs ---
@@ -294,11 +312,11 @@ UserTakesOverShell ==
     /\ step = "late_exited_pending"
     /\ ~userActiveInShell
     /\ userActiveInShell' = TRUE
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, switchInFlight, step, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
-                   killedBusyOrSelf, droppedFlags, shellInjected, orphanedExited,
+                   killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
                    hijackedActiveShell, injectedIntoBootingTUI>>
 
 \* --- Catch-up tick recovers a pane that finished exiting after ExitTimeout ---
@@ -318,11 +336,11 @@ CatchUpRecoverExited ==
                  /\ step' = "exited_shell"
        ELSE /\ step' = "exited_shell"
             /\ UNCHANGED hijackedActiveShell
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
-                   killedBusyOrSelf, droppedFlags, shellInjected, orphanedExited,
+                   killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
                    injectedIntoBootingTUI>>
 
 \* --- Step 5: Relaunch agy (waiting for any in-flight `subhop use` switch to settle first) ---
@@ -372,10 +390,10 @@ RelaunchAttempt ==
             /\ droppedFlags' = (droppedFlags \/ (paneHasFlags /\ ~capturedFlags))
             /\ step' = "done"
             /\ UNCHANGED <<orphanedExited, injectedIntoBootingTUI>>
-    /\ UNCHANGED <<paneKind, forceMode, includeSelf, paneHasFlags, capturedFlags,
+    /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
                    activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
                    exitAttempts, pendingRecover, userActiveInShell, dirtyExitFragment,
-                   killedBusyOrSelf, shellInjected, hijackedActiveShell>>
+                   killedBusyOrSelf, restartedIdle, shellInjected, hijackedActiveShell>>
 
 \* Terminal stuttering step (prevents spurious finite-run deadlock in TLC/everystate).
 TerminalStutter ==
@@ -427,5 +445,9 @@ NeverHijackActiveShell ==
 \* 7. Never inject duplicate relaunch text into a slowly booting TUI or trust prompt.
 NeverInjectIntoBootingTUI ==
     ~injectedIntoBootingTUI
+
+\* 8. Never restart an idle (non-working) pane without --include-idle / --all.
+NeverRestartIdleWithoutFlag ==
+    ~restartedIdle
 
 ====

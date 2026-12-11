@@ -14,7 +14,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/atbe/subhop/internal/mux"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -184,8 +183,6 @@ func TestWatchModeKeysAndCacheCadenceOnLinuxPTY(t *testing.T) {
 	}
 
 	fm := newCLIFakeMux()
-	fm.panes = append(fm.panes, mux.Pane{ID: "block:busy-1", Session: "demo", Label: "busy"})
-	fm.screens["block:busy-1"] = "⠋ Generating...\nGemini 3.1 Pro · High   esc to cancel\n"
 	attachFakeMux(h, fm)
 
 	var out syncBuffer
@@ -199,7 +196,7 @@ func TestWatchModeKeysAndCacheCadenceOnLinuxPTY(t *testing.T) {
 	}()
 
 	waitForRawMode(t, slave)
-	waitForOutput(t, &out, "2 agy panes (1 idle, 1 busy)", 2*time.Second)
+	waitForOutput(t, &out, "3 agy panes (1 stalled, 1 idle, 1 busy)", 2*time.Second)
 
 	// Let at least 2 watch ticks fire while cache is fresh -> ZERO live Claude fetches should happen!
 	time.Sleep(220 * time.Millisecond)
@@ -260,7 +257,7 @@ func TestWatchModeKeysAndCacheCadenceOnLinuxPTY(t *testing.T) {
 	}
 
 	rendered := out.String()
-	for _, want := range []string{"subhop watch", "2 agy panes (1 idle, 1 busy)", "Switched agy to best", "Reloaded 1 agy pane"} {
+	for _, want := range []string{"subhop watch", "3 agy panes (1 stalled, 1 idle, 1 busy)", "Switched agy to best", "Reloaded 1 agy pane", "3 agy panes (2 idle, 1 busy)"} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("watch TUI output missing %q:\n%s", want, rendered)
 		}

@@ -132,6 +132,17 @@ OpenAI Codex (v0.174.0)
 		t.Fatalf("expected busy codex pane, got %+v", anBusy)
 	}
 
+	stalledCap := `
+OpenAI Codex (v0.174.0)
+You've hit your usage limit. Please try again later.
+› 
+  gpt-5.4 · 90% context left · ? for shortcuts
+`
+	anStalled := ClassifyCodexPane(Pane{ID: "%2s"}, stalledCap)
+	if anStalled.State != StateStalled || anStalled.ScreenState != StateStalled {
+		t.Fatalf("expected quota-stalled codex pane, got %+v", anStalled)
+	}
+
 	selfAn := ClassifyCodexPane(Pane{ID: "%3", IsSelf: true}, idleCap)
 	if selfAn.State != StateSelf || selfAn.ScreenState != StateIdle {
 		t.Fatalf("expected self codex pane, got %+v", selfAn)
@@ -191,6 +202,7 @@ func (f *codexFakeMux) SendKey(_ context.Context, paneID string, key Key) error 
 
 func TestReloadAllCodexWithUUIDAndLastFallback(t *testing.T) {
 	uuid := "123e4567-e89b-12d3-a456-426614174000"
+	stalledScreen := "OpenAI Codex (v0.174.0)\nYou've hit your usage limit.\n› \n  gpt-5.4 · 95% context left · ? for shortcuts\n"
 	idleScreen := "OpenAI Codex (v0.174.0)\n› \n  gpt-5.4 · 95% context left · ? for shortcuts\n"
 	busyScreen := "OpenAI Codex (v0.174.0)\n⠋ Working (5s • esc to interrupt)\n  gpt-5.4 · 80% context left\n"
 
@@ -199,11 +211,13 @@ func TestReloadAllCodexWithUUIDAndLastFallback(t *testing.T) {
 			{ID: "%1", Session: "dev"},
 			{ID: "%2", Session: "dev"},
 			{ID: "%3", Session: "dev"},
+			{ID: "%4", Session: "dev"},
 		},
 		screens: map[string]string{
-			"%1": idleScreen,
-			"%2": idleScreen,
+			"%1": stalledScreen,
+			"%2": stalledScreen,
 			"%3": busyScreen,
+			"%4": idleScreen,
 		},
 		sentText: make(map[string][]string),
 		sentKeys: make(map[string][]Key),
@@ -216,6 +230,8 @@ func TestReloadAllCodexWithUUIDAndLastFallback(t *testing.T) {
 			fm.screens[paneID] = "Token usage: total=12\nTo continue this session, run:\n  codex resume " + uuid + "\nuser@host$ \n"
 		case text == "/exit" && paneID == "%2":
 			// Clean exit without printed UUID -> triggers resume --last fallback.
+			fm.screens[paneID] = "user@host$ \n"
+		case text == "/exit" && paneID == "%4":
 			fm.screens[paneID] = "user@host$ \n"
 		case strings.Contains(text, "codex ") && strings.Contains(text, " resume "):
 			fm.screens[paneID] = idleScreen
@@ -241,7 +257,7 @@ func TestReloadAllCodexWithUUIDAndLastFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReloadAll codex: %v", err)
 	}
-	if rep.Provider != "codex" || rep.Summary.MatchedPanes != 3 || rep.Summary.Reloaded != 2 || rep.Summary.Skipped != 1 || rep.Summary.Failed != 0 {
+	if rep.Provider != "codex" || rep.Summary.MatchedPanes != 4 || rep.Summary.Reloaded != 2 || rep.Summary.Skipped != 2 || rep.Summary.Failed != 0 {
 		t.Fatalf("unexpected codex reload summary: %+v results=%+v", rep.Summary, rep.Results)
 	}
 	if rep.Results[0].ConversationID != uuid || rep.Results[0].RelaunchCommand != "codex --dangerously-bypass-approvals-and-sandbox --model gpt-5.4 resume "+uuid || !rep.Results[0].PromptSent {
@@ -252,6 +268,23 @@ func TestReloadAllCodexWithUUIDAndLastFallback(t *testing.T) {
 	}
 	if rep.Results[2].Status != StatusSkipped || rep.Results[2].State != StateBusy {
 		t.Fatalf("expected busy pane %%3 skipped, got %+v", rep.Results[2])
+	}
+	if rep.Results[3].Status != StatusSkipped || rep.Results[3].State != StateIdle {
+		t.Fatalf("expected idle pane %%4 skipped by default, got %+v", rep.Results[3])
+	}
+	if len(fm.sentText["%4"]) != 0 {
+		t.Fatalf("expected zero input sent to idle codex pane %%4, got %v", fm.sentText["%4"])
+	}
+
+	// With IncludeIdle=true, idle pane %4 is reloaded cleanly while busy pane %3 remains skipped.
+	opts.IncludeIdle = true
+	opts.PaneIDs = []string{"%4"}
+	repIdle, err := ReloadAll(context.Background(), fm, opts)
+	if err != nil {
+		t.Fatalf("ReloadAll codex include-idle: %v", err)
+	}
+	if repIdle.Summary.Reloaded != 1 {
+		t.Fatalf("expected idle codex pane %%4 reloaded with IncludeIdle=true, got %+v", repIdle)
 	}
 }
 

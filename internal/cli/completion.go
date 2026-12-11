@@ -169,7 +169,7 @@ _subhop_completions() {
   case "${cmd}" in
     use|switch|remove|rm|alias|run|disable|enable|priority)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --dry-run --force --yes --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-idle --include-self --prompt --no-prompt --timeout --follow-active --cross-account-resume --resume --share-history --json" -- "${cur}") )
       else
         local prov="" cand=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
@@ -185,7 +185,7 @@ _subhop_completions() {
       ;;
     best)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --all --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --all --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --include-idle --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
       else
         COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
@@ -208,7 +208,7 @@ _subhop_completions() {
       fi
       ;;
     reload)
-      COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-self --resume-exited --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--provider --mux --session --pane --block --all --force --include-idle --include-self --resume-exited --prompt --no-prompt --dry-run --timeout --json" -- "${cur}") )
       ;;
     status|list|ls)
       COMPREPLY=( $(compgen -W "--provider --no-usage --json" -- "${cur}") )
@@ -360,7 +360,8 @@ _subhop() {
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
         '--dry-run[Preview switch without mutating credentials]' \
-        '--reload[Reload live multiplexer panes after switch]' \
+        '--reload[Reload active multiplexer panes after switch]' \
+        '--include-idle[With --reload, also reload idle panes]' \
         '--json[Output JSON]' \
         '*:account:_subhop_accounts "$words[3]"'
       _subhop_providers
@@ -373,7 +374,8 @@ _subhop() {
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
         '--dry-run[Preview ranked best without switching]' \
-        '--reload[Reload live multiplexer panes after switch]' \
+        '--reload[Reload active multiplexer panes after switch]' \
+        '--include-idle[With --reload, also reload idle panes]' \
         '--json[Output JSON]' \
         '--no-color[Disable ANSI colors]' \
         '1:provider:_subhop_providers'
@@ -425,7 +427,7 @@ _subhop() {
           '--cooldown[Per-provider switch cooldown]:duration:' \
           '--max-per-hour[Max switches per provider per hour]:count:' \
           '--interval[Polling interval for run/install]:duration:' \
-          '--reload[Reload idle/stalled agy/codex panes after switch]' \
+          '--reload[Reload active/quota-stalled agy/codex panes after switch]' \
           '--no-reload[Skip pane reload after switch]' \
           '--dry-run[Preview without switching]' \
           '--daemon[Honor config auto_failover flag]' \
@@ -471,7 +473,7 @@ _subhop() {
       _arguments '--provider[Provider (claude|agy|codex)]:provider:(claude agy codex)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
       ;;
     reload)
-      _arguments '--provider[Provider (agy|codex|claude)]:provider:(agy codex claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Also reload busy panes]' '--force[Also reload busy panes]' '--include-self[Include caller pane]' '--resume-exited[Recover exited agy/codex panes]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
+      _arguments '--provider[Provider (agy|codex|claude)]:provider:(agy codex claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Reload all panes including busy and idle]' '--force[Also interrupt and reload busy panes]' '--include-idle[Also reload idle panes]' '--include-self[Include caller pane]' '--resume-exited[Recover exited agy/codex panes]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
       ;;
     upgrade|update)
       _arguments '--check[Check without modifying binary]' '--version[Install specific tag]:tag:' '--json[Output JSON]'
@@ -544,5 +546,6 @@ complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subco
 complete -c subhop -n "__fish_seen_subcommand_from auto" -n "not __fish_seen_subcommand_from status tick run on off enable disable install uninstall" -a "status tick run on off enable disable install uninstall" -d "Auto-failover subcommand"
 complete -c subhop -n "__fish_seen_subcommand_from watch" -l auto -d "Auto-failover when active account hits limit"
 complete -c subhop -n "__fish_seen_subcommand_from watch use switch" -l layout -xa "matrix table split cards classic" -d "Interactive TUI layout"
+complete -c subhop -n "__fish_seen_subcommand_from reload use switch best" -l include-idle -d "Also reload idle panes not currently working"
 complete -c subhop -n "__fish_seen_subcommand_from statusline best auto use switch watch doctor disable enable priority run" -l provider -xa "(subhop __complete providers 2>/dev/null)" -d "Target provider"
 `

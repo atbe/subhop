@@ -67,7 +67,8 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	var paneFlags stringSliceFlag
 	fs.Var(&paneFlags, "pane", "restrict --reload to specific pane/block ID (repeatable)")
 	fs.Var(&paneFlags, "block", "alias for --pane when using --reload (repeatable)")
-	allFlag := fs.Bool("all", false, "switch every multi-account provider to its best healthy account (or with provider + --reload, also reload busy panes)")
+	allFlag := fs.Bool("all", false, "switch every multi-account provider to its best healthy account (or with provider + --reload, also reload busy and idle panes)")
+	includeIdle := fs.Bool("include-idle", false, "with --reload, also reload idle panes that are not currently working")
 	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy/codex")
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after --reload resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending continuation prompt after --reload resume")
@@ -142,6 +143,7 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 			Session:     *sessionFlag,
 			PaneIDs:     paneFlags,
 			Force:       *force || reloadBusyAll,
+			IncludeIdle: *includeIdle || reloadBusyAll,
 			IncludeSelf: *includeSelf,
 			Prompt:      *promptFlag,
 			NoPrompt:    *noPrompt,
@@ -492,7 +494,7 @@ func (a *App) switchBestCandidate(
 
 	printedSwitch := false
 	// Mirror `subhop use`: on interactive TTY switches for agy/codex without explicit --reload
-	// or auto_reload, probe live idle/stalled panes and offer inline [Y/n] reload.
+	// or auto_reload, probe live quota-stalled panes and offer inline [Y/n] reload.
 	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex") && (swRes.Switched || opts.SwitchOpts.Force) &&
 		!g.JSON && !g.Quiet && a.IsTTY() {
 		if n := a.probeReloadablePanes(ctx, res.Provider); n > 0 {
@@ -501,7 +503,7 @@ func (a *App) switchBestCandidate(
 				_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
 			}
 			printedSwitch = true
-			prompt := fmt.Sprintf("Reload %d idle/stalled %s session(s) now?", n, res.Provider)
+			prompt := fmt.Sprintf("Reload %d quota-stalled %s session(s) now?", n, res.Provider)
 			ok, cerr := ConfirmDefaultYes(a.Stdin, a.Stdout, prompt, true)
 			if cerr == nil && ok {
 				reloadReq = &reloadRequest{

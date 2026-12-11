@@ -23,6 +23,13 @@ const (
 ──────────────────────────────
 ? for shortcuts    Gemini 2.5 Pro · high`
 
+	screenStalledAgy = `Antigravity CLI v1.5.26
+⚠ You have exhausted your capacity on this model. Your quota will reset after 1h58m30s.
+──────────────────────────────
+>
+──────────────────────────────
+? for shortcuts    Gemini 2.5 Pro · high`
+
 	screenBusyWithQuotaText = `Antigravity CLI v1.5.26
 The user asked why they saw a rate limit and usage limit earlier.
 ⠋ Checking usage limit and rate limit configuration...
@@ -32,6 +39,7 @@ The user asked why they saw a rate limit and usage limit earlier.
 esc to cancel    Gemini 2.5 Pro · high`
 
 	screenUnsentDraft = `Antigravity CLI v1.5.26
+⚠ You have exhausted your capacity on this model.
 ──────────────────────────────
 > refactor auth middleware before deploying
 ──────────────────────────────
@@ -86,6 +94,7 @@ func writeRexChaosHarness(t *testing.T, stateDir string) string {
 		"blocks": []rexBlock{
 			{BlockID: "block:busy-quota", Label: "busy-quota", CreatorName: "terminal", Flavor: "terminal", WindowID: "w1"},
 			{BlockID: "block:self-pane", Label: "self", CreatorName: "terminal", Flavor: "terminal", WindowID: "w1"},
+			{BlockID: "block:idle-pane", Label: "idle", CreatorName: "terminal", Flavor: "terminal", WindowID: "w1"},
 			{BlockID: "block:draft-pane", Label: "draft", CreatorName: "terminal", Flavor: "terminal", WindowID: "w1"},
 			{BlockID: "block:narrow-wrap", Label: "narrow-wrap", CreatorName: "terminal", Flavor: "terminal", WindowID: "w1"},
 			{BlockID: "block:empty-exit", Label: "empty-exit", CreatorName: "terminal", Flavor: "terminal", WindowID: "w1"},
@@ -119,13 +128,14 @@ func writeRexChaosHarness(t *testing.T, stateDir string) string {
 	}
 
 	writePane("block:busy-quota", screenBusyWithQuotaText, screenShellCleanUUID)
-	writePane("block:self-pane", screenIdleAgy, screenShellCleanUUID)
+	writePane("block:self-pane", screenStalledAgy, screenShellCleanUUID)
+	writePane("block:idle-pane", screenIdleAgy, screenShellCleanUUID)
 	writePane("block:draft-pane", screenUnsentDraft, screenShellCleanUUID)
-	writePane("block:narrow-wrap", screenIdleAgy, screenShellNarrowWrappedUUID)
-	writePane("block:empty-exit", screenIdleAgy, screenShellEmptySession)
-	writePane("block:injected-uuid", screenIdleAgy, screenShellInjectedUUID)
+	writePane("block:narrow-wrap", screenStalledAgy, screenShellNarrowWrappedUUID)
+	writePane("block:empty-exit", screenStalledAgy, screenShellEmptySession)
+	writePane("block:injected-uuid", screenStalledAgy, screenShellInjectedUUID)
 	writePane("block:quota-modal", screenQuotaStalledModal, screenShellCleanUUID)
-	writePane("block:retry-relaunch", screenIdleAgy, screenShellCleanUUID)
+	writePane("block:retry-relaunch", screenStalledAgy, screenShellCleanUUID)
 
 	// Mark retry-relaunch pane to fail its first relaunch SendText once.
 	if err := os.WriteFile(filepath.Join(stateDir, "block_retry-relaunch", "fail_relaunch_once"), []byte("1"), 0o600); err != nil {
@@ -319,6 +329,14 @@ func TestChaosReloadHandoffRexFaultMatrix(t *testing.T) {
 		t.Fatalf("self pane received unexpected input: %q", logText)
 	}
 
+	// 2b. idle-pane must be StateIdle and skipped without sending /exit (NeverRestartIdleWithoutFlag).
+	if r := byID["block:idle-pane"]; r.State != mux.StateIdle || r.Status != mux.StatusSkipped {
+		t.Fatalf("NeverRestartIdleWithoutFlag violated for idle pane: %+v", r)
+	}
+	if logText := readLog("block:idle-pane"); logText != "" {
+		t.Fatalf("idle pane received unexpected input: %q", logText)
+	}
+
 	// 3. unsent draft must be skipped without sending /exit.
 	if r := byID["block:draft-pane"]; r.Status != mux.StatusSkipped || !strings.Contains(r.Reason, "unsent draft") {
 		t.Fatalf("unsent draft pane was not preserved: %+v", r)
@@ -390,10 +408,11 @@ func writeTmuxChaosHarness(t *testing.T, stateDir string) string {
 	t.Helper()
 
 	panesList := strings.Join([]string{
-		strings.Join([]string{"dev", "0", "0", "%1", "agy", "/tmp/ws", "0", "/dev/pts/1", "0", "agy-idle"}, "\x1f"),
+		strings.Join([]string{"dev", "0", "0", "%1", "agy", "/tmp/ws", "0", "/dev/pts/1", "0", "agy-stalled"}, "\x1f"),
 		strings.Join([]string{"dev", "0", "1", "%2", "agy", "/tmp/ws", "0", "/dev/pts/2", "1", "agy-copymode"}, "\x1f"),
 		strings.Join([]string{"dev", "0", "2", "%3", "agy", "/tmp/ws", "0", "/dev/pts/3", "0", "agy-self"}, "\x1f"),
 		strings.Join([]string{"dev", "0", "3", "%4", "agy", "/tmp/ws", "0", "/dev/pts/4", "0", "agy-busy"}, "\x1f"),
+		strings.Join([]string{"dev", "0", "4", "%5", "agy", "/tmp/ws", "0", "/dev/pts/5", "0", "agy-idle"}, "\x1f"),
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(stateDir, "panes.txt"), []byte(panesList), 0o600); err != nil {
 		t.Fatalf("write panes.txt: %v", err)
@@ -414,10 +433,11 @@ func writeTmuxChaosHarness(t *testing.T, stateDir string) string {
 			t.Fatalf("write resumed_screen %s: %v", id, err)
 		}
 	}
-	writePane("%1", screenIdleAgy, screenShellCleanUUID)
-	writePane("%2", screenIdleAgy, screenShellCleanUUID)
-	writePane("%3", screenIdleAgy, screenShellCleanUUID)
+	writePane("%1", screenStalledAgy, screenShellCleanUUID)
+	writePane("%2", screenStalledAgy, screenShellCleanUUID)
+	writePane("%3", screenStalledAgy, screenShellCleanUUID)
 	writePane("%4", screenBusyWithQuotaText, screenShellCleanUUID)
+	writePane("%5", screenIdleAgy, screenShellCleanUUID)
 
 	binPath := filepath.Join(stateDir, "tmux")
 	script := `#!/bin/sh
@@ -615,6 +635,9 @@ func TestChaosReloadHandoffTmuxAndSubhopLockCoordination(t *testing.T) {
 	if r := byID["%4"]; r.State != mux.StateBusy || r.Status != mux.StatusSkipped {
 		t.Fatalf("tmux %%4 busy_quota_text pane must be skipped, got %+v", r)
 	}
+	if r := byID["%5"]; r.State != mux.StateIdle || r.Status != mux.StatusSkipped {
+		t.Fatalf("tmux %%5 idle pane must be skipped by default, got %+v", r)
+	}
 
 	mu.Lock()
 	relAt := lockReleasedAt
@@ -667,7 +690,7 @@ func TestChaosReloadHandoffReliabilityMatrix(t *testing.T) {
 		if err := os.MkdirAll(pdir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(pdir, "screen"), []byte(screenIdleAgy), 0o600)
+		_ = os.WriteFile(filepath.Join(pdir, "screen"), []byte(screenStalledAgy), 0o600)
 		_ = os.WriteFile(filepath.Join(pdir, "exit_screen"), []byte(exitScreen), 0o600)
 		_ = os.WriteFile(filepath.Join(pdir, "resumed_screen"), []byte(screenIdleAgy), 0o600)
 		_ = os.WriteFile(filepath.Join(pdir, "partial_screen"), []byte(partialItScreen), 0o600)

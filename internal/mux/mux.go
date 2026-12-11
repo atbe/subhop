@@ -38,10 +38,11 @@ const (
 type PaneState string
 
 const (
-	StateIdle  PaneState = "idle"
-	StateBusy  PaneState = "busy"
-	StateSelf  PaneState = "self"
-	StateOther PaneState = "other"
+	StateIdle    PaneState = "idle"
+	StateStalled PaneState = "stalled"
+	StateBusy    PaneState = "busy"
+	StateSelf    PaneState = "self"
+	StateOther   PaneState = "other"
 )
 
 // ReloadStatus describes the outcome for a single inspected pane.
@@ -93,7 +94,7 @@ type PaneShellChecker interface {
 // PaneAnalysis is the classified screen state of a Pane.
 type PaneAnalysis struct {
 	State       PaneState
-	ScreenState PaneState // underlying idle/busy/other state independent of IsSelf
+	ScreenState PaneState // underlying idle/stalled/busy/other state independent of IsSelf
 	ModalOpen   bool      // true if an esc-dismissible modal or toast is visible
 	Reason      string
 }
@@ -121,6 +122,7 @@ type ReloadOptions struct {
 	Session       string
 	PaneIDs       []string
 	Force         bool
+	IncludeIdle   bool
 	IncludeSelf   bool
 	ResumeExited  bool
 	RecoverOnly   bool
@@ -388,7 +390,7 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 
 	switch {
 	case quotaStalledReloadable:
-		screenState = StateIdle
+		screenState = StateStalled
 		reason = "agy quota-stalled (reloadable)"
 		if hasCancel || hasModalClose || hasToastDismiss || containsAnyFold(last2, "navigate", "esc") {
 			modalOpen = true
@@ -571,22 +573,37 @@ func isQuotaStalled(lines []string) bool {
 		lines,
 		"quota exceeded",
 		"quota exhausted",
-		"quota limit",
-		"model quota",
-		"usage limit",
-		"rate limit",
+		"quota limit reached",
+		"quota limit exceeded",
+		"hit your quota",
+		"model quota exceeded",
+		"model quota exhausted",
+		"usage limit reached",
+		"usage limit exceeded",
+		"hit your usage limit",
+		"reached your usage limit",
+		"exceeded your usage limit",
+		"rate limit exceeded",
+		"rate limit reached",
+		"rate limited",
+		"hit your rate limit",
 		"resource_exhausted",
 		"model_capacity_exhausted",
 		"exhausted your capacity",
 		"capacity exhausted",
-		"reached your",
+		"reached your limit",
+		"reached your quota",
+		"reached your weekly",
+		"reached your 5-hour",
 		"hit your limit",
 		"limit reached",
+		"limit exceeded",
 		"out of quota",
 		"no quota remaining",
-		"weekly limit",
-		"5-hour limit",
-		"credit limit",
+		"weekly limit reached",
+		"5-hour limit reached",
+		"credit limit reached",
+		"credit limit exceeded",
 	)
 }
 
@@ -842,6 +859,11 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	if analysis.State == StateSelf && !opts.IncludeSelf {
 		res.Status = StatusSkipped
 		res.Reason = "self pane (pass --include-self to include)"
+		return res
+	}
+	if analysis.ScreenState == StateIdle && !opts.IncludeIdle {
+		res.Status = StatusSkipped
+		res.Reason = opts.Provider + " pane is idle (not currently working; pass --include-idle or --all to reload)"
 		return res
 	}
 	if analysis.ScreenState == StateBusy && !opts.Force {
@@ -1126,7 +1148,7 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 			return "", PaneAnalysis{}, fmt.Errorf("capture pane after interrupt: %w", err)
 		}
 		an := classifyPaneForProvider(opts.Provider, pane, capText)
-		if an.ScreenState == StateIdle {
+		if an.ScreenState == StateIdle || an.ScreenState == StateStalled {
 			return capText, an, nil
 		}
 		if !sentCtrlC && time.Now().After(deadline.Add(-waitLimit/2)) {
@@ -1744,7 +1766,7 @@ func relaunchAndWaitForPrompt(ctx context.Context, m Multiplexer, pane Pane, rel
 			return PaneAnalysis{}, fmt.Errorf("capture pane while waiting for %s resume: %w", opts.Provider, err)
 		}
 		an := classifyPaneForProvider(opts.Provider, pane, capText)
-		if an.ScreenState == StateIdle {
+		if an.ScreenState == StateIdle || an.ScreenState == StateStalled {
 			return an, nil
 		}
 		if an.ScreenState == StateOther && !retriedSwallow && time.Since(sentAt) >= swallowCheckAfter && time.Now().Before(overallDeadline) {
