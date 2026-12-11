@@ -4,6 +4,10 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.8.2
+
+- Updated the default `subhop reload` / auto-failover continuation prompt (`internal/mux/mux.go`, `docs/cli.md`) to let resumed sessions know quota limits have likely recovered: `"this session was restarted, please continue where you left off, and if you hit quota limits those have likely gone back up now"`.
+
 ## v0.8.1
 
 - Remember interactive TUI view preferences across sessions (`internal/config/settings.go`, `internal/cli/app.go`, `internal/cli/tui.go`, `internal/cli/commands_account.go`, `internal/cli/commands_watch.go`):

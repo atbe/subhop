@@ -224,7 +224,7 @@ Flags:
 - `--pane <id>` / `--block <id>`: target specific pane/block IDs (repeatable)
 - `--all` / `--force`: also interrupt and reload busy panes
 - `--include-self`: include caller's own block/pane if running the target CLI
-- `--prompt <text>`: continuation prompt (default `"this session was restarted, please continue where you left off"`)
+- `--prompt <text>`: continuation prompt (default `"this session was restarted, please continue where you left off, and if you hit quota limits those have likely gone back up now"`)
 - `--no-prompt`: skip sending a continuation prompt after resume
 - `--dry-run`: discover, classify, and preview relaunch commands without sending input
 - `--timeout <duration>`: per-pane timeout override (e.g. `30s`)
