@@ -890,6 +890,7 @@ func configKeyList() []string {
 		"tui_sort",
 		"storage_mode",
 		"agy_desktop_sync",
+		"claude_auto_approve_moves",
 		"warn_pct",
 		"usage_freshness_sec",
 		"encrypt_snapshots",
@@ -933,6 +934,8 @@ func canonicalConfigKey(raw string) (string, error) {
 		return "storage_mode", nil
 	case "agy_desktop_sync":
 		return "agy_desktop_sync", nil
+	case "claude_auto_approve_moves":
+		return "claude_auto_approve_moves", nil
 	case "warn_pct":
 		return "warn_pct", nil
 	case "usage_freshness_sec":
@@ -996,6 +999,8 @@ func getConfigValue(s config.Settings, key string) (any, string) {
 		return s.AgyStorageMode, s.AgyStorageMode
 	case "agy_desktop_sync":
 		return s.AgyDesktopSync, strconv.FormatBool(s.AgyDesktopSync)
+	case "claude_auto_approve_moves":
+		return s.ClaudeAutoApproveMoves, strconv.FormatBool(s.ClaudeAutoApproveMoves)
 	case "warn_pct":
 		return s.WarnPct, strconv.Itoa(s.WarnPct)
 	case "usage_freshness_sec":
@@ -1125,6 +1130,12 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 			return err
 		}
 		s.AgyDesktopSync = b
+	case "claude_auto_approve_moves":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.ClaudeAutoApproveMoves = b
 	case "warn_pct":
 		n, err := strconv.Atoi(val)
 		if err != nil || n < 0 || n > 100 {
@@ -1398,6 +1409,7 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	_, _ = fmt.Fprintf(a.Stdout, "Encrypt vault:    %v\n", settings.EncryptSnapshots)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy storage mode: %s\n", settings.AgyStorageMode)
 	_, _ = fmt.Fprintf(a.Stdout, "Agy desktop sync: %v\n", settings.AgyDesktopSync)
+	_, _ = fmt.Fprintf(a.Stdout, "Claude moves:     %v\n", settings.ClaudeAutoApproveMoves)
 	_, _ = fmt.Fprintf(a.Stdout, "Auto reload:      %v\n", settings.AutoReload)
 	_, _ = fmt.Fprintf(a.Stdout, "Auto failover:    %v (trigger<=%d%%, min>=%d%%, cooldown=%ds, reload=%v)\n",
 		settings.AutoFailover, settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoCooldownSec, settings.AutoFailoverReload)

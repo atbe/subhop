@@ -32,6 +32,7 @@ func TestSettingsRoundTripAndDefaults(t *testing.T) {
 	t.Setenv("SUBHOP_NO_UPDATE_CHECK", "")
 	t.Setenv("DO_NOT_TRACK", "")
 	t.Setenv("SUBHOP_AGY_STORAGE", "")
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
 
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "sub", "config.json")
@@ -41,7 +42,7 @@ func TestSettingsRoundTripAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings missing: %v", err)
 	}
-	if !s.EncryptSnapshots || s.RotateThreshold != 10 || s.MinBackupQuota != 25 || s.BackupRetention != 5 {
+	if !s.EncryptSnapshots || !s.ClaudeAutoApproveMoves || s.RotateThreshold != 10 || s.MinBackupQuota != 25 || s.BackupRetention != 5 {
 		t.Fatalf("unexpected defaults: %+v", s)
 	}
 
@@ -159,5 +160,80 @@ func TestExpandTildeAndDefaultDataDir(t *testing.T) {
 	}
 	if _, err := LoadSettings(badFile); err == nil {
 		t.Fatal("expected parse error for corrupted settings")
+	}
+}
+
+func TestClaudeAutoApproveMovesDefaultsLegacyAndEnvOverrides(t *testing.T) {
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	// 1. DefaultSettings enables ClaudeAutoApproveMoves.
+	def := DefaultSettings()
+	if !def.ClaudeAutoApproveMoves {
+		t.Fatal("expected DefaultSettings().ClaudeAutoApproveMoves to be true")
+	}
+
+	// 2. Older config.json without claude_auto_approve_moves inherits true.
+	legacyJSON := `{"schema_version":1,"encrypt_snapshots":true,"share_history_on_run":true}`
+	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedLegacy, err := LoadSettings(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadSettings legacy: %v", err)
+	}
+	if !loadedLegacy.ClaudeAutoApproveMoves {
+		t.Fatal("expected legacy config.json without claude_auto_approve_moves to default to true")
+	}
+
+	// 3. Explicit false persists across SaveSettings / LoadSettingsStored.
+	loadedLegacy.ClaudeAutoApproveMoves = false
+	if err := SaveSettings(cfgPath, loadedLegacy); err != nil {
+		t.Fatalf("SaveSettings false: %v", err)
+	}
+	loadedFalse, err := LoadSettingsStored(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadSettingsStored false: %v", err)
+	}
+	if loadedFalse.ClaudeAutoApproveMoves {
+		t.Fatal("expected explicit false to persist in config.json")
+	}
+
+	// 4. Env overrides work in both directions without altering stored file.
+	for _, truthy := range []string{"1", "true", "yes", "on", "TRUE"} {
+		t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", truthy)
+		s, err := LoadSettings(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadSettings env=%q: %v", truthy, err)
+		}
+		if !s.ClaudeAutoApproveMoves {
+			t.Fatalf("expected SUBHOP_CLAUDE_AUTO_APPROVE_MOVES=%q to override false -> true", truthy)
+		}
+	}
+
+	loadedFalse.ClaudeAutoApproveMoves = true
+	if err := SaveSettings(cfgPath, loadedFalse); err != nil {
+		t.Fatalf("SaveSettings true: %v", err)
+	}
+	for _, falsy := range []string{"0", "false", "no", "off", "FALSE"} {
+		t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", falsy)
+		s, err := LoadSettings(cfgPath)
+		if err != nil {
+			t.Fatalf("LoadSettings env=%q: %v", falsy, err)
+		}
+		if s.ClaudeAutoApproveMoves {
+			t.Fatalf("expected SUBHOP_CLAUDE_AUTO_APPROVE_MOVES=%q to override true -> false", falsy)
+		}
+	}
+
+	// Invalid env value leaves stored setting untouched.
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "maybe")
+	sInvalid, err := LoadSettings(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadSettings invalid env: %v", err)
+	}
+	if !sInvalid.ClaudeAutoApproveMoves {
+		t.Fatal("invalid SUBHOP_CLAUDE_AUTO_APPROVE_MOVES must leave stored true untouched")
 	}
 }

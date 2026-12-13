@@ -291,6 +291,12 @@ func mergeApprovedAccountMovesPayload(existingDoc []byte, extraIdentities []acco
 	return append(encoded, '\n'), true, nil
 }
 
+// autoApproveMovesEnabled reports whether automatic ~/.claude.json
+// approvedAccountMoves population is enabled for this provider.
+func (p *Provider) autoApproveMovesEnabled() bool {
+	return p != nil && p.settings.ClaudeAutoApproveMoves
+}
+
 // SyncLocalConfig implements provider.AccountSyncProvider by ensuring
 // ~/.claude.json approvedAccountMoves includes all directed pairs across saved
 // Claude accounts and existing ~/.claude.json identities.
@@ -300,9 +306,12 @@ func (p *Provider) SyncLocalConfig(ctx context.Context) error {
 
 // SyncApprovedAccountMoves updates ~/.claude.json approvedAccountMoves so every
 // ordered pair of distinct saved Claude accounts and existing ~/.claude.json
-// identities is approved. It is a no-op (zero disk writes) when all pairs are
-// already present and true.
+// identities is approved. It is a no-op (zero disk writes) when disabled via
+// settings or when all pairs are already present and true.
 func (p *Provider) SyncApprovedAccountMoves(ctx context.Context) error {
+	if !p.autoApproveMovesEnabled() {
+		return nil
+	}
 	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
 	if err != nil {
 		return fmt.Errorf("acquire tool lock: %w", err)
@@ -317,6 +326,9 @@ func (p *Provider) SyncApprovedAccountMoves(ctx context.Context) error {
 }
 
 func (p *Provider) syncApprovedAccountMovesWithToolLock(ctx context.Context, accounts []store.AccountRecord) error {
+	if !p.autoApproveMovesEnabled() {
+		return nil
+	}
 	cp := p.claudePaths()
 	cfgLock, err := lock.AcquireProperLock(
 		ctx,
@@ -340,6 +352,9 @@ func (p *Provider) syncApprovedAccountMovesLocked(
 	live *LiveCredentials,
 	extraSnaps ...*Snapshot,
 ) error {
+	if !p.autoApproveMovesEnabled() {
+		return nil
+	}
 	existingCfg, _, err := readFileIfPresent(cp.GlobalConfig)
 	if err != nil {
 		return fmt.Errorf("read live global config: %w", err)

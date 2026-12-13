@@ -216,3 +216,144 @@ func TestCLIImportRebuildAndUseSyncClaudeApprovedAccountMoves(t *testing.T) {
 		t.Fatalf("expected 6 approvedAccountMoves after `subhop backup restore`, got %v", restoredMoves)
 	}
 }
+
+func TestCLIConfigToggleAndEnvOverrideForClaudeAutoApproveMoves(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
+
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dataDir := filepath.Join(root, "subhop")
+	app := newClaudeCLIApp(t, home, dataDir)
+
+	var out, errBuf strings.Builder
+	app.Stdout = &out
+	app.Stderr = &errBuf
+
+	// 1. Default value via `subhop config get claude_auto_approve_moves` is true.
+	if rc := Run(ctx, app, []string{"config", "get", "claude_auto_approve_moves"}); rc != 0 {
+		t.Fatalf("config get default rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if got := strings.TrimSpace(out.String()); got != "true" {
+		t.Fatalf("default claude_auto_approve_moves = %q, want true", got)
+	}
+
+	// 2. Disable via `subhop config set claude_auto_approve_moves false`.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "set", "claude_auto_approve_moves", "false"}); rc != 0 {
+		t.Fatalf("config set false rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+
+	// Verify persisted value and summary display.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "get", "claude_auto_approve_moves"}); rc != 0 {
+		t.Fatalf("config get false rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if got := strings.TrimSpace(out.String()); got != "false" {
+		t.Fatalf("after set false, claude_auto_approve_moves = %q, want false", got)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config"}); rc != 0 {
+		t.Fatalf("config summary rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Claude moves:     false") {
+		t.Fatalf("expected Claude moves: false in config summary, got:\n%s", out.String())
+	}
+
+	// 3. Env override enables without mutating stored false; and disables when stored is true.
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "true")
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "get", "claude_auto_approve_moves"}); rc != 0 {
+		t.Fatalf("config get env=true rc=%d", rc)
+	}
+	if got := strings.TrimSpace(out.String()); got != "true" {
+		t.Fatalf("env=true override = %q, want true", got)
+	}
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
+
+	// Re-enable via CLI and verify env=0 disables.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "set", "claude_auto_approve_moves", "true"}); rc != 0 {
+		t.Fatalf("config set true rc=%d err=%s", rc, errBuf.String())
+	}
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "0")
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "get", "claude_auto_approve_moves"}); rc != 0 {
+		t.Fatalf("config get env=0 rc=%d", rc)
+	}
+	if got := strings.TrimSpace(out.String()); got != "false" {
+		t.Fatalf("env=0 override = %q, want false", got)
+	}
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
+
+	// 4. Verify invalid boolean value is rejected cleanly.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "set", "claude_auto_approve_moves", "not-a-bool"}); rc == 0 {
+		t.Fatal("expected non-zero exit code for invalid boolean value")
+	}
+
+	// 5. Verify shell completions include claude_auto_approve_moves.
+	for _, shell := range []string{"bash", "zsh", "fish"} {
+		out.Reset()
+		errBuf.Reset()
+		if rc := Run(ctx, app, []string{"completion", shell}); rc != 0 {
+			t.Fatalf("completion %s rc=%d err=%s", shell, rc, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "claude_auto_approve_moves") {
+			t.Fatalf("completion %s missing claude_auto_approve_moves", shell)
+		}
+	}
+
+	// 6. Verify a fresh CLI app loading config.json with claude_auto_approve_moves=false
+	//    does not populate approvedAccountMoves during add or use.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"config", "set", "claude_auto_approve_moves", "false"}); rc != 0 {
+		t.Fatalf("config set false rc=%d", rc)
+	}
+	loadedSettings, err := config.LoadSettings(app.Paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	disabledApp := &App{
+		Paths:    app.Paths,
+		Settings: loadedSettings,
+		Vault:    app.Vault,
+		Registry: provider.NewRegistry(claude.New(app.Paths, app.Vault, loadedSettings)),
+		IsTTY:    func() bool { return false },
+		Stdout:   &out,
+		Stderr:   &errBuf,
+	}
+	seedClaudeLiveFiles(t, home, "uuid-d1", "org-d1", "d1@example.com", "sk-ant-oat01-D1", "sk-ant-ort01-D1")
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, disabledApp, []string{"add", "--provider", "claude", "--alias", "d1"}); rc != 0 {
+		t.Fatalf("add d1 rc=%d err=%s", rc, errBuf.String())
+	}
+	seedClaudeLiveFiles(t, home, "uuid-d2", "org-d2", "d2@example.com", "sk-ant-oat01-D2", "sk-ant-ort01-D2")
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, disabledApp, []string{"add", "--provider", "claude", "--alias", "d2"}); rc != 0 {
+		t.Fatalf("add d2 rc=%d err=%s", rc, errBuf.String())
+	}
+	if moves := readCLIApprovedMoves(t, home); moves != nil {
+		t.Fatalf("expected no approvedAccountMoves on add when disabled, got %v", moves)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, disabledApp, []string{"use", "claude", "d1"}); rc != 0 {
+		t.Fatalf("use d1 rc=%d err=%s", rc, errBuf.String())
+	}
+	if moves := readCLIApprovedMoves(t, home); moves != nil {
+		t.Fatalf("expected no approvedAccountMoves on use when disabled, got %v", moves)
+	}
+}
