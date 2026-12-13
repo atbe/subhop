@@ -952,3 +952,262 @@ func TestAutoTickHealthyStalledCatchUpOncePerAccount(t *testing.T) {
 		t.Fatalf("idle pane must never receive input during healthy-tick catch-up, sent:\n%s", sentLog)
 	}
 }
+
+type midReloadClobberMux struct {
+	*cliFakeMux
+	onExitSent func()
+	onRelaunch func()
+}
+
+func (m *midReloadClobberMux) SendText(ctx context.Context, paneID, text string) error {
+	if text == "/exit" && m.onExitSent != nil {
+		m.onExitSent()
+	}
+	if strings.HasPrefix(text, "agy ") && m.onRelaunch != nil {
+		m.onRelaunch()
+	}
+	return m.cliFakeMux.SendText(ctx, paneID, text)
+}
+
+func TestAutoTickHealsStaleTokenClobberDuringCooldownAndBeforeRelaunch(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	reg.UpsertAccount(store.AccountRecord{ID: "agy-3", Provider: "agy", Alias: "manual", Email: "manual@example.com"})
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	p50 := 50.0
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 50}},
+		BindingRemPct: &p50, LimitingGroup: "Gemini 5h",
+	}
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+
+	base := newCLIFakeMux()
+	base.panes = []mux.Pane{
+		{ID: "block:stalled-1", Session: "s1", Window: "0", Label: "stalled-1"},
+	}
+	base.screens = map[string]string{
+		"block:stalled-1": testAgyIdle,
+	}
+	var liveAtRelaunch string
+	clobberOnce := false
+	cm := &midReloadClobberMux{
+		cliFakeMux: base,
+		onExitSent: func() {
+			// Simulate a stale running agy-1 process clobbering antigravity-oauth-token
+			// RIGHT AFTER /exit and BEFORE relaunch!
+			if !clobberOnce {
+				clobberOnce = true
+				h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-1", Email: "one@example.com"}
+			}
+		},
+		onRelaunch: func() {
+			liveAtRelaunch = h.agy.live.MatchedID
+		},
+	}
+	h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) {
+		return cm, nil
+	}
+	h.app.ReloadDefaults = mux.ReloadOptions{
+		ExitTimeout:   200 * time.Millisecond,
+		ResumeTimeout: 200 * time.Millisecond,
+		PollInterval:  5 * time.Millisecond,
+		SettleDelay:   5 * time.Millisecond,
+		SendDelay:     5 * time.Millisecond,
+	}
+
+	// Tick 1: switch agy-1 (0%) -> agy-2 (60%). Cooldown is now active (5m) and SwitchesInWindow == 1.
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if h.agy.live.MatchedID != "agy-2" {
+		t.Fatalf("expected active agy-2 after tick 1, got %+v", h.agy.live)
+	}
+
+	// Simulate stale background agy-1 process refreshing its token during cooldown, clobbering
+	// live back to agy-1 (0%) while vault registry still has agy-2 (60%) active, and block:stalled-1
+	// hitting a quota stall.
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-1", Email: "one@example.com"}
+	base.mu.Lock()
+	base.screens["block:stalled-1"] = testAgyStalled
+	base.mu.Unlock()
+
+	// Tick 2 (1m later, still inside 5m cooldown):
+	// 1. Self-heals live agy-1 -> agy-2 without consuming cooldown or switch rate cap.
+	// 2. Runs healthy-tick stalled catch-up on the SAME tick.
+	// 3. Even when a stale process clobbers live back to agy-1 mid-reload, BeforeRelaunch
+	//    re-asserts agy-2 BEFORE sending the relaunch command!
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep2 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep2); err != nil {
+		t.Fatalf("decode tick 2 json: %v\n%s", err, out)
+	}
+	if rep2.DriftHealedCount != 1 || !rep2.Providers[0].DriftHealed {
+		t.Fatalf("expected stale token drift healed on tick 2, got %+v", rep2)
+	}
+	if rep2.SwitchedCount != 0 || rep2.Providers[0].Decision.SwitchesInWindow != 1 {
+		t.Fatalf("drift heal must not consume failover switch count or rate cap, got %+v", rep2)
+	}
+	if rep2.CatchUpReloaded != 1 {
+		t.Fatalf("expected stalled pane catch-up reload on same tick after drift heal, got %+v", rep2)
+	}
+	if liveAtRelaunch != "agy-2" {
+		t.Fatalf("expected BeforeRelaunch to re-assert agy-2 after mid-reload clobber, saw %q at relaunch", liveAtRelaunch)
+	}
+
+	// Tick 3: operator manually logs into healthy agy-3 (50%) without updating vault registry.
+	// Auto tick must NOT overwrite the healthy manual login back to agy-2.
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-3", Email: "manual@example.com"}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 3 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep3 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep3); err != nil {
+		t.Fatalf("decode tick 3 json: %v\n%s", err, out)
+	}
+	if rep3.DriftHealedCount != 0 || h.agy.live.MatchedID != "agy-3" {
+		t.Fatalf("healthy manual login must not be overwritten, rep=%+v live=%+v", rep3, h.agy.live)
+	}
+
+	// Tick 4: File-only keyring drift (live matches vault agy-2 in keyring, file drifted) heals during cooldown.
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-2", Email: "two@example.com", KeyringFileDrift: true}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 4 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep4 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep4); err != nil {
+		t.Fatalf("decode tick 4 json: %v\n%s", err, out)
+	}
+	if rep4.DriftHealedCount != 1 || !rep4.Providers[0].DriftHealed || h.agy.live.KeyringFileDrift {
+		t.Fatalf("expected file-only keyring drift healed on tick 4, rep=%+v live=%+v", rep4, h.agy.live)
+	}
+
+	// Tick 5: Concurrent `subhop use` changing vault registry between InspectLive and Switch
+	// causes CAS guard to abort cleanly (Switched=false, DriftHealed=false) without overwriting agy-3.
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-1", Email: "one@example.com"}
+	casMutated := false
+	h.agy.beforeSwitch = func() {
+		if casMutated {
+			return
+		}
+		casMutated = true
+		r, rerr := h.app.Vault.LoadRegistry()
+		if rerr == nil {
+			r.SetActive("agy", "agy-3")
+			_ = h.app.Vault.SaveRegistry(r)
+		}
+		h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-3", Email: "manual@example.com"}
+	}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	h.agy.beforeSwitch = nil
+	if code != 0 {
+		t.Fatalf("tick 5 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep5 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep5); err != nil {
+		t.Fatalf("decode tick 5 json: %v\n%s", err, out)
+	}
+	if rep5.DriftHealedCount != 0 || rep5.Providers[0].DriftHealed || h.agy.live.MatchedID != "agy-3" {
+		t.Fatalf("expected CAS abort on concurrent subhop use, rep=%+v live=%+v", rep5, h.agy.live)
+	}
+
+	// Tick 6: Mid-reload healthy manual login (agy-3) during catch-up onto agy-2 is NEVER overwritten
+	// by BeforeRelaunch (only exhausted/stale sources are healed).
+	reg6, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry tick 6: %v", err)
+	}
+	reg6.SetActive("agy", "agy-2")
+	if err := h.app.Vault.SaveRegistry(reg6); err != nil {
+		t.Fatalf("SaveRegistry tick 6: %v", err)
+	}
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-2", Email: "two@example.com"}
+	base.mu.Lock()
+	base.panes = append(base.panes, mux.Pane{ID: "block:stalled-2", Session: "s1", Window: "1", Label: "stalled-2"})
+	base.screens["block:stalled-2"] = testAgyStalled
+	base.stage["block:stalled-2"] = 0
+	base.mu.Unlock()
+	var liveAtRelaunch6 string
+	manualSwitchOnce := false
+	cm.onExitSent = func() {
+		if !manualSwitchOnce {
+			manualSwitchOnce = true
+			h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-3", Email: "manual@example.com"}
+		}
+	}
+	cm.onRelaunch = func() {
+		liveAtRelaunch6 = h.agy.live.MatchedID
+	}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 6 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if liveAtRelaunch6 != "agy-3" || h.agy.live.MatchedID != "agy-3" {
+		t.Fatalf("BeforeRelaunch must never overwrite healthy manual login agy-3, saw relaunch=%q live=%+v", liveAtRelaunch6, h.agy.live)
+	}
+
+	// Tick 7: If BeforeRelaunch fails to re-assert agy-2 after a stale agy-1 clobber,
+	// ReloadPane returns an error and queues RecoverExited instead of falsely marking PaneReloads reloaded.
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-2", Email: "two@example.com"}
+	base.mu.Lock()
+	base.panes = append(base.panes, mux.Pane{ID: "block:stalled-3", Session: "s1", Window: "2", Label: "stalled-3"})
+	base.screens["block:stalled-3"] = testAgyStalled
+	base.stage["block:stalled-3"] = 0
+	base.mu.Unlock()
+	failOnce := false
+	cm.onExitSent = func() {
+		if !failOnce {
+			failOnce = true
+			h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-1", Email: "one@example.com"}
+			h.agy.switchErr = errors.New("simulated keyring write failure")
+		}
+	}
+	cm.onRelaunch = nil
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	h.agy.switchErr = nil
+	if code != 0 {
+		t.Fatalf("tick 7 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep7 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep7); err != nil {
+		t.Fatalf("decode tick 7 json: %v\n%s", err, out)
+	}
+	if rep7.CatchUpReloaded != 0 {
+		t.Fatalf("failed BeforeRelaunch must not count as reloaded, got %+v", rep7)
+	}
+	st7, err := autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState tick 7: %v", err)
+	}
+	if _, recorded := st7.Providers["agy"].PaneReloads["block:stalled-3"]; recorded {
+		t.Fatalf("failed BeforeRelaunch must not mark block:stalled-3 in PaneReloads: %+v", st7.Providers["agy"].PaneReloads)
+	}
+	foundRecover := false
+	for _, pr := range st7.Providers["agy"].PendingReloads {
+		if pr.PaneID == "block:stalled-3" && pr.RecoverExited {
+			foundRecover = true
+		}
+	}
+	if !foundRecover {
+		t.Fatalf("expected failed BeforeRelaunch after /exit to queue RecoverExited for block:stalled-3, pending=%+v", st7.Providers["agy"].PendingReloads)
+	}
+}

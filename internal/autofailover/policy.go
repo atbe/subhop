@@ -347,6 +347,116 @@ func Evaluate(
 	return dec
 }
 
+// ShouldHealStaleTokenDrift reports whether an exhausted live account (liveActiveID <= TriggerPct)
+// should be healed back to the vault's already-active healthy account (vaultActiveID > TriggerPct).
+// This recovers from stale background CLI processes (such as an old agy session refreshing its
+// OAuth token and overwriting the shared on-disk token file) without ever overwriting healthy
+// manual logins or unrecognized/new logins.
+func ShouldHealStaleTokenDrift(
+	accounts []store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	liveActiveID string,
+	vaultActiveID string,
+	policy Policy,
+) (bool, string) {
+	pol := policy.Normalized()
+	if !pol.Enabled {
+		return false, ""
+	}
+	liveID := strings.TrimSpace(liveActiveID)
+	vaultID := strings.TrimSpace(vaultActiveID)
+	if liveID == "" || vaultID == "" || liveID == vaultID {
+		return false, ""
+	}
+
+	var (
+		liveRec    store.AccountRecord
+		vaultRec   store.AccountRecord
+		liveFound  bool
+		vaultFound bool
+	)
+	for _, acct := range accounts {
+		if acct.ID == liveID {
+			liveRec = acct
+			liveFound = true
+		}
+		if acct.ID == vaultID {
+			vaultRec = acct
+			vaultFound = true
+		}
+	}
+	if !liveFound || !vaultFound {
+		return false, ""
+	}
+	if vaultRec.Disabled || vaultRec.Quarantined {
+		return false, ""
+	}
+
+	livePct, _, liveAvail, _ := activeEffectiveRemaining(liveRec, quotas, pol.Bucket)
+	if !liveAvail || livePct > pol.TriggerPct {
+		return false, ""
+	}
+	vaultPct, _, vaultAvail, _ := activeEffectiveRemaining(vaultRec, quotas, pol.Bucket)
+	if !vaultAvail || vaultPct <= pol.TriggerPct {
+		return false, ""
+	}
+
+	return true, fmt.Sprintf("live %s (%.0f%% <= %.0f%%) clobbered active vault account %s (%.0f%%)",
+		displayAccount(liveRec), livePct, pol.TriggerPct, displayAccount(vaultRec), vaultPct)
+}
+
+// ShouldHealKeyringFileDrift reports whether a healthy active vault account whose keyring
+// still matches vaultActiveID (but whose token file drifted due to a stale background CLI
+// refresh) should be re-synced to restore keyring/file parity.
+func ShouldHealKeyringFileDrift(
+	accounts []store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	vaultActiveID string,
+	policy Policy,
+) (bool, string) {
+	pol := policy.Normalized()
+	if !pol.Enabled {
+		return false, ""
+	}
+	vaultID := strings.TrimSpace(vaultActiveID)
+	if vaultID == "" {
+		return false, ""
+	}
+	for _, acct := range accounts {
+		if acct.ID != vaultID {
+			continue
+		}
+		if acct.Disabled || acct.Quarantined {
+			return false, ""
+		}
+		vaultPct, _, vaultAvail, _ := activeEffectiveRemaining(acct, quotas, pol.Bucket)
+		if !vaultAvail || vaultPct <= pol.TriggerPct {
+			return false, ""
+		}
+		return true, fmt.Sprintf("token file drifted from keyring for active vault account %s (%.0f%%)",
+			displayAccount(acct), vaultPct)
+	}
+	return false, ""
+}
+
+// ExhaustedAccountIDs returns the set of saved account IDs whose effective remaining quota
+// is currently at or below policy.TriggerPct.
+func ExhaustedAccountIDs(
+	accounts []store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	policy Policy,
+) map[string]bool {
+	pol := policy.Normalized()
+	out := make(map[string]bool)
+	for _, acct := range accounts {
+		rem, _, avail, _ := activeEffectiveRemaining(acct, quotas, pol.Bucket)
+		if avail && rem <= pol.TriggerPct {
+			out[acct.ID] = true
+		}
+	}
+	return out
+}
+
 // RecordSwitch mutates state in-place after a real failover switch completes.
 func RecordSwitch(st *State, now time.Time, dec Decision, reloaded int) {
 	if st == nil || !dec.ShouldSwitch || dec.TargetID == "" {

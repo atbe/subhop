@@ -524,6 +524,10 @@ func (a *App) switchBestCandidate(
 	if reloadReq != nil {
 		req := *reloadReq
 		req.Provider = res.Provider
+		req.ExpectedActiveID = res.Best.Record.ID
+		if swRes.FromID != "" && swRes.FromID != res.Best.Record.ID {
+			req.StaleSourceIDs = map[string]bool{swRes.FromID: true}
+		}
 		req.DryRun = false
 		rOut, rerr := a.executeReload(ctx, req)
 		if rerr != nil {

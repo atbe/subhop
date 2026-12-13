@@ -65,12 +65,14 @@ type Slot struct {
 
 // SwitchOptions configures account switching behavior.
 type SwitchOptions struct {
-	Force        bool
-	CloseDesktop bool
-	Relaunch     bool
-	Target       string // agy: "cli" | "desktop" | "all"
-	DryRun       bool
-	SkipDisabled bool // reject accounts disabled concurrently under lock (used by best/rotate)
+	Force               bool
+	CloseDesktop        bool
+	Relaunch            bool
+	Target              string // agy: "cli" | "desktop" | "all"
+	DryRun              bool
+	SkipDisabled        bool   // reject accounts disabled concurrently under lock (used by best/rotate)
+	ExpectVaultActiveID string // if non-empty, abort as no-op under lock unless registry active_id matches
+	ExpectLiveID        string // if non-empty, abort as no-op under lock unless live token matches
 }
 
 // SwitchResult reports the outcome of a switch operation.

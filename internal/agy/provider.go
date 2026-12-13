@@ -414,6 +414,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if !ok {
 		return provider.SwitchResult{}, fmt.Errorf("agy account %q not found", targetID)
 	}
+	if opts.ExpectVaultActiveID != "" && strings.TrimSpace(reg.Providers["agy"].ActiveID) != opts.ExpectVaultActiveID {
+		return provider.SwitchResult{
+			Provider: "agy",
+			Switched: false,
+			ToID:     targetID,
+			ToDesc:   describeAccount(targetRec),
+		}, nil
+	}
 	if targetRec.Quarantined && !opts.Force {
 		return provider.SwitchResult{}, fmt.Errorf("agy account %q is quarantined (%s); re-login first", targetID, targetRec.QuarantineMsg)
 	}
@@ -458,6 +466,18 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	outgoingID := ""
 	if liveErr == nil && liveFound {
 		outgoingID = matchAccountID(liveTF, reg.Accounts)
+	}
+	if opts.ExpectLiveID != "" {
+		if liveErr != nil || !liveFound || liveTF.IsWiped() || outgoingID != opts.ExpectLiveID {
+			return provider.SwitchResult{
+				Provider: "agy",
+				Switched: false,
+				FromID:   outgoingID,
+				ToID:     targetID,
+				ToDesc:   describeAccount(targetRec),
+				Warnings: warnings,
+			}, nil
+		}
 	}
 	if outgoingID == targetID && !drift && !opts.Force && liveFound && !liveTF.IsWiped() {
 		// Benign idempotent no-op.

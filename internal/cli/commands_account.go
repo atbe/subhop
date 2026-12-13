@@ -560,6 +560,10 @@ func (a *App) executeSwitchWithReload(
 	if reloadReq != nil {
 		req := *reloadReq
 		req.Provider = rec.Provider
+		req.ExpectedActiveID = rec.ID
+		if res.FromID != "" && res.FromID != rec.ID {
+			req.StaleSourceIDs = map[string]bool{res.FromID: true}
+		}
 		req.DryRun = opts.DryRun
 		out, rerr := a.executeReload(ctx, req)
 		if rerr != nil {

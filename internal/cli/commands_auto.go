@@ -46,6 +46,8 @@ type autoProviderTickResult struct {
 	Provider        string                 `json:"provider"`
 	Decision        autofailover.Decision  `json:"decision"`
 	Switched        bool                   `json:"switched"`
+	DriftHealed     bool                   `json:"drift_healed,omitempty"`
+	DriftHealReason string                 `json:"drift_heal_reason,omitempty"`
 	CatchUpReloaded int                    `json:"catch_up_reloaded,omitempty"`
 	PendingReloads  int                    `json:"pending_reloads,omitempty"`
 	Result          *provider.SwitchResult `json:"result,omitempty"`
@@ -56,18 +58,19 @@ type autoProviderTickResult struct {
 }
 
 type autoTickReport struct {
-	OK              bool                     `json:"ok"`
-	At              time.Time                `json:"at"`
-	DryRun          bool                     `json:"dry_run"`
-	Daemon          bool                     `json:"daemon,omitempty"`
-	KillSwitched    bool                     `json:"kill_switched,omitempty"`
-	LockedSkipped   bool                     `json:"locked_skipped,omitempty"`
-	ConfigEnabled   bool                     `json:"config_enabled"`
-	SwitchedCount   int                      `json:"switched_count"`
-	CatchUpReloaded int                      `json:"catch_up_reloaded,omitempty"`
-	Providers       []autoProviderTickResult `json:"providers"`
-	Warnings        []string                 `json:"warnings,omitempty"`
-	Note            string                   `json:"note,omitempty"`
+	OK               bool                     `json:"ok"`
+	At               time.Time                `json:"at"`
+	DryRun           bool                     `json:"dry_run"`
+	Daemon           bool                     `json:"daemon,omitempty"`
+	KillSwitched     bool                     `json:"kill_switched,omitempty"`
+	LockedSkipped    bool                     `json:"locked_skipped,omitempty"`
+	ConfigEnabled    bool                     `json:"config_enabled"`
+	SwitchedCount    int                      `json:"switched_count"`
+	DriftHealedCount int                      `json:"drift_healed_count,omitempty"`
+	CatchUpReloaded  int                      `json:"catch_up_reloaded,omitempty"`
+	Providers        []autoProviderTickResult `json:"providers"`
+	Warnings         []string                 `json:"warnings,omitempty"`
+	Note             string                   `json:"note,omitempty"`
 }
 
 func (a *App) autoKillSwitched() bool {
@@ -448,10 +451,62 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			}
 		}
 
+		// Self-heal stale background agy OAuth token clobbers (e.g. an old running agy process
+		// refreshing an exhausted account's token and overwriting antigravity-oauth-token while
+		// the vault's active account is already healthy) using lock-protected CAS guards so
+		// concurrent manual `subhop use` or healthy logins are never overwritten and switch
+		// cooldown/rate-cap budget is not consumed.
+		driftHealed := false
+		driftHealReason := ""
+		vaultActiveID := strings.TrimSpace(reg.Providers[p.Name()].ActiveID)
+		if !opts.DryRun && p.Name() == "agy" && live.Found && !live.Wiped && vaultActiveID != "" {
+			if live.KeyringFileDrift && live.MatchedID == vaultActiveID {
+				if shouldHeal, reason := autofailover.ShouldHealKeyringFileDrift(accts, quotasByID, vaultActiveID, pol); shouldHeal {
+					swRes, serr := p.Switch(ctx, vaultActiveID, provider.SwitchOptions{
+						Target:              a.defaultSwitchTarget(),
+						SkipDisabled:        true,
+						ExpectVaultActiveID: vaultActiveID,
+						ExpectLiveID:        vaultActiveID,
+					})
+					if serr != nil {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s drift heal (%s): %s", p.Name(), reason, ScrubError(serr)))
+					} else if swRes.Switched {
+						rep.Warnings = append(rep.Warnings, swRes.Warnings...)
+						activeID = vaultActiveID
+						driftHealed = true
+						driftHealReason = reason
+						rep.DriftHealedCount++
+					}
+				}
+			} else if !live.KeyringFileDrift && activeID != "" && activeID != vaultActiveID {
+				if shouldHeal, reason := autofailover.ShouldHealStaleTokenDrift(accts, quotasByID, activeID, vaultActiveID, pol); shouldHeal {
+					swRes, serr := p.Switch(ctx, vaultActiveID, provider.SwitchOptions{
+						Target:              a.defaultSwitchTarget(),
+						SkipDisabled:        true,
+						ExpectVaultActiveID: vaultActiveID,
+						ExpectLiveID:        activeID,
+					})
+					if serr != nil {
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s drift heal (%s): %s", p.Name(), reason, ScrubError(serr)))
+					} else if swRes.Switched {
+						rep.Warnings = append(rep.Warnings, swRes.Warnings...)
+						activeID = vaultActiveID
+						driftHealed = true
+						driftHealReason = reason
+						rep.DriftHealedCount++
+					}
+				}
+			}
+		}
+
+		staleSourceIDs := autofailover.ExhaustedAccountIDs(accts, quotasByID, pol)
+
 		dec := autofailover.Evaluate(now, p.Name(), accts, quotasByID, activeID, st.Providers[p.Name()], pol)
 		out := autoProviderTickResult{
-			Provider: p.Name(),
-			Decision: dec,
+			Provider:        p.Name(),
+			Decision:        dec,
+			DriftHealed:     driftHealed,
+			DriftHealReason: driftHealReason,
 		}
 
 		if dec.ShouldSwitch && !opts.DryRun {
@@ -478,8 +533,14 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			var reloadReport *mux.Report
 			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
 				prevHints := recoveryHintsFromPending(prevRecover)
+				switchStaleSources := copyStringBoolMap(staleSourceIDs)
+				if dec.ActiveID != "" {
+					switchStaleSources[dec.ActiveID] = true
+				}
 				rOut, rerr := a.executeReload(ctx, reloadRequest{
 					Provider:           p.Name(),
+					ExpectedActiveID:   dec.TargetID,
+					StaleSourceIDs:     switchStaleSources,
 					MuxKind:            opts.MuxKind,
 					Force:              false,
 					IncludeIdlePaneIDs: prevIdleEligible,
@@ -555,7 +616,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 						}
 						drainedAttemptedIDs[item.PaneID] = true
 					}
-					rOut, remaining, exhaustedIDs, catchUpErr := a.drainPendingReloads(ctx, p.Name(), toDrain, opts, recoverOnly)
+					rOut, remaining, exhaustedIDs, catchUpErr := a.drainPendingReloads(ctx, p.Name(), activeID, staleSourceIDs, toDrain, opts, recoverOnly)
 					if catchUpErr != nil {
 						if !isNoMuxAvailableError(catchUpErr) {
 							out.ReloadError = ScrubError(catchUpErr)
@@ -604,15 +665,17 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 					excludeIDs[pid] = true
 				}
 				stalledOut, stalledErr := a.executeReload(ctx, reloadRequest{
-					Provider:       p.Name(),
-					MuxKind:        opts.MuxKind,
-					ExcludePaneIDs: excludeIDs,
-					Force:          false,
-					IncludeIdle:    false,
-					IncludeSelf:    false,
-					Prompt:         opts.Prompt,
-					NoPrompt:       opts.NoPrompt,
-					DryRun:         false,
+					Provider:         p.Name(),
+					ExpectedActiveID: activeID,
+					StaleSourceIDs:   staleSourceIDs,
+					MuxKind:          opts.MuxKind,
+					ExcludePaneIDs:   excludeIDs,
+					Force:            false,
+					IncludeIdle:      false,
+					IncludeSelf:      false,
+					Prompt:           opts.Prompt,
+					NoPrompt:         opts.NoPrompt,
+					DryRun:           false,
 				})
 				if stalledErr != nil {
 					if !isNoMuxAvailableError(stalledErr) && out.ReloadError == "" {
@@ -965,6 +1028,8 @@ func mergeMuxReports(base, extra *mux.Report) mux.Report {
 func (a *App) drainPendingReloads(
 	ctx context.Context,
 	provName string,
+	activeID string,
+	staleSourceIDs map[string]bool,
 	pending []autofailover.PendingReload,
 	opts autoTickOptions,
 	recoverOnly bool,
@@ -1003,6 +1068,8 @@ func (a *App) drainPendingReloads(
 	}
 	rOut, rerr := a.executeReload(ctx, reloadRequest{
 		Provider:           provName,
+		ExpectedActiveID:   activeID,
+		StaleSourceIDs:     staleSourceIDs,
 		MuxKind:            opts.MuxKind,
 		PaneIDs:            liveIDs,
 		Force:              false,
@@ -1109,7 +1176,7 @@ func (a *App) cmdAutoTick(ctx context.Context, g GlobalFlags, args []string) int
 		}
 		return 0
 	}
-	if !g.Quiet && (!opts.Daemon || rep.SwitchedCount > 0 || rep.CatchUpReloaded > 0 || !rep.OK) {
+	if !g.Quiet && (!opts.Daemon || rep.SwitchedCount > 0 || rep.DriftHealedCount > 0 || rep.CatchUpReloaded > 0 || !rep.OK) {
 		a.printAutoTickReport(g, rep)
 	}
 	if !rep.OK {
@@ -1169,7 +1236,7 @@ func (a *App) cmdAutoRun(ctx context.Context, g GlobalFlags, args []string) int 
 		} else {
 			if g.JSON {
 				_ = writeJSON(a.Stdout, rep)
-			} else if !g.Quiet && (ticks == 0 || rep.SwitchedCount > 0 || rep.CatchUpReloaded > 0 || !rep.OK || rep.KillSwitched) {
+			} else if !g.Quiet && (ticks == 0 || rep.SwitchedCount > 0 || rep.DriftHealedCount > 0 || rep.CatchUpReloaded > 0 || !rep.OK || rep.KillSwitched) {
 				a.printAutoTickReport(g, rep)
 			}
 		}
@@ -1579,6 +1646,10 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 	}
 	for _, p := range rep.Providers {
 		d := p.Decision
+		if p.DriftHealed {
+			_, _ = fmt.Fprintf(a.Stdout, "%s%sHealed %s token drift:%s %s\n",
+				prefix, pal.amber, p.Provider, pal.reset, p.DriftHealReason)
+		}
 		switch {
 		case p.Error != "":
 			_, _ = fmt.Fprintf(a.Stderr, "%serror: %s: %s\n", prefix, p.Provider, p.Error)
@@ -1616,6 +1687,16 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 	for _, w := range rep.Warnings {
 		_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
 	}
+}
+
+func copyStringBoolMap(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in)+1)
+	for k, v := range in {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 func derefFloat(p *float64) float64 {
