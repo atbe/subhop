@@ -203,7 +203,10 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 			}
 			name := accountDisplayName(bestRes.Best.Record.Alias, bestRes.Best.Record.Email, bestRes.Best.Record.ID)
 			if bestRes.AlreadyBest {
-				return fmt.Sprintf("%s already on best: %s (%.0f%%)", p.Name(), name, *bestRes.Best.RemainingPct), slots, nil
+				if bestRes.Best.RemainingPct != nil {
+					return fmt.Sprintf("%s already on best: %s (%.0f%%)", p.Name(), name, *bestRes.Best.RemainingPct), slots, nil
+				}
+				return fmt.Sprintf("%s already on best: %s (api-key)", p.Name(), name), slots, nil
 			}
 			swRes, serr := p.Switch(bctx, bestRes.Best.Record.ID, provider.SwitchOptions{
 				Target:       a.defaultSwitchTarget(),
@@ -224,7 +227,10 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 			if toLabel == "" {
 				toLabel = name
 			}
-			return fmt.Sprintf("Switched %s to best: %s (%.0f%%)", p.Name(), toLabel, *bestRes.Best.RemainingPct), slots, nil
+			if bestRes.Best.RemainingPct != nil {
+				return fmt.Sprintf("Switched %s to best: %s (%.0f%%)", p.Name(), toLabel, *bestRes.Best.RemainingPct), slots, nil
+			}
+			return fmt.Sprintf("Switched %s to best: %s (api-key)", p.Name(), toLabel), slots, nil
 		},
 		OnAlias: func(actx context.Context, slot provider.Slot, newAlias string) (string, []provider.Slot, error) {
 			return a.tuiUpdateAlias(actx, watchProviders, slot, newAlias)

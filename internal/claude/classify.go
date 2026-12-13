@@ -95,9 +95,15 @@ func ClassifyOutgoing(
 		return OutgoingClassification{Class: ClassUnverified, Reason: "no outgoing account record"}
 	}
 
-	// 1. Exact current token fingerprint match.
+	// 1. Exact current token or API-key fingerprint match.
 	if live.Fingerprint != "" && outgoing.Fingerprint != "" && live.Fingerprint == outgoing.Fingerprint {
-		return OutgoingClassification{Class: ClassOwnBytes, Reason: "exact token fingerprint match"}
+		return OutgoingClassification{Class: ClassOwnBytes, Reason: "exact credential fingerprint match"}
+	}
+
+	// API-key credentials never rotate in place and never match OAuth slots.
+	outgoingIsAPIKey := strings.EqualFold(outgoing.AuthMethod, AuthMethodAPIKey) || (outgoingSnap != nil && outgoingSnap.IsAPIKeyMode())
+	if live.IsAPIKeyMode() || outgoingIsAPIKey {
+		return OutgoingClassification{Class: ClassForeign, Reason: "live credential differs from outgoing API-key or auth mode"}
 	}
 
 	// 2. Reject known spent/ancestor refresh-token hashes BEFORE identity checks
@@ -157,14 +163,21 @@ func ClassifyOutgoing(
 }
 
 func matchDifferentAccount(live *LiveCredentials, excludeID string, accounts []store.AccountRecord, proof *ProfileProof) string {
-	embSub := strings.TrimSpace(live.OAuth.AccountUUID)
-	embOrg := strings.TrimSpace(live.OAuth.OrganizationUUID)
+	embSub := ""
+	embOrg := ""
+	if !live.IsAPIKeyMode() {
+		embSub = strings.TrimSpace(live.OAuth.AccountUUID)
+		embOrg = strings.TrimSpace(live.OAuth.OrganizationUUID)
+	}
 	for _, a := range accounts {
 		if a.ID == excludeID {
 			continue
 		}
 		if live.Fingerprint != "" && a.Fingerprint != "" && live.Fingerprint == a.Fingerprint {
 			return a.ID
+		}
+		if live.IsAPIKeyMode() || strings.EqualFold(a.AuthMethod, AuthMethodAPIKey) {
+			continue
 		}
 		if embSub != "" && a.Subject != "" && embSub == a.Subject {
 			if a.OrgID == "" || embOrg == "" || a.OrgID == embOrg {

@@ -404,3 +404,43 @@ func TestSelectBestPriorityWeeklyFirstAndSelectRotation(t *testing.T) {
 		t.Fatalf("expected inclusive minBackupPct=40 to select p_hi_soon, got %+v", rotExact)
 	}
 }
+
+func TestSelectBestAPIKeyLastResort(t *testing.T) {
+	accts := []store.AccountRecord{
+		{ID: "oauth1", Provider: "claude", Email: "one@example.com", AuthMethod: "claude.ai", Plan: "max"},
+		{ID: "oauth2", Provider: "claude", Email: "two@example.com", AuthMethod: "claude.ai", Plan: "pro"},
+		{ID: "api1", Provider: "claude", Email: "api-key:11111111", Alias: "api-low", AuthMethod: "api-key", Plan: "api-key", Priority: 10},
+		{ID: "api2", Provider: "claude", Email: "api-key:22222222", Alias: "api-high", AuthMethod: "api-key", Plan: "api-key", Priority: 50},
+		{ID: "api_dis", Provider: "claude", Email: "api-key:33333333", Alias: "api-disabled", AuthMethod: "api-key", Plan: "api-key", Priority: 100, Disabled: true},
+	}
+
+	// 1. All OAuth exhausted, IncludeAPIKey=false: API keys are ignored.
+	exhaustedQuotas := map[string]provider.QuotaSnapshot{
+		"oauth1": {Provider: "claude", AccountID: "oauth1", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 0}}},
+		"oauth2": {Provider: "claude", AccountID: "oauth2", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 2}}},
+		"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		"api2":   {Provider: "claude", AccountID: "api2", Plan: "api-key", Source: "api-key"},
+	}
+	resOff := SelectBest("claude", accts, exhaustedQuotas, "oauth1", Options{IncludeAPIKey: false})
+	if resOff.Found {
+		t.Fatalf("expected no eligible account when IncludeAPIKey=false, got %+v", resOff)
+	}
+
+	// 2. All OAuth exhausted, IncludeAPIKey=true: selects highest-priority enabled API key (api2, skipping disabled api_dis).
+	resFallback := SelectBest("claude", accts, exhaustedQuotas, "oauth1", Options{IncludeAPIKey: true})
+	if !resFallback.Found || resFallback.Best == nil || resFallback.Best.Record.ID != "api2" || !resFallback.Best.APIKeyFallback {
+		t.Fatalf("expected api2 as last-resort fallback, got %+v", resFallback)
+	}
+
+	// 3. Even a stale-cached OAuth account with headroom beats API-key fallback when IncludeAPIKey=true.
+	staleOAuthQuotas := map[string]provider.QuotaSnapshot{
+		"oauth1": {Provider: "claude", AccountID: "oauth1", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 0}}},
+		"oauth2": {Provider: "claude", AccountID: "oauth2", Stale: true, Error: "429", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 25}}},
+		"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		"api2":   {Provider: "claude", AccountID: "api2", Plan: "api-key", Source: "api-key"},
+	}
+	resOAuthFirst := SelectBest("claude", accts, staleOAuthQuotas, "oauth1", Options{IncludeAPIKey: true})
+	if !resOAuthFirst.Found || resOAuthFirst.Best == nil || resOAuthFirst.Best.Record.ID != "oauth2" || resOAuthFirst.Best.APIKeyFallback {
+		t.Fatalf("expected eligible OAuth account oauth2 to always outrank API-key fallback, got %+v", resOAuthFirst)
+	}
+}

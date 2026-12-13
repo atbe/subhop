@@ -53,6 +53,7 @@ type Policy struct {
 	Cooldown             time.Duration
 	RateWindow           time.Duration
 	MaxSwitchesPerWindow int
+	IncludeAPIKey        bool
 }
 
 // Normalized returns a defensive copy of Policy with safe defaults applied.
@@ -258,6 +259,76 @@ func Evaluate(
 	}
 	dec.ActiveDesc = displayAccount(activeRec)
 
+	// When the active account is a pay-per-token API-key account:
+	// - If IncludeAPIKey is disabled, hold (do not switch away from a manually chosen API key).
+	// - If IncludeAPIKey is enabled, automatically return to the best healthy OAuth account
+	//   as soon as any OAuth account recovers to >= max(MinPct, TriggerPct + MinGainPct),
+	//   subject to cooldown and rate cap guards.
+	if rank.IsAPIKeyAccount(activeRec) {
+		if !pol.IncludeAPIKey {
+			dec.Action = ActionHoldHealthy
+			dec.Reason = "active account is API-key (auto_include_api_key is disabled)"
+			return dec
+		}
+		returnFloor := math.Max(pol.MinPct, pol.TriggerPct+pol.MinGainPct)
+		if returnFloor <= pol.TriggerPct {
+			returnFloor = pol.TriggerPct + 1
+		}
+		if returnFloor > 100 {
+			returnFloor = 100
+		}
+		others := make([]store.AccountRecord, 0, len(accounts)-1)
+		for _, acct := range accounts {
+			if acct.ID != dec.ActiveID && !rank.IsAPIKeyAccount(acct) {
+				others = append(others, acct)
+			}
+		}
+		bestOAuth := rank.SelectBest(provName, others, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        pol.Bucket,
+			MinPct:        returnFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: false,
+		})
+		if !bestOAuth.Found || bestOAuth.Best == nil || bestOAuth.Best.RemainingPct == nil || !bestOAuth.Best.Healthy {
+			dec.Action = ActionHoldHealthy
+			dec.Reason = fmt.Sprintf("on API-key fallback %s; waiting for OAuth recovery (>= %.0f%% remaining)", dec.ActiveDesc, returnFloor)
+			return dec
+		}
+
+		if pstate.LastSwitchAt != nil && !pstate.LastSwitchAt.IsZero() {
+			elapsed := now.Sub(*pstate.LastSwitchAt)
+			if elapsed < pol.Cooldown {
+				rem := pol.Cooldown - elapsed
+				if rem < 0 {
+					rem = pol.Cooldown
+				}
+				dec.Action = ActionHoldCooldown
+				dec.CooldownRemaining = rem
+				dec.CooldownSec = int64(math.Ceil(rem.Seconds()))
+				dec.Reason = fmt.Sprintf("OAuth %s recovered, cooldown active (%ds remaining)", displayAccount(bestOAuth.Best.Record), dec.CooldownSec)
+				return dec
+			}
+		}
+		if len(pruned) >= pol.MaxSwitchesPerWindow {
+			dec.Action = ActionHoldRateCapped
+			dec.Reason = fmt.Sprintf("switch rate cap reached (%d/%d in %s)", len(pruned), pol.MaxSwitchesPerWindow, pol.RateWindow)
+			return dec
+		}
+
+		target := bestOAuth.Best
+		targetPct := *target.RemainingPct
+		dec.Action = ActionSwitch
+		dec.ShouldSwitch = true
+		dec.TargetID = target.Record.ID
+		dec.TargetDesc = displayAccount(target.Record)
+		dec.TargetPct = &targetPct
+		dec.Reason = fmt.Sprintf("OAuth account %s recovered (%.0f%% >= %.0f%%); returning from API-key %s",
+			dec.TargetDesc, targetPct, returnFloor, dec.ActiveDesc)
+		return dec
+	}
+
 	activePct, limGrp, avail, availReason := activeEffectiveRemaining(activeRec, quotas, pol.Bucket)
 	if !avail {
 		dec.Action = ActionHoldActiveUnavailable
@@ -305,20 +376,25 @@ func Evaluate(
 	if effectiveFloor <= pol.TriggerPct {
 		effectiveFloor = pol.TriggerPct + 1
 	}
-	if effectiveFloor > 100 {
+	if effectiveFloor > 100 && !pol.IncludeAPIKey {
 		dec.Action = ActionHoldNoCandidate
 		dec.Reason = fmt.Sprintf("no candidate can meet required floor (%.0f%%)", effectiveFloor)
 		return dec
 	}
 
+	oauthSearchFloor := effectiveFloor
+	if oauthSearchFloor > 100 {
+		oauthSearchFloor = 100
+	}
 	bestRes := rank.SelectBest(provName, others, quotas, "", rank.Options{
-		Strategy:     pol.Strategy,
-		Bucket:       pol.Bucket,
-		MinPct:       effectiveFloor,
-		HasMin:       true,
-		MinInclusive: true,
+		Strategy:      pol.Strategy,
+		Bucket:        pol.Bucket,
+		MinPct:        oauthSearchFloor,
+		HasMin:        true,
+		MinInclusive:  true,
+		IncludeAPIKey: pol.IncludeAPIKey,
 	})
-	if !bestRes.Found || bestRes.Best == nil || bestRes.Best.RemainingPct == nil {
+	if !bestRes.Found || bestRes.Best == nil {
 		dec.Action = ActionHoldNoCandidate
 		dec.Reason = fmt.Sprintf("no eligible backup account with >= %.0f%% remaining (%s)", effectiveFloor, bestRes.Reason)
 		return dec
@@ -328,6 +404,20 @@ func Evaluate(
 	if target.Record.ID == dec.ActiveID {
 		dec.Action = ActionHoldNoCandidate
 		dec.Reason = "best candidate matches active account"
+		return dec
+	}
+	if target.APIKeyFallback {
+		dec.Action = ActionSwitch
+		dec.ShouldSwitch = true
+		dec.TargetID = target.Record.ID
+		dec.TargetDesc = displayAccount(target.Record)
+		dec.Reason = fmt.Sprintf("active %s hit limit (%.0f%% <= %.0f%%) and no eligible OAuth backup; failing over to API-key %s",
+			dec.ActiveDesc, activePct, pol.TriggerPct, dec.TargetDesc)
+		return dec
+	}
+	if target.RemainingPct == nil || effectiveFloor > 100 {
+		dec.Action = ActionHoldNoCandidate
+		dec.Reason = fmt.Sprintf("no eligible backup account with >= %.0f%% remaining (%s)", effectiveFloor, bestRes.Reason)
 		return dec
 	}
 	targetPct := *target.RemainingPct

@@ -82,6 +82,7 @@ Flags:
 - `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy when `--best` is set
 - `--bucket <name>`: optional quota bucket filter when `--best` is set (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: minimum remaining % threshold when `--best` is set (default `5`)
+- `--include-api-key`: with `--best`, allow saved pay-per-token API-key accounts strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
 - `--dry-run`: preview without mutating live credentials (also previews `--reload` without sending terminal input)
 - `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy panes)
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
@@ -121,6 +122,7 @@ Flags:
 - `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy (default from `config.json` `default_strategy`, or `most-headroom`)
 - `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: skip accounts at or below this remaining % (default `5`)
+- `--include-api-key`: allow saved pay-per-token API-key accounts strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
 - `--dry-run`: print ranked candidates per provider without switching
 - `--reload` (plus `--mux`, `--session`, `--pane`, `--block`, `--include-idle`, `--all`, `--force`, `--include-self`, `--prompt`, `--no-prompt`, `--timeout`): reload active multiplexer panes after switching
 - `--json`, `--no-color`, `--color`
@@ -154,6 +156,7 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
 - **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
 - **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
+- **Opt-in last-resort API-key fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved API-key account only when every OAuth account is exhausted. Once active on an API-key account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
 - **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
 
 ```sh
@@ -237,15 +240,25 @@ Flags:
 
 ### `subhop add`
 
-Adopt the currently logged-in `claude`, `agy`, or `codex` CLI session into the encrypted vault without re-authenticating.
+Adopt the currently logged-in `claude`, `agy`, or `codex` CLI session into the encrypted vault without re-authenticating (including an active Claude Code managed API key), or store a managed Anthropic API key directly into the vault without passing raw keys in `argv`.
 
 ```sh
 subhop add --provider claude --alias work
+subhop add --provider claude --api-key --alias api-fallback
+subhop add --provider claude --api-key-env ANTHROPIC_API_KEY --alias api-fallback
+printf '%s\n' "$ANTHROPIC_API_KEY" | subhop add --provider claude --api-key-stdin --alias api-fallback
 subhop add --provider agy --alias main --json
 subhop add --provider codex --alias personal
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--alias <name>`, `--json`.
+Flags:
+- `--provider <claude|agy|codex>`
+- `--alias <name>`
+- `--api-key`: (`claude`) store a managed Anthropic API key (`sk-ant-...`; rejects OAuth `sk-ant-oat`/`sk-ant-ort` tokens) by reading from `--api-key-env`, stdin (piped or `--api-key-stdin`), or a no-echo TTY prompt without activating it by default
+- `--api-key-env <VAR>`: (`claude`) read the Anthropic API key from environment variable `<VAR>` (implies `--api-key`)
+- `--api-key-stdin`: (`claude`) read the Anthropic API key from stdin (implies `--api-key`)
+- `--activate`: with `--api-key`, immediately switch Claude Code to the newly added API-key account
+- `--json`
 
 ### `subhop login`
 
@@ -417,6 +430,7 @@ subhop config --init
 subhop config --path
 subhop config get default_strategy
 subhop config set auto_reload true
+subhop config set auto_include_api_key true
 subhop config set claude_auto_approve_moves false
 subhop config set default_strategy priority-weekly-first
 subhop config set warn_pct 20 --json
@@ -461,6 +475,7 @@ subhop verify
 | `NO_COLOR` | Disable ANSI colors when set |
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
 | `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
+| `SUBHOP_AUTO_INCLUDE_API_KEY` | Override `auto_include_api_key` (`true`/`false`/`1`/`0`; default `false`). Enables last-resort failover to saved API-key accounts when all OAuth accounts are exhausted and automatic return to OAuth on recovery |
 | `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` | Override `claude_auto_approve_moves` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; default `true`). Set to `0` or `false` to stop automatic `~/.claude.json` `approvedAccountMoves` writes (leaves any pre-existing entries untouched); setting `claude_auto_approve_moves` back to `true` via `subhop config set` syncs immediately |
 | `SUBHOP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
 | `SUBHOP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |

@@ -86,7 +86,7 @@ func extractIdentitiesFromGlobalConfigMap(top map[string]json.RawMessage) []acco
 }
 
 func identityFromSnapshot(snap *Snapshot) (accountMoveIdentity, bool) {
-	if snap == nil {
+	if snap == nil || snap.IsAPIKeyMode() {
 		return accountMoveIdentity{}, false
 	}
 	acct := snap.ParseAccount()
@@ -133,6 +133,9 @@ func (p *Provider) collectAccountMoveIdentities(
 	}
 
 	for _, rec := range accounts {
+		if strings.EqualFold(rec.AuthMethod, AuthMethodAPIKey) {
+			continue
+		}
 		sub := strings.TrimSpace(rec.Subject)
 		org := strings.TrimSpace(rec.OrgID)
 		if (sub == "" || org == "") && p != nil && p.vault != nil {
@@ -235,14 +238,16 @@ func mergeApprovedAccountMovesIntoMap(top map[string]json.RawMessage, extraIdent
 	return true
 }
 
-// mergeGlobalConfigPayloadWithApprovedMoves replaces "oauthAccount" inside
-// existingDoc (preserving all unrelated keys) and ensures "approvedAccountMoves"
-// contains true entries for every directed pair of distinct valid
-// (accountUuid, organizationUuid) identities across extraIdentities, the
-// existing global config's oauthAccount/knownAccounts, and newAccount.
-func mergeGlobalConfigPayloadWithApprovedMoves(
+// mergeGlobalConfigAuthPayloadWithApprovedMoves replaces "oauthAccount" and
+// "primaryApiKey" inside existingDoc (preserving all unrelated keys) and ensures
+// "approvedAccountMoves" contains true entries for every directed pair of
+// distinct valid (accountUuid, organizationUuid) identities across
+// extraIdentities, the existing global config's oauthAccount/knownAccounts, and
+// newAccount.
+func mergeGlobalConfigAuthPayloadWithApprovedMoves(
 	existingDoc []byte,
 	newAccount json.RawMessage,
+	primaryAPIKey string,
 	extraIdentities []accountMoveIdentity,
 ) ([]byte, error) {
 	top, err := parseGlobalConfigObject(existingDoc)
@@ -258,6 +263,9 @@ func mergeGlobalConfigPayloadWithApprovedMoves(
 	if err := setOAuthAccountInGlobalConfig(top, newAccount); err != nil {
 		return nil, err
 	}
+	if err := setPrimaryAPIKeyInGlobalConfig(top, primaryAPIKey); err != nil {
+		return nil, err
+	}
 
 	prevMoves, hadPrevMoves := top["approvedAccountMoves"]
 	changedMoves := mergeApprovedAccountMovesIntoMap(top, combined)
@@ -268,7 +276,7 @@ func mergeGlobalConfigPayloadWithApprovedMoves(
 	}
 	if changedMoves && int64(len(encoded)+1) > maxCredFileBytes {
 		// Never bloat ~/.claude.json past subhop's own read limit; fall back to
-		// updating oauthAccount while preserving any pre-existing approvedAccountMoves.
+		// updating auth fields while preserving any pre-existing approvedAccountMoves.
 		if hadPrevMoves {
 			top["approvedAccountMoves"] = prevMoves
 		} else {
@@ -280,6 +288,17 @@ func mergeGlobalConfigPayloadWithApprovedMoves(
 		}
 	}
 	return append(encoded, '\n'), nil
+}
+
+// mergeGlobalConfigPayloadWithApprovedMoves replaces "oauthAccount" inside
+// existingDoc (clearing any stale primaryApiKey while preserving all unrelated
+// keys) and populates "approvedAccountMoves".
+func mergeGlobalConfigPayloadWithApprovedMoves(
+	existingDoc []byte,
+	newAccount json.RawMessage,
+	extraIdentities []accountMoveIdentity,
+) ([]byte, error) {
+	return mergeGlobalConfigAuthPayloadWithApprovedMoves(existingDoc, newAccount, "", extraIdentities)
 }
 
 // mergeApprovedAccountMovesPayload updates ONLY "approvedAccountMoves" in

@@ -189,7 +189,11 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		known = reg.AccountsForProvider(ProviderName)
 	}
 	if liveID, inspectErr := p.InspectLive(ctx, known); inspectErr == nil && liveID.Found && !liveID.Wiped && liveID.MatchedID == acct.ID {
-		return p.execClaude(ctx, bin, args, p.baseEnv())
+		env := p.baseEnv()
+		if !strings.EqualFold(acct.AuthMethod, AuthMethodAPIKey) {
+			env = stripEnvVar(env, "ANTHROPIC_API_KEY")
+		}
+		return p.execClaude(ctx, bin, args, env)
 	}
 
 	sessionDir := p.sessionDirFor(acct.ID)
@@ -224,7 +228,11 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 			baseCredDoc = extractNonAuthCredentials(liveCredBytes)
 		}
 	}
-	mergedCred, err := mergeCredentialsPayload(baseCredDoc, snap.ClaudeAiOAuth)
+	var desiredOAuth json.RawMessage
+	if !snap.IsAPIKeyMode() {
+		desiredOAuth = snap.ClaudeAiOAuth
+	}
+	mergedCred, err := mergeCredentialsPayload(baseCredDoc, desiredOAuth)
 	if err != nil {
 		return 1, fmt.Errorf("prepare session credentials: %w", err)
 	}
@@ -246,11 +254,19 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		}
 	})
 	if p.keychain != nil && p.keychain.Available() {
-		_ = p.keychain.Write(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount, mergedCred)
+		if snap.IsAPIKeyMode() {
+			if isEmptyJSONObject(mergedCred) {
+				_ = p.keychain.Delete(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount)
+			} else {
+				_ = p.keychain.Write(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount, mergedCred)
+			}
+		} else {
+			_ = p.keychain.Write(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount, mergedCred)
+		}
 	}
 
-	// Seed session .claude.json with oauthAccount, mirrored mcpServers, and
-	// optional approvedAccountMoves (when claude_auto_approve_moves is enabled).
+	// Seed session .claude.json with oauthAccount (or primaryApiKey for API-key accounts),
+	// mirrored mcpServers, and optional approvedAccountMoves.
 	sessCfgPath := filepath.Join(sessionDir, ".claude.json")
 	existingSessCfg, _, err := readFileIfPresent(sessCfgPath)
 	if err != nil {
@@ -261,7 +277,14 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 	if approveMoves {
 		moveIdentities = p.collectAccountMoveIdentities(known, nil, snap)
 	}
-	mergedCfg, err := buildSessionGlobalConfig(existingSessCfg, cp.GlobalConfig, snap.OAuthAccount, moveIdentities, approveMoves)
+	var desiredAcct json.RawMessage
+	primaryAPIKey := ""
+	if snap.IsAPIKeyMode() {
+		primaryAPIKey = strings.TrimSpace(snap.PrimaryAPIKey)
+	} else {
+		desiredAcct = snap.OAuthAccount
+	}
+	mergedCfg, err := buildSessionGlobalConfig(existingSessCfg, cp.GlobalConfig, desiredAcct, primaryAPIKey, moveIdentities, approveMoves)
 	if err != nil {
 		return 1, fmt.Errorf("prepare session config: %w", err)
 	}
@@ -274,10 +297,16 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		return 1, fmt.Errorf("sync shared session links: %w", err)
 	}
 
-	exitCode, runErr := p.execClaude(ctx, bin, args, buildIsolatedClaudeEnv(p.baseEnv(), sessionDir))
+	runEnv := buildIsolatedClaudeEnv(p.baseEnv(), sessionDir)
+	if snap.IsAPIKeyMode() && primaryAPIKey != "" {
+		runEnv = append(runEnv, "ANTHROPIC_API_KEY="+primaryAPIKey)
+	}
+	exitCode, runErr := p.execClaude(ctx, bin, args, runEnv)
 
-	// On exit, safely capture rotated tokens back into the vault if owned and non-wiped.
-	_ = p.syncBackSessionCredentials(ctx, acct.ID, sessPaths, sessCredPath, sessCfgPath, beforeFP)
+	// On exit, safely capture rotated OAuth tokens back into the vault if owned and non-wiped.
+	if !snap.IsAPIKeyMode() {
+		_ = p.syncBackSessionCredentials(ctx, acct.ID, sessPaths, sessCredPath, sessCfgPath, beforeFP)
+	}
 
 	return exitCode, runErr
 }
@@ -390,6 +419,18 @@ func (p *Provider) isIsolatedSessionRunning(acctID string) bool {
 	return false
 }
 
+func stripEnvVar(base []string, key string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == key {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func buildIsolatedClaudeEnv(base []string, configDir string) []string {
 	out := make([]string, 0, len(base)+1)
 	for _, kv := range base {
@@ -425,6 +466,7 @@ func buildSessionGlobalConfig(
 	existingSessCfg []byte,
 	liveGlobalCfgPath string,
 	oauthAccount json.RawMessage,
+	primaryAPIKey string,
 	extraIdentities []accountMoveIdentity,
 	approveMoves bool,
 ) ([]byte, error) {
@@ -453,9 +495,9 @@ func buildSessionGlobalConfig(
 		return nil, err
 	}
 	if !approveMoves {
-		return mergeGlobalConfigPayload(base, oauthAccount)
+		return mergeGlobalConfigAuthPayload(base, oauthAccount, primaryAPIKey)
 	}
-	return mergeGlobalConfigPayloadWithApprovedMoves(base, oauthAccount, identities)
+	return mergeGlobalConfigAuthPayloadWithApprovedMoves(base, oauthAccount, primaryAPIKey, identities)
 }
 
 func syncSharedSessionLinks(sourceDir, sessionDir string, shareHistory bool) error {

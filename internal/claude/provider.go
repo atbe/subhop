@@ -26,9 +26,10 @@ import (
 )
 
 const (
-	surfaceCreds    = "claude_creds"
-	surfaceKeychain = "claude_keychain"
-	surfaceConfig   = "claude_config"
+	surfaceCreds          = "claude_creds"
+	surfaceKeychain       = "claude_keychain"
+	surfaceAPIKeyKeychain = "claude_apikey_keychain"
+	surfaceConfig         = "claude_config"
 )
 
 // Provider implements provider.Provider for Claude Code.
@@ -61,6 +62,7 @@ type Provider struct {
 var (
 	_ provider.Provider            = (*Provider)(nil)
 	_ provider.AccountSyncProvider = (*Provider)(nil)
+	_ provider.APIKeyAdder         = (*Provider)(nil)
 )
 
 // New creates a Claude Code Provider wired to paths, vault, and settings.
@@ -188,6 +190,10 @@ func (p *Provider) claudePaths() ClaudePaths {
 	return ResolveClaudePaths(p.paths.Home, p.envLookup)
 }
 
+func (p *Provider) useAPIKeyKeychain(cp ClaudePaths) bool {
+	return p.keychain != nil && p.keychain.Available() && !cp.CustomConfigDir
+}
+
 // InspectLive reads the current live Claude Code credentials and matches them
 // against known accounts. Returns strictly non-secret metadata.
 func (p *Provider) InspectLive(ctx context.Context, accounts []store.AccountRecord) (provider.LiveIdentity, error) {
@@ -200,13 +206,24 @@ func (p *Provider) InspectLive(ctx context.Context, accounts []store.AccountReco
 		return provider.LiveIdentity{Found: false, Source: live.Source}, nil
 	}
 
+	authMethod := detectAuthMethod(live.OAuth)
+	email := live.EffectiveEmail()
+	subject := live.EffectiveSubject()
+	orgID := live.EffectiveOrgID()
+	if live.IsAPIKeyMode() {
+		authMethod = AuthMethodAPIKey
+		subject = ""
+		orgID = ""
+		email = DefaultAPIKeyEmail(live.Fingerprint)
+	}
+
 	id := provider.LiveIdentity{
 		Found:            true,
 		Source:           live.Source,
-		Email:            live.EffectiveEmail(),
-		Subject:          live.EffectiveSubject(),
-		OrgID:            live.EffectiveOrgID(),
-		AuthMethod:       detectAuthMethod(live.OAuth),
+		Email:            email,
+		Subject:          subject,
+		OrgID:            orgID,
+		AuthMethod:       authMethod,
 		Fingerprint:      live.Fingerprint,
 		Wiped:            live.IsWiped(),
 		KeyringFileDrift: live.KeyringFileDrift,
@@ -223,7 +240,7 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 
 	// Pre-lock best-effort profile lookup if identity metadata is absent (never hold locks across HTTP).
 	var preProof *ProfileProof
-	if preLive, err := p.readLiveCredentials(ctx, cp); err == nil && preLive.Found && !preLive.Corrupt && !preLive.IsWiped() {
+	if preLive, err := p.readLiveCredentials(ctx, cp); err == nil && preLive.Found && !preLive.Corrupt && !preLive.IsWiped() && !preLive.IsAPIKeyMode() {
 		if (preLive.EffectiveEmail() == "" || preLive.EffectiveSubject() == "") && preLive.OAuth.AccessToken != "" {
 			if proof, profErr := p.FetchProfile(ctx, preLive.OAuth.AccessToken, preLive.RawCredHash); profErr == nil {
 				preProof = proof
@@ -255,6 +272,14 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 	}
 	if live.IsWiped() {
 		return store.AccountRecord{}, errors.New("live Claude Code credentials are wiped (empty tokens); log in first")
+	}
+
+	if live.IsAPIKeyMode() {
+		rec, _, err := p.saveAPIKeyAccountLocked(live.APIKey, alias, true)
+		if err != nil {
+			return store.AccountRecord{}, redactSecrets(err, collectLiveSecrets(live)...)
+		}
+		return rec, nil
 	}
 
 	email := live.EffectiveEmail()
@@ -294,6 +319,133 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 		_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, func() bool { return isLockLost(triad) })
 	}
 	return rec, nil
+}
+
+// AddAPIKey validates and stores a managed Anthropic API key in the encrypted vault
+// without activating it or mutating live Claude Code credentials.
+func (p *Provider) AddAPIKey(ctx context.Context, apiKey, alias string) (store.AccountRecord, error) {
+	key, err := ValidateAPIKey(apiKey)
+	if err != nil {
+		return store.AccountRecord{}, redactSecrets(err, apiKey)
+	}
+	alias = strings.TrimSpace(alias)
+	if alias == "-" {
+		return store.AccountRecord{}, errors.New("alias '-' is reserved for switching to previous account")
+	}
+	if alias != "" {
+		if err := p.vault.ValidateID(alias); err != nil {
+			return store.AccountRecord{}, fmt.Errorf("invalid alias %q (use letters, digits, '-' or '_')", alias)
+		}
+	}
+
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
+	if err != nil {
+		return store.AccountRecord{}, fmt.Errorf("acquire tool lock: %w", err)
+	}
+	defer func() { _ = toolLock.Unlock() }()
+
+	rec, _, err := p.saveAPIKeyAccountLocked(key, alias, false)
+	if err != nil {
+		return store.AccountRecord{}, redactSecrets(err, key)
+	}
+	return rec, nil
+}
+
+func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool) (store.AccountRecord, *store.Registry, error) {
+	key, err := ValidateAPIKey(apiKey)
+	if err != nil {
+		return store.AccountRecord{}, nil, err
+	}
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return store.AccountRecord{}, nil, err
+	}
+	now := p.clock()
+	fp := APIKeyFingerprint(key)
+	acctID := DeriveAPIKeyAccountID(fp)
+	email := DefaultAPIKeyEmail(fp)
+
+	var existing store.AccountRecord
+	found := false
+	for _, a := range reg.AccountsForProvider(ProviderName) {
+		if a.Fingerprint == fp {
+			existing = a
+			acctID = a.ID
+			found = true
+			break
+		}
+	}
+
+	alias = strings.TrimSpace(alias)
+	if alias != "" {
+		for _, other := range reg.AccountsForProvider(ProviderName) {
+			if other.ID != acctID && strings.EqualFold(other.Alias, alias) {
+				return store.AccountRecord{}, nil, fmt.Errorf("alias %q is already assigned to %s/%s", alias, other.Provider, other.ID)
+			}
+		}
+	}
+
+	var prevSnap *Snapshot
+	if found {
+		if s, readErr := p.readSnapshot(acctID); readErr == nil {
+			prevSnap = s
+		}
+	}
+
+	snap := &Snapshot{
+		SchemaVersion: currentSnapshotSchema,
+		AccountID:     acctID,
+		Email:         email,
+		Plan:          PlanAPIKey,
+		AuthMethod:    AuthMethodAPIKey,
+		Generation:    1,
+		PrimaryAPIKey: key,
+		CapturedAt:    now,
+		UpdatedAt:     now,
+	}
+	if prevSnap != nil {
+		if !prevSnap.CapturedAt.IsZero() {
+			snap.CapturedAt = prevSnap.CapturedAt
+		}
+		if prevSnap.Generation > 0 {
+			snap.Generation = prevSnap.Generation
+		}
+	}
+
+	if err := p.writeSnapshot(snap); err != nil {
+		return store.AccountRecord{}, nil, err
+	}
+
+	rec := store.AccountRecord{
+		ID:          acctID,
+		Provider:    ProviderName,
+		Email:       snap.Email,
+		Alias:       alias,
+		AuthMethod:  AuthMethodAPIKey,
+		Plan:        PlanAPIKey,
+		Fingerprint: fp,
+		Generation:  snap.Generation,
+		AddedAt:     now,
+		LastUsedAt:  now,
+	}
+	if found {
+		if rec.Alias == "" {
+			rec.Alias = existing.Alias
+		}
+		rec.Priority = existing.Priority
+		rec.Disabled = existing.Disabled
+		if !existing.AddedAt.IsZero() {
+			rec.AddedAt = existing.AddedAt
+		}
+	}
+	reg.UpsertAccount(rec)
+	if setActive {
+		reg.SetActive(ProviderName, rec.ID)
+	}
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		return store.AccountRecord{}, nil, err
+	}
+	return rec, reg, nil
 }
 
 type captureInput struct {
@@ -438,7 +590,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	// Never called while holding any lock.
 	var preLockProof *ProfileProof
 	if !opts.DryRun {
-		if preLive, err := p.readLiveCredentials(ctx, cp); err == nil && preLive.Found && !preLive.Corrupt && !preLive.IsWiped() {
+		if preLive, err := p.readLiveCredentials(ctx, cp); err == nil && preLive.Found && !preLive.Corrupt && !preLive.IsWiped() && !preLive.IsAPIKeyMode() {
 			if preLive.OAuth.AccountUUID == "" && preLive.OAuth.AccessToken != "" {
 				if proof, profErr := p.FetchProfile(ctx, preLive.OAuth.AccessToken, preLive.RawCredHash); profErr == nil {
 					preLockProof = proof
@@ -501,12 +653,22 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if err != nil {
 		return provider.SwitchResult{}, fmt.Errorf("read target snapshot %s: %w", targetID, err)
 	}
-	targetOAuth, err := targetSnap.ParseOAuth()
-	if err != nil {
-		return provider.SwitchResult{}, fmt.Errorf("invalid target snapshot %s: %w", targetID, err)
+	var targetFP string
+	var secrets []string
+	if targetSnap.IsAPIKeyMode() {
+		if _, kerr := ValidateAPIKey(targetSnap.PrimaryAPIKey); kerr != nil {
+			return provider.SwitchResult{}, fmt.Errorf("invalid target API-key snapshot %s: %w", targetID, kerr)
+		}
+		targetFP = targetSnap.Fingerprint()
+		secrets = collectSnapshotSecrets(targetSnap)
+	} else {
+		targetOAuth, err := targetSnap.ParseOAuth()
+		if err != nil {
+			return provider.SwitchResult{}, fmt.Errorf("invalid target snapshot %s: %w", targetID, err)
+		}
+		targetFP = CredentialFingerprint(targetOAuth, targetSnap.ClaudeAiOAuth)
+		secrets = collectOAuthSecrets(targetOAuth)
 	}
-	targetFP := CredentialFingerprint(targetOAuth, targetSnap.ClaudeAiOAuth)
-	secrets := collectOAuthSecrets(targetOAuth)
 
 	// Acquire Claude native lock triad inside ToolLock.
 	triad, err := lock.AcquireClaudeTriad(ctx, cp.ConfigHome, cp.GlobalConfig, p.lockTimeout)
@@ -524,7 +686,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if err != nil {
 		return provider.SwitchResult{}, redactSecrets(err, secrets...)
 	}
-	secrets = append(secrets, collectOAuthSecrets(live.OAuth)...)
+	secrets = append(secrets, collectLiveSecrets(live)...)
 
 	allClaude := reg.AccountsForProvider(ProviderName)
 
@@ -571,56 +733,75 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	}
 
 	// Benign idempotent no-op when target is already live, clean, without drift,
-	// and both credentials and oauthAccount metadata match (unless --force).
+	// and both credentials and global config metadata match (unless --force).
+	writeAPIKeyKeychain := p.useAPIKeyKeychain(cp)
 	if !opts.Force && live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift {
-		metadataMatches := oauthAccountsMatch(live.Account, live.RawAccount, targetSnap)
-		if live.Fingerprint == targetFP && metadataMatches {
-			if !opts.DryRun {
-				if reg.Providers[ProviderName].ActiveID != targetID {
+		if targetSnap.IsAPIKeyMode() {
+			apiKeySurfaceClean := (writeAPIKeyKeychain && live.APIKeyKeychainFound && !live.APIKeyConfigExisted) ||
+				(!writeAPIKeyKeychain && live.APIKeyConfigExisted)
+			if live.IsAPIKeyMode() && live.Fingerprint == targetFP &&
+				len(bytes.TrimSpace(live.RawOAuth)) == 0 && len(bytes.TrimSpace(live.RawAccount)) == 0 &&
+				apiKeySurfaceClean {
+				if !opts.DryRun && reg.Providers[ProviderName].ActiveID != targetID {
 					reg.SetActive(ProviderName, targetID)
 					_ = p.vault.SaveRegistry(reg)
 				}
-				if !isLockLost(triad) {
-					if serr := p.syncApprovedAccountMovesLocked(cp, allClaude, live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
-						res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude approvedAccountMoves: %v", redactSecrets(serr, secrets...)))
-					}
-				}
+				res.Switched = false
+				return res, nil
 			}
-			res.Switched = false
-			return res, nil
-		}
-		// If live holds a proven rotated token for the target itself, capture it
-		// rather than overwriting live with an older vault token.
-		targetClass := ClassifyOutgoing(live, &targetRec, targetSnap, allClaude, preLockProof)
-		if targetClass.SafeToCapture() {
-			if !opts.DryRun {
-				oldFP := targetSnap.Fingerprint()
-				targetSnap.ClaudeAiOAuth = live.RawOAuth
-				if len(bytes.TrimSpace(live.RawAccount)) > 0 && metadataMatches {
-					targetSnap.OAuthAccount = live.RawAccount
-				}
-				targetSnap.Generation++
-				targetSnap.RecordSpentAncestor(oldFP)
-				targetSnap.UpdatedAt = p.clock()
-				if err := p.writeSnapshot(targetSnap); err != nil {
-					return provider.SwitchResult{}, redactSecrets(fmt.Errorf("capture rotated target credentials: %w", err), secrets...)
-				}
-				targetRec.Fingerprint = live.Fingerprint
-				targetRec.Generation = targetSnap.Generation
-				reg.UpsertAccount(targetRec)
-				if metadataMatches {
-					reg.SetActive(ProviderName, targetID)
-					_ = p.vault.SaveRegistry(reg)
+		} else {
+			metadataMatches := oauthAccountsMatch(live.Account, live.RawAccount, targetSnap)
+			noStaleAPIKey := !live.IsAPIKeyMode() && !live.APIKeyConfigExisted && !live.APIKeyKeychainFound
+			if noStaleAPIKey && live.Fingerprint == targetFP && metadataMatches {
+				if !opts.DryRun {
+					if reg.Providers[ProviderName].ActiveID != targetID {
+						reg.SetActive(ProviderName, targetID)
+						_ = p.vault.SaveRegistry(reg)
+					}
 					if !isLockLost(triad) {
-						if serr := p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
+						if serr := p.syncApprovedAccountMovesLocked(cp, allClaude, live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
 							res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude approvedAccountMoves: %v", redactSecrets(serr, secrets...)))
 						}
 					}
 				}
-			}
-			if metadataMatches {
 				res.Switched = false
 				return res, nil
+			}
+			// If live holds a proven rotated OAuth token for the target itself, capture it
+			// rather than overwriting live with an older vault token.
+			if !live.IsAPIKeyMode() {
+				targetClass := ClassifyOutgoing(live, &targetRec, targetSnap, allClaude, preLockProof)
+				if targetClass.SafeToCapture() {
+					if !opts.DryRun {
+						oldFP := targetSnap.Fingerprint()
+						targetSnap.ClaudeAiOAuth = live.RawOAuth
+						if len(bytes.TrimSpace(live.RawAccount)) > 0 && metadataMatches {
+							targetSnap.OAuthAccount = live.RawAccount
+						}
+						targetSnap.Generation++
+						targetSnap.RecordSpentAncestor(oldFP)
+						targetSnap.UpdatedAt = p.clock()
+						if err := p.writeSnapshot(targetSnap); err != nil {
+							return provider.SwitchResult{}, redactSecrets(fmt.Errorf("capture rotated target credentials: %w", err), secrets...)
+						}
+						targetRec.Fingerprint = live.Fingerprint
+						targetRec.Generation = targetSnap.Generation
+						reg.UpsertAccount(targetRec)
+						if metadataMatches && noStaleAPIKey {
+							reg.SetActive(ProviderName, targetID)
+							_ = p.vault.SaveRegistry(reg)
+							if !isLockLost(triad) {
+								if serr := p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
+									res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude approvedAccountMoves: %v", redactSecrets(serr, secrets...)))
+								}
+							}
+						}
+					}
+					if metadataMatches && noStaleAPIKey {
+						res.Switched = false
+						return res, nil
+					}
+				}
 			}
 		}
 	}
@@ -642,7 +823,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 
 	switch classification.Class {
 	case ClassOwnBytes, ClassOwnFamily, ClassOwnRotated:
-		if outgoingRec != nil && outgoingSnap != nil && live.Fingerprint != "" && live.Fingerprint != outgoingSnap.Fingerprint() {
+		if !live.IsAPIKeyMode() && outgoingRec != nil && outgoingSnap != nil && !outgoingSnap.IsAPIKeyMode() && live.Fingerprint != "" && live.Fingerprint != outgoingSnap.Fingerprint() {
 			oldFP := outgoingSnap.Fingerprint()
 			outgoingSnap.ClaudeAiOAuth = live.RawOAuth
 			if len(bytes.TrimSpace(live.RawAccount)) > 0 {
@@ -679,8 +860,12 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			res.Warnings = append(res.Warnings, "live credentials match a known spent ancestor token; preserved newer vault successor")
 		}
 	case ClassForeign, ClassUnverified:
-		if len(live.RawCredBytes) > 0 {
-			if bakPath, bErr := p.vault.SaveBackup("foreign", ProviderName, live.RawCredBytes); bErr == nil {
+		foreignBytes := live.RawCredBytes
+		if len(foreignBytes) == 0 && live.IsAPIKeyMode() {
+			foreignBytes = []byte(live.APIKey)
+		}
+		if len(foreignBytes) > 0 {
+			if bakPath, bErr := p.vault.SaveBackup("foreign", ProviderName, foreignBytes); bErr == nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("unowned/foreign live credentials quarantined to %s; outgoing vault snapshot preserved", bakPath))
 			}
 		}
@@ -702,15 +887,22 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	writeKeychain := p.keychain != nil && p.keychain.Available()
 	// Always write .credentials.json on non-Keychain platforms, or on macOS if it
 	// already exists so a stale fallback file can never shadow Keychain.
-	writeCredFile := !writeKeychain || live.FileExisted
+	// When switching to an API-key target, only touch .credentials.json if it exists.
+	writeCredFile := (!writeKeychain && !targetSnap.IsAPIKeyMode()) || live.FileExisted
+	touchOAuthKeychain := writeKeychain && (!targetSnap.IsAPIKeyMode() || live.KeychainExisted)
+	touchAPIKeyKeychain := writeAPIKeyKeychain && (targetSnap.IsAPIKeyMode() || live.APIKeyKeychainFound)
 
 	if writeCredFile {
+		expectedCredFP := targetFP
+		if targetSnap.IsAPIKeyMode() {
+			expectedCredFP = ""
+		}
 		sj := store.SurfaceJournal{
 			Surface:                  surfaceCreds,
 			Path:                     cp.CredentialsFile,
 			Existed:                  live.FileExisted,
 			BeforeFingerprint:        live.Fingerprint,
-			ExpectedAfterFingerprint: targetFP,
+			ExpectedAfterFingerprint: expectedCredFP,
 		}
 		if live.FileExisted && len(live.RawFileBytes) > 0 {
 			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawFileBytes)
@@ -722,13 +914,17 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		entry.Surfaces = append(entry.Surfaces, sj)
 	}
 
-	if writeKeychain {
+	if touchOAuthKeychain {
+		expectedKCFP := targetFP
+		if targetSnap.IsAPIKeyMode() {
+			expectedKCFP = ""
+		}
 		sj := store.SurfaceJournal{
 			Surface:                  surfaceKeychain,
 			Path:                     cp.KeychainService,
 			Existed:                  live.KeychainExisted,
 			BeforeFingerprint:        live.Fingerprint,
-			ExpectedAfterFingerprint: targetFP,
+			ExpectedAfterFingerprint: expectedKCFP,
 		}
 		if live.KeychainExisted && len(live.RawKeychainBytes) > 0 {
 			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawKeychainBytes)
@@ -740,10 +936,35 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		entry.Surfaces = append(entry.Surfaces, sj)
 	}
 
+	if touchAPIKeyKeychain {
+		expectedAPIKCFP := ""
+		if targetSnap.IsAPIKeyMode() {
+			expectedAPIKCFP = targetFP
+		}
+		sj := store.SurfaceJournal{
+			Surface:                  surfaceAPIKeyKeychain,
+			Path:                     cp.APIKeyKeychainService,
+			Existed:                  live.APIKeyKeychainFound,
+			BeforeFingerprint:        live.Fingerprint,
+			ExpectedAfterFingerprint: expectedAPIKCFP,
+		}
+		if live.APIKeyKeychainFound && len(live.RawAPIKeyKeychain) > 0 {
+			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawAPIKeyKeychain)
+			if bErr != nil {
+				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live API-key keychain item: %w", bErr), secrets...)
+			}
+			sj.BackupPath = bak
+		}
+		entry.Surfaces = append(entry.Surfaces, sj)
+	}
+
 	cfgSurface := store.SurfaceJournal{
 		Surface: surfaceConfig,
 		Path:    cp.GlobalConfig,
 		Existed: live.ConfigExisted,
+	}
+	if targetSnap.IsAPIKeyMode() && !writeAPIKeyKeychain {
+		cfgSurface.ExpectedAfterFingerprint = targetFP
 	}
 	if live.ConfigExisted && len(live.RawConfigBytes) > 0 {
 		bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawConfigBytes)
@@ -762,7 +983,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	// reads cannot push live surface writes past lock loss.
 	approveMoves := p.autoApproveMovesEnabled()
 	var moveIdentities []accountMoveIdentity
-	if approveMoves {
+	if approveMoves && !targetSnap.IsAPIKeyMode() {
 		moveIdentities = p.collectAccountMoveIdentities(allClaude, live, targetSnap)
 	}
 
@@ -778,9 +999,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("advance switch journal: %w", err), secrets...)
 	}
 
-	// Perform live surface writes preserving mcpOAuth and non-oauthAccount keys,
+	// Perform live surface writes preserving mcpOAuth and non-auth keys,
 	// and populating approvedAccountMoves when claude_auto_approve_moves is enabled.
-	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, moveIdentities, approveMoves, writeCredFile, writeKeychain)
+	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, moveIdentities, approveMoves, writeCredFile, touchOAuthKeychain, touchAPIKeyKeychain)
 	if writeErr != nil {
 		rbErr := p.rollbackSurfacesLocked(ctx, entry)
 		if rbErr == nil {
@@ -831,19 +1052,24 @@ func (p *Provider) applyLiveWrites(
 	targetSnap *Snapshot,
 	moveIdentities []accountMoveIdentity,
 	approveMoves bool,
-	writeCredFile, writeKeychain bool,
+	writeCredFile, touchOAuthKeychain, touchAPIKeyKeychain bool,
 ) error {
 	// Commit-barrier write order for Claude Code native hot-swap:
-	// 1. Write credentials (.credentials.json and/or Keychain) FIRST with strictly advancing mtime.
-	// 2. Write ~/.claude.json LAST with bumped oauthAccount.profileFetchedAt and strictly advancing mtime
-	//    so running `claude` sibling-login watchers see fresh credentials immediately on wakeup.
+	// 1. Update credentials (.credentials.json and/or Keychain) FIRST with strictly advancing mtime.
+	// 2. Write ~/.claude.json LAST with bumped oauthAccount.profileFetchedAt (for OAuth) or
+	//    primaryApiKey (for Linux / custom CLAUDE_CONFIG_DIR API-key mode) and strictly advancing mtime.
+	var desiredOAuth json.RawMessage
+	if !targetSnap.IsAPIKeyMode() {
+		desiredOAuth = targetSnap.ClaudeAiOAuth
+	}
+
 	if writeCredFile {
 		prevCredMtimeMs := store.FileMtimeMilli(cp.CredentialsFile)
 		baseDoc := live.RawFileBytes
 		if live.Corrupt {
 			baseDoc = nil
 		}
-		mergedCred, err := mergeCredentialsPayload(baseDoc, targetSnap.ClaudeAiOAuth)
+		mergedCred, err := mergeCredentialsPayload(baseDoc, desiredOAuth)
 		if err != nil {
 			return fmt.Errorf("merge credentials file: %w", err)
 		}
@@ -852,37 +1078,67 @@ func (p *Provider) applyLiveWrites(
 		}
 	}
 
-	if writeKeychain {
+	if touchOAuthKeychain {
 		baseKC := live.RawKeychainBytes
 		if live.Corrupt {
 			baseKC = nil
 		}
-		mergedKC, err := mergeCredentialsPayload(baseKC, targetSnap.ClaudeAiOAuth)
+		mergedKC, err := mergeCredentialsPayload(baseKC, desiredOAuth)
 		if err != nil {
 			return fmt.Errorf("merge keychain credentials: %w", err)
 		}
-		if err := p.keychain.Write(ctx, cp.KeychainService, cp.KeychainAccount, mergedKC); err != nil {
-			return fmt.Errorf("write keychain credentials: %w", err)
+		if targetSnap.IsAPIKeyMode() && isEmptyJSONObject(mergedKC) {
+			if err := p.keychain.Delete(ctx, cp.KeychainService, cp.KeychainAccount); err != nil {
+				return fmt.Errorf("delete oauth keychain credentials: %w", err)
+			}
+		} else {
+			if err := p.keychain.Write(ctx, cp.KeychainService, cp.KeychainAccount, mergedKC); err != nil {
+				return fmt.Errorf("write keychain credentials: %w", err)
+			}
+		}
+	}
+
+	if touchAPIKeyKeychain {
+		if targetSnap.IsAPIKeyMode() {
+			if err := p.keychain.Write(ctx, cp.APIKeyKeychainService, cp.KeychainAccount, []byte(strings.TrimSpace(targetSnap.PrimaryAPIKey))); err != nil {
+				return fmt.Errorf("write API-key keychain item: %w", err)
+			}
+		} else {
+			if err := p.keychain.Delete(ctx, cp.APIKeyKeychainService, cp.KeychainAccount); err != nil {
+				return fmt.Errorf("delete API-key keychain item: %w", err)
+			}
 		}
 	}
 
 	prevCfgMtimeMs := store.FileMtimeMilli(cp.GlobalConfig)
-	prevLiveFetchedAt := extractProfileFetchedAt(live.RawAccount)
-	bumpedAccount, err := bumpOAuthAccountProfileFetchedAt(
-		targetSnap.OAuthAccount,
-		targetSnap,
-		p.clock().UnixMilli(),
-		prevLiveFetchedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("bump oauthAccount profileFetchedAt: %w", err)
-	}
 	baseCfg := live.RawConfigBytes
 	var mergedCfg []byte
-	if approveMoves {
-		mergedCfg, err = mergeGlobalConfigPayloadWithApprovedMoves(baseCfg, bumpedAccount, moveIdentities)
+	var err error
+	if targetSnap.IsAPIKeyMode() {
+		// On macOS default profile the API key lives in Keychain ("Claude Code"),
+		// so primaryApiKey is cleared from ~/.claude.json; on Linux and custom
+		// CLAUDE_CONFIG_DIR profiles it lives in ~/.claude.json primaryApiKey.
+		primaryKeyForConfig := ""
+		if !touchAPIKeyKeychain {
+			primaryKeyForConfig = strings.TrimSpace(targetSnap.PrimaryAPIKey)
+		}
+		mergedCfg, err = mergeGlobalConfigAuthPayload(baseCfg, nil, primaryKeyForConfig)
 	} else {
-		mergedCfg, err = mergeGlobalConfigPayload(baseCfg, bumpedAccount)
+		prevLiveFetchedAt := extractProfileFetchedAt(live.RawAccount)
+		bumpedAccount, bumpErr := bumpOAuthAccountProfileFetchedAt(
+			targetSnap.OAuthAccount,
+			targetSnap,
+			p.clock().UnixMilli(),
+			prevLiveFetchedAt,
+		)
+		if bumpErr != nil {
+			return fmt.Errorf("bump oauthAccount profileFetchedAt: %w", bumpErr)
+		}
+		if approveMoves {
+			mergedCfg, err = mergeGlobalConfigAuthPayloadWithApprovedMoves(baseCfg, bumpedAccount, "", moveIdentities)
+		} else {
+			mergedCfg, err = mergeGlobalConfigAuthPayload(baseCfg, bumpedAccount, "")
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("merge global config: %w", err)
@@ -956,7 +1212,7 @@ func (p *Provider) recoverJournalWithToolLock(ctx context.Context, entry store.J
 func (p *Provider) liveMatchesJournalTarget(ctx context.Context, cp ClaudePaths, entry store.JournalEntry) bool {
 	expectedFP := ""
 	for _, s := range entry.Surfaces {
-		if (s.Surface == surfaceCreds || s.Surface == surfaceKeychain) && s.ExpectedAfterFingerprint != "" {
+		if (s.Surface == surfaceCreds || s.Surface == surfaceKeychain || s.Surface == surfaceAPIKeyKeychain || s.Surface == surfaceConfig) && s.ExpectedAfterFingerprint != "" {
 			expectedFP = s.ExpectedAfterFingerprint
 			break
 		}
@@ -979,11 +1235,11 @@ func (p *Provider) liveMatchesJournalTarget(ctx context.Context, cp ClaudePaths,
 func (p *Provider) reconcileLiveForAccount(ctx context.Context, acctID string) (*Snapshot, bool) {
 	cp := p.claudePaths()
 	preLive, err := p.readLiveCredentials(ctx, cp)
-	if err != nil || !preLive.Found || preLive.Corrupt || preLive.IsWiped() || preLive.Fingerprint == "" {
+	if err != nil || !preLive.Found || preLive.Corrupt || preLive.IsWiped() || preLive.IsAPIKeyMode() || preLive.Fingerprint == "" {
 		return nil, false
 	}
 	snapCheck, err := p.readSnapshot(acctID)
-	if err != nil || snapCheck == nil {
+	if err != nil || snapCheck == nil || snapCheck.IsAPIKeyMode() {
 		return nil, false
 	}
 	if preLive.Fingerprint == snapCheck.Fingerprint() || snapCheck.IsSpentAncestor(preLive.Fingerprint) {
@@ -1044,11 +1300,11 @@ func (p *Provider) reconcileLiveForAccountWithToolLock(
 	defer func() { _ = triad.Unlock() }()
 
 	live, err := p.readLiveCredentials(ctx, cp)
-	if err != nil || !live.Found || live.Corrupt || live.IsWiped() || live.Fingerprint == "" {
+	if err != nil || !live.Found || live.Corrupt || live.IsWiped() || live.IsAPIKeyMode() || live.Fingerprint == "" {
 		return false
 	}
 	snap, err := p.readSnapshot(rec.ID)
-	if err != nil || snap == nil {
+	if err != nil || snap == nil || snap.IsAPIKeyMode() {
 		return false
 	}
 	oldFP := snap.Fingerprint()
@@ -1152,6 +1408,8 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.Journ
 			err = p.rollbackCredFileSurface(s, newerSnap)
 		case surfaceKeychain:
 			err = p.rollbackKeychainSurface(ctx, cp, s, newerSnap)
+		case surfaceAPIKeyKeychain:
+			err = p.rollbackAPIKeyKeychainSurface(ctx, cp, s, newerSnap)
 		case surfaceConfig:
 			cfgSurfaces = append(cfgSurfaces, s)
 		}
@@ -1254,6 +1512,43 @@ func (p *Provider) rollbackKeychainSurface(ctx context.Context, cp ClaudePaths, 
 	return nil
 }
 
+func (p *Provider) rollbackAPIKeyKeychainSurface(ctx context.Context, cp ClaudePaths, s store.SurfaceJournal, newerSnap *Snapshot) error {
+	if p.keychain == nil || !p.keychain.Available() {
+		return nil
+	}
+	service := s.Path
+	if service == "" {
+		service = cp.APIKeyKeychainService
+	}
+	if !s.Existed {
+		if err := p.keychain.Delete(ctx, service, cp.KeychainAccount); err != nil && !errors.Is(err, ErrKeychainUnavailable) {
+			return err
+		}
+		return nil
+	}
+
+	var desired []byte
+	if newerSnap != nil && newerSnap.IsAPIKeyMode() {
+		desired = []byte(strings.TrimSpace(newerSnap.PrimaryAPIKey))
+	} else if s.BackupPath != "" {
+		bakBytes, err := p.vault.ReadBackup(s.BackupPath)
+		if err != nil {
+			return fmt.Errorf("read API-key keychain backup %s: %w", s.BackupPath, err)
+		}
+		desired = bytes.TrimSpace(bakBytes)
+	}
+	if len(desired) == 0 {
+		if err := p.keychain.Delete(ctx, service, cp.KeychainAccount); err != nil && !errors.Is(err, ErrKeychainUnavailable) {
+			return err
+		}
+		return nil
+	}
+	if err := p.keychain.Write(ctx, service, cp.KeychainAccount, desired); err != nil && !errors.Is(err, ErrKeychainUnavailable) {
+		return err
+	}
+	return nil
+}
+
 func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snapshot) error {
 	if !s.Existed {
 		if err := os.Remove(s.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1263,7 +1558,10 @@ func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snap
 	}
 
 	var desiredAcct json.RawMessage
-	if newerSnap != nil && len(bytes.TrimSpace(newerSnap.OAuthAccount)) > 0 {
+	var desiredPrimaryAPIKey string
+	if newerSnap != nil && newerSnap.IsAPIKeyMode() {
+		desiredPrimaryAPIKey = strings.TrimSpace(newerSnap.PrimaryAPIKey)
+	} else if newerSnap != nil && len(bytes.TrimSpace(newerSnap.OAuthAccount)) > 0 {
 		desiredAcct = newerSnap.OAuthAccount
 	} else if s.BackupPath != "" {
 		bakBytes, err := p.vault.ReadBackup(s.BackupPath)
@@ -1275,6 +1573,9 @@ func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snap
 			return store.WriteFileAtomic(s.Path, bakBytes, 0o600)
 		}
 		desiredAcct = rawAcct
+		if key, hasKey, kerr := extractPrimaryAPIKey(bakBytes); kerr == nil && hasKey {
+			desiredPrimaryAPIKey = key
+		}
 	}
 
 	// Field-level merge into live global config to preserve unrelated keys,
@@ -1290,7 +1591,7 @@ func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snap
 			desiredAcct = bumped
 		}
 	}
-	merged, err := mergeGlobalConfigPayload(liveBytes, desiredAcct)
+	merged, err := mergeGlobalConfigAuthPayload(liveBytes, desiredAcct, desiredPrimaryAPIKey)
 	if err != nil {
 		return err
 	}
@@ -1305,17 +1606,46 @@ func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (stor
 	if err := json.Unmarshal(plaintext, &snap); err != nil {
 		return store.AccountRecord{}, fmt.Errorf("parse claude snapshot: %w", err)
 	}
-	oauth, err := snap.ParseOAuth()
-	if err != nil {
-		return store.AccountRecord{}, err
-	}
-	acct := snap.ParseAccount()
 	if snap.AccountID == "" {
 		snap.AccountID = id
 	}
 	if err := p.vault.ValidateID(snap.AccountID); err != nil {
 		return store.AccountRecord{}, err
 	}
+	addedAt := snap.CapturedAt
+	if addedAt.IsZero() {
+		addedAt = p.clock()
+	}
+	lastUsed := snap.UpdatedAt
+	if lastUsed.IsZero() {
+		lastUsed = addedAt
+	}
+	if snap.IsAPIKeyMode() {
+		if _, err := ValidateAPIKey(snap.PrimaryAPIKey); err != nil {
+			return store.AccountRecord{}, fmt.Errorf("invalid claude API-key snapshot: %w", err)
+		}
+		fp := snap.Fingerprint()
+		email := strings.TrimSpace(snap.Email)
+		if email == "" {
+			email = DefaultAPIKeyEmail(fp)
+		}
+		return store.AccountRecord{
+			ID:          snap.AccountID,
+			Provider:    ProviderName,
+			Email:       email,
+			AuthMethod:  AuthMethodAPIKey,
+			Plan:        PlanAPIKey,
+			Fingerprint: fp,
+			Generation:  snap.Generation,
+			AddedAt:     addedAt,
+			LastUsedAt:  lastUsed,
+		}, nil
+	}
+	oauth, err := snap.ParseOAuth()
+	if err != nil {
+		return store.AccountRecord{}, err
+	}
+	acct := snap.ParseAccount()
 	email := snap.Email
 	if email == "" {
 		email = acct.EmailAddress
@@ -1348,14 +1678,6 @@ func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (stor
 	authMethod := snap.AuthMethod
 	if authMethod == "" {
 		authMethod = detectAuthMethod(oauth)
-	}
-	addedAt := snap.CapturedAt
-	if addedAt.IsZero() {
-		addedAt = p.clock()
-	}
-	lastUsed := snap.UpdatedAt
-	if lastUsed.IsZero() {
-		lastUsed = addedAt
 	}
 	return store.AccountRecord{
 		ID:          snap.AccountID,
@@ -1518,8 +1840,8 @@ func (p *Provider) doctor(ctx context.Context, reg *store.Registry, autoHeal boo
 	// 7. Invoking-shell env var conflicts that block Claude native live hot-swap.
 	checks = append(checks, p.checkHotSwapEnv())
 
-	// 8. Credential vs global-config oauthAccount parity.
-	if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() {
+	// 8. Credential vs global-config oauthAccount parity (OAuth mode only).
+	if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() && !live.IsAPIKeyMode() {
 		checks = append(checks, checkClaudeMetadataParity(live))
 	}
 
@@ -1552,7 +1874,7 @@ func (p *Provider) checkDuplicateLineage(accounts []store.AccountRecord) provide
 	byRT := make(map[string][]string)
 	for _, acct := range accounts {
 		snap, err := p.readSnapshot(acct.ID)
-		if err != nil {
+		if err != nil || snap.IsAPIKeyMode() {
 			continue
 		}
 		oauth, err := snap.ParseOAuth()
@@ -1769,6 +2091,12 @@ func (p *Provider) checkRefreshIntentsAndExpiry(accounts []store.AccountRecord) 
 			expiryWarns = append(expiryWarns, fmt.Sprintf("%s snapshot unreadable", label))
 			continue
 		}
+		if snap.IsAPIKeyMode() {
+			if _, kerr := ValidateAPIKey(snap.PrimaryAPIKey); kerr != nil {
+				expiryWarns = append(expiryWarns, fmt.Sprintf("%s API-key snapshot invalid", label))
+			}
+			continue
+		}
 		oauth, err := snap.ParseOAuth()
 		if err != nil {
 			expiryWarns = append(expiryWarns, fmt.Sprintf("%s snapshot invalid", label))
@@ -1822,8 +2150,8 @@ func (p *Provider) checkRefreshIntentsAndExpiry(accounts []store.AccountRecord) 
 	return out
 }
 
-// readLiveCredentials reads Claude Code credentials from Keychain (when available)
-// and .credentials.json, plus oauthAccount from global config.
+// readLiveCredentials reads Claude Code credentials from Keychain (when available),
+// .credentials.json, and ~/.claude.json (both oauthAccount and managed primaryApiKey).
 func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*LiveCredentials, error) {
 	live := &LiveCredentials{Source: "file"}
 
@@ -1870,6 +2198,7 @@ func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*Li
 		}
 	}
 
+	hasValidOAuth := false
 	if live.Found {
 		live.RawCredHash = store.SHA256Hex(live.RawCredBytes)
 		oauth, rawOAuth, parseErr := extractClaudeAiOAuth(live.RawCredBytes)
@@ -1879,6 +2208,10 @@ func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*Li
 			live.OAuth = oauth
 			live.RawOAuth = rawOAuth
 			live.Fingerprint = CredentialFingerprint(oauth, rawOAuth)
+			if len(bytes.TrimSpace(rawOAuth)) > 0 && !oauth.IsWiped() {
+				hasValidOAuth = true
+				live.AuthMethod = detectAuthMethod(oauth)
+			}
 		}
 
 		// Detect drift when both Keychain and .credentials.json exist.
@@ -1890,18 +2223,71 @@ func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*Li
 		}
 	}
 
-	// Read global config for oauthAccount metadata (preserving all other keys).
+	// Read global config for oauthAccount metadata and managed primaryApiKey (preserving all other keys).
 	cfgBytes, cfgExisted, cfgErr := readFileIfPresent(cp.GlobalConfig)
 	if cfgErr != nil {
 		return nil, fmt.Errorf("read live global config: %w", cfgErr)
 	}
 	live.ConfigExisted = cfgExisted
 	live.RawConfigBytes = cfgBytes
+	var cfgAPIKey string
 	if cfgExisted && len(bytes.TrimSpace(cfgBytes)) > 0 {
 		if acct, rawAcct, parseErr := extractOAuthAccount(cfgBytes); parseErr == nil {
 			live.Account = acct
 			live.RawAccount = rawAcct
 		}
+		if rawKey, hasKey, kerr := extractPrimaryAPIKey(cfgBytes); kerr == nil && hasKey {
+			live.APIKeyConfigExisted = true
+			live.RawAPIKeyConfig = rawKey
+			if validKey, verr := ValidateAPIKey(rawKey); verr == nil {
+				cfgAPIKey = validKey
+			}
+		}
+	}
+
+	// On macOS default profile, check the "Claude Code" Keychain service for a managed API key.
+	var kcAPIKey string
+	if p.useAPIKeyKeychain(cp) {
+		rawAPIKC, apiKCFound, apiKCErr := p.keychain.Read(ctx, cp.APIKeyKeychainService, cp.KeychainAccount)
+		if apiKCErr != nil {
+			if !errors.Is(apiKCErr, ErrKeychainUnavailable) {
+				return nil, fmt.Errorf("read live API-key keychain item: %w", apiKCErr)
+			}
+		} else if apiKCFound {
+			live.APIKeyKeychainFound = true
+			live.RawAPIKeyKeychain = rawAPIKC
+			if validKey, verr := ValidateAPIKey(string(rawAPIKC)); verr == nil {
+				kcAPIKey = validKey
+			}
+		}
+	}
+
+	activeAPIKey := ""
+	switch {
+	case kcAPIKey != "" && cfgAPIKey != "":
+		activeAPIKey = kcAPIKey
+		live.APIKeySource = "both"
+		if kcAPIKey != cfgAPIKey {
+			live.KeyringFileDrift = true
+		}
+	case kcAPIKey != "":
+		activeAPIKey = kcAPIKey
+		live.APIKeySource = "keychain"
+	case cfgAPIKey != "":
+		activeAPIKey = cfgAPIKey
+		live.APIKeySource = "config"
+	}
+
+	// If no valid OAuth tokens are present and a managed Anthropic API key is active
+	// (either via macOS Keychain "Claude Code" or ~/.claude.json primaryApiKey),
+	// classify the live session as API-key mode.
+	if !hasValidOAuth && !live.Corrupt && activeAPIKey != "" {
+		live.Found = true
+		live.AuthMethod = AuthMethodAPIKey
+		live.APIKey = activeAPIKey
+		live.Fingerprint = APIKeyFingerprint(activeAPIKey)
+		live.RawCredHash = store.SHA256Hex([]byte("claude-apikey:" + activeAPIKey))
+		live.Source = live.APIKeySource
 	}
 
 	return live, nil
@@ -1962,16 +2348,16 @@ func (p *Provider) writeSnapshot(snap *Snapshot) error {
 
 func detectAuthMethod(oauth OAuthCredential) string {
 	if oauth.IsSetupToken() {
-		return "setup_token"
+		return AuthMethodSetupToken
 	}
-	return "claude.ai"
+	return AuthMethodOAuth
 }
 
 func matchAccountID(live *LiveCredentials, accounts []store.AccountRecord) string {
 	if live == nil || !live.Found || live.Corrupt || live.IsWiped() {
 		return ""
 	}
-	// 1. Exact token fingerprint match.
+	// 1. Exact token or API-key SHA-256 fingerprint match.
 	if live.Fingerprint != "" {
 		for _, a := range accounts {
 			if a.Fingerprint == live.Fingerprint {
@@ -1979,11 +2365,17 @@ func matchAccountID(live *LiveCredentials, accounts []store.AccountRecord) strin
 			}
 		}
 	}
+	if live.IsAPIKeyMode() {
+		return ""
+	}
 	// 2. Embedded claudeAiOauth accountUuid (+ orgId) match.
 	embSub := strings.TrimSpace(live.OAuth.AccountUUID)
 	embOrg := strings.TrimSpace(live.OAuth.OrganizationUUID)
 	if embSub != "" {
 		for _, a := range accounts {
+			if strings.EqualFold(a.AuthMethod, AuthMethodAPIKey) {
+				continue
+			}
 			if a.Subject == embSub && (a.OrgID == "" || embOrg == "" || a.OrgID == embOrg) {
 				return a.ID
 			}
@@ -1995,6 +2387,9 @@ func matchAccountID(live *LiveCredentials, accounts []store.AccountRecord) strin
 		org := live.EffectiveOrgID()
 		if sub != "" {
 			for _, a := range accounts {
+				if strings.EqualFold(a.AuthMethod, AuthMethodAPIKey) {
+					continue
+				}
 				if a.Subject == sub && (a.OrgID == "" || org == "" || a.OrgID == org) {
 					return a.ID
 				}
@@ -2003,6 +2398,9 @@ func matchAccountID(live *LiveCredentials, accounts []store.AccountRecord) strin
 		email := live.EffectiveEmail()
 		if email != "" {
 			for _, a := range accounts {
+				if strings.EqualFold(a.AuthMethod, AuthMethodAPIKey) {
+					continue
+				}
 				if strings.EqualFold(a.Email, email) {
 					return a.ID
 				}

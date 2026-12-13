@@ -215,3 +215,56 @@ func ReadPassphrase(
 	}
 	return []byte(pass), nil
 }
+
+// ReadAPIKey retrieves an API key safely without accepting secrets on argv.
+// Precedence: --api-key-env <VAR> > --api-key-stdin (or non-TTY stdin) > no-echo TTY prompt.
+func ReadAPIKey(
+	in io.Reader,
+	errOut io.Writer,
+	envVar string,
+	fromStdin bool,
+	getenv func(string) string,
+	isTTY bool,
+) (string, error) {
+	envName := strings.TrimSpace(envVar)
+	if envName != "" {
+		if getenv == nil {
+			return "", fmt.Errorf("environment variable %s is unavailable", envName)
+		}
+		val := strings.TrimSpace(getenv(envName))
+		if val == "" {
+			return "", fmt.Errorf("environment variable %s is empty or unset", envName)
+		}
+		return val, nil
+	}
+	if fromStdin || !isTTY {
+		reader := bufio.NewReader(in)
+		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("read API key from stdin: %w", err)
+		}
+		key := strings.TrimSpace(line)
+		if key == "" {
+			return "", errors.New("API key from stdin is empty (pipe the key to stdin, pass --api-key-env <VAR>, or run interactively)")
+		}
+		return key, nil
+	}
+	restore, err := disableTTYEcho(in)
+	if err != nil {
+		return "", errors.New("cannot disable terminal echo for API key prompt; use --api-key-env <VAR> or pipe via --api-key-stdin")
+	}
+	defer restore()
+
+	reader := bufio.NewReader(in)
+	_, _ = fmt.Fprint(errOut, "Enter Anthropic API key: ")
+	line, err := reader.ReadString('\n')
+	_, _ = fmt.Fprintln(errOut)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read API key: %w", err)
+	}
+	key := strings.TrimSpace(line)
+	if key == "" {
+		return "", errors.New("API key must not be empty")
+	}
+	return key, nil
+}

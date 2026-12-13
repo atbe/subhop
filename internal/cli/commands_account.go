@@ -671,6 +671,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
+	includeAPIKey := fs.Bool("include-api-key", a.Settings.AutoIncludeAPIKey, "with --best, allow API-key accounts strictly as last-resort fallback")
 	dryRun := fs.Bool("dry-run", false, "preview switch without mutating live credentials")
 	force := fs.Bool("force", false, "quarantine corrupt/foreign live credentials and (with --reload) interrupt busy panes")
 	syncDesktop := fs.Bool("sync-desktop", false, "sync Antigravity Desktop profile in addition to CLI")
@@ -772,15 +773,16 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 			}
 		}
 		return a.executeBest(ctx, g, bestCommandOptions{
-			Provider:     provFilter,
-			AllProviders: allProviders,
-			Strategy:     *strategyFlag,
-			Bucket:       *bucketFlag,
-			MinPct:       *minPctFlag,
-			HasMinPct:    flagWasSet(fs, "min-pct"),
-			DryRun:       *dryRun,
-			SwitchOpts:   swOpts,
-			ReloadReq:    reloadReq,
+			Provider:      provFilter,
+			AllProviders:  allProviders,
+			Strategy:      *strategyFlag,
+			Bucket:        *bucketFlag,
+			MinPct:        *minPctFlag,
+			HasMinPct:     flagWasSet(fs, "min-pct"),
+			IncludeAPIKey: *includeAPIKey,
+			DryRun:        *dryRun,
+			SwitchOpts:    swOpts,
+			ReloadReq:     reloadReq,
 		})
 	}
 
@@ -878,8 +880,16 @@ func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("add")
 	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to adopt live session from (claude|agy|codex)")
 	aliasFlag := fs.String("alias", "", "short alias for the account")
+	apiKeyFlag := fs.Bool("api-key", false, "add a managed API-key account (reads key from --api-key-env, stdin, or no-echo prompt)")
+	apiKeyEnv := fs.String("api-key-env", "", "environment variable containing the API key (implies --api-key)")
+	apiKeyStdin := fs.Bool("api-key-stdin", false, "read the API key from stdin (implies --api-key)")
+	activate := fs.Bool("activate", false, "with --api-key, immediately switch to the newly added API-key account")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
-	if err := fs.Parse(reorderFlags(args, map[string]bool{"provider": true, "alias": true})); err != nil {
+	if err := fs.Parse(reorderFlags(args, map[string]bool{
+		"provider":    true,
+		"alias":       true,
+		"api-key-env": true,
+	})); err != nil {
 		return 2
 	}
 	g.JSON = *jsonOut
@@ -892,6 +902,53 @@ func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 2, err)
 	}
+
+	useAPIKey := *apiKeyFlag || strings.TrimSpace(*apiKeyEnv) != "" || *apiKeyStdin
+	if useAPIKey {
+		adder, ok := p.(provider.APIKeyAdder)
+		if !ok {
+			return a.fail(g, 2, fmt.Errorf("provider %q does not support --api-key", p.Name()))
+		}
+		rawKey, rerr := ReadAPIKey(a.Stdin, a.Stderr, *apiKeyEnv, *apiKeyStdin, a.Getenv, a.IsTTY())
+		if rerr != nil {
+			return a.fail(g, 2, rerr)
+		}
+		rec, aerr := adder.AddAPIKey(ctx, rawKey, strings.TrimSpace(*aliasFlag))
+		if aerr != nil {
+			return a.fail(g, 1, aerr)
+		}
+		var swRes *provider.SwitchResult
+		if *activate {
+			res, swErr := p.Switch(ctx, rec.ID, provider.SwitchOptions{
+				Target: a.defaultSwitchTarget(),
+			})
+			if swErr != nil {
+				return a.fail(g, 1, fmt.Errorf("stored %s API-key account %s but activation failed: %w", rec.Provider, rec.ID, swErr))
+			}
+			swRes = &res
+		}
+		if g.JSON {
+			out := map[string]any{"ok": true, "account": rec}
+			if swRes != nil {
+				out["activated"] = true
+				out["result"] = swRes
+			}
+			return writeJSON(a.Stdout, out)
+		}
+		if !g.Quiet {
+			_, _ = fmt.Fprintf(a.Stdout, "Added %s API-key account: %s (id: %s)\n", rec.Provider, accountDisplayName(rec.Alias, rec.Email, rec.ID), rec.ID)
+			if swRes != nil {
+				a.printSwitchAdoptionNote(rec.Provider)
+			}
+		}
+		if swRes != nil {
+			for _, w := range swRes.Warnings {
+				_, _ = fmt.Fprintf(a.Stderr, "warning: %s\n", ScrubSecrets(w))
+			}
+		}
+		return 0
+	}
+
 	rec, err := p.CaptureLive(ctx, strings.TrimSpace(*aliasFlag))
 	if err != nil {
 		return a.fail(g, 1, err)

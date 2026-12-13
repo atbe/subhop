@@ -50,7 +50,7 @@ func decodeKeychainOutput(raw []byte) []byte {
 	if trimmed == "" {
 		return nil
 	}
-	if strings.HasPrefix(trimmed, "{") {
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "sk-ant-") {
 		return []byte(trimmed)
 	}
 	if len(trimmed)%2 == 0 {

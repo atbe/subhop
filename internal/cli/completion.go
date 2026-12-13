@@ -127,7 +127,7 @@ _subhop_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmds="status statusline whoami current active list ls use switch best auto watch add login remove rm alias disable enable priority usage rotate run reload export import backup restore rebuild init doctor config completion shell-init upgrade update verify version help"
-  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync claude_auto_approve_moves warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
+  config_keys="auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload auto_include_api_key default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync claude_auto_approve_moves warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
@@ -169,7 +169,7 @@ _subhop_completions() {
   case "${cmd}" in
     use|switch)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-idle --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --layout --best --strategy --bucket --min-pct --include-api-key --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --all --include-idle --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
       else
         local prov="" cand=""
         if [[ ${COMP_CWORD} -ge 3 && "${COMP_WORDS[2]}" != -* ]]; then
@@ -217,7 +217,7 @@ _subhop_completions() {
       ;;
     best)
       if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--provider --all --strategy --bucket --min-pct --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --include-idle --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --all --strategy --bucket --min-pct --include-api-key --dry-run --force --sync-desktop --close-desktop --relaunch --reload --mux --session --pane --block --include-idle --include-self --prompt --no-prompt --timeout --json --no-color --color" -- "${cur}") )
       else
         COMPREPLY=( $(compgen -W "$(subhop __complete providers 2>/dev/null)" -- "${cur}") )
       fi
@@ -226,7 +226,7 @@ _subhop_completions() {
       if [[ ${COMP_CWORD} -eq 2 ]]; then
         COMPREPLY=( $(compgen -W "status tick run on off enable disable install uninstall help" -- "${cur}") )
       else
-        COMPREPLY=( $(compgen -W "--provider --strategy --bucket --trigger-pct --min-pct --min-gain-pct --cooldown --max-per-hour --interval --reload --no-reload --mux --prompt --no-prompt --dry-run --daemon --json --no-color --color" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "--provider --strategy --bucket --trigger-pct --min-pct --min-gain-pct --cooldown --max-per-hour --interval --reload --no-reload --include-api-key --mux --prompt --no-prompt --dry-run --daemon --json --no-color --color" -- "${cur}") )
       fi
       ;;
     statusline)
@@ -255,7 +255,7 @@ _subhop_completions() {
       COMPREPLY=( $(compgen -W "--provider --family --min-remaining --threshold --force --refresh --dry-run --json" -- "${cur}") )
       ;;
     add)
-      COMPREPLY=( $(compgen -W "--provider --alias --json" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--provider --alias --api-key --api-key-env --api-key-stdin --activate --json" -- "${cur}") )
       ;;
     login)
       COMPREPLY=( $(compgen -W "--provider --alias --method --gcp --project --region --no-browser --activate --json" -- "${cur}") )
@@ -328,7 +328,7 @@ _subhop_config_keys() {
   _values 'config key' \
     auto_reload auto_failover auto_providers auto_strategy auto_bucket \
     auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec \
-    auto_max_switches_per_hour auto_interval_sec auto_failover_reload \
+    auto_max_switches_per_hour auto_interval_sec auto_failover_reload auto_include_api_key \
     default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync claude_auto_approve_moves \
     warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check \
     share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention
@@ -391,6 +391,7 @@ _subhop() {
         '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
+        '--include-api-key[Allow API-key fallback when no OAuth account is eligible]' \
         '--dry-run[Preview switch without mutating credentials]' \
         '--reload[Reload active multiplexer panes after switch]' \
         '--include-idle[With --reload, also reload idle panes]' \
@@ -405,6 +406,7 @@ _subhop() {
         '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
         '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
+        '--include-api-key[Allow API-key fallback when no OAuth account is eligible]' \
         '--dry-run[Preview ranked best without switching]' \
         '--reload[Reload active multiplexer panes after switch]' \
         '--include-idle[With --reload, also reload idle panes]' \
@@ -461,6 +463,7 @@ _subhop() {
           '--interval[Polling interval for run/install]:duration:' \
           '--reload[Reload active/quota-stalled agy/codex panes after switch]' \
           '--no-reload[Skip pane reload after switch]' \
+          '--include-api-key[Allow API-key fallback when no OAuth account is eligible]' \
           '--dry-run[Preview without switching]' \
           '--daemon[Honor config auto_failover flag]' \
           '--json[Output JSON]'
@@ -574,7 +577,12 @@ complete -c subhop -n "__fish_seen_subcommand_from doctor" -l fix -d "Safely rep
 complete -c subhop -n "__fish_seen_subcommand_from doctor" -l dry-run -d "Preview repairs without modifying files"
 complete -c subhop -n "__fish_seen_subcommand_from config" -n "not __fish_seen_subcommand_from get set reset-view reset_view" -a "get set reset-view" -d "Get, set, or reset TUI view config"
 complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from reset-view reset_view" -l json -d "Output JSON"
-complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync claude_auto_approve_moves warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
+complete -c subhop -n "__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set" -a "auto_reload auto_failover auto_providers auto_strategy auto_bucket auto_trigger_pct auto_min_pct auto_min_gain_pct auto_cooldown_sec auto_max_switches_per_hour auto_interval_sec auto_failover_reload auto_include_api_key default_provider default_strategy tui_layout tui_tab tui_sort storage_mode agy_desktop_sync claude_auto_approve_moves warn_pct usage_freshness_sec encrypt_snapshots no_color no_update_check share_history_on_run rotate_threshold_pct min_backup_quota_pct backup_retention" -d "Config key"
+complete -c subhop -n "__fish_seen_subcommand_from add" -l api-key -d "Add a managed Anthropic API-key account"
+complete -c subhop -n "__fish_seen_subcommand_from add" -l api-key-env -d "Read API key from named env var"
+complete -c subhop -n "__fish_seen_subcommand_from add" -l api-key-stdin -d "Read API key from stdin"
+complete -c subhop -n "__fish_seen_subcommand_from add" -l activate -d "Switch to newly added API-key account immediately"
+complete -c subhop -n "__fish_seen_subcommand_from auto best use switch" -l include-api-key -d "Allow API-key fallback when no OAuth account is eligible"
 complete -c subhop -n "__fish_seen_subcommand_from auto" -n "not __fish_seen_subcommand_from status tick run on off enable disable install uninstall" -a "status tick run on off enable disable install uninstall" -d "Auto-failover subcommand"
 complete -c subhop -n "__fish_seen_subcommand_from watch" -l auto -d "Auto-failover when active account hits limit"
 complete -c subhop -n "__fish_seen_subcommand_from watch use switch" -l layout -xa "matrix table split cards classic" -d "Interactive TUI layout"

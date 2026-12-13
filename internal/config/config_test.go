@@ -237,3 +237,33 @@ func TestClaudeAutoApproveMovesDefaultsLegacyAndEnvOverrides(t *testing.T) {
 		t.Fatal("invalid SUBHOP_CLAUDE_AUTO_APPROVE_MOVES must leave stored true untouched")
 	}
 }
+
+func TestAutoIncludeAPIKeyDefaultsAndEnvOverrides(t *testing.T) {
+	t.Setenv("SUBHOP_AUTO_INCLUDE_API_KEY", "")
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	def := DefaultSettings()
+	if def.AutoIncludeAPIKey {
+		t.Fatal("expected DefaultSettings().AutoIncludeAPIKey to be false")
+	}
+
+	if err := SaveSettings(cfgPath, def); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	t.Setenv("SUBHOP_AUTO_INCLUDE_API_KEY", "true")
+	loaded, err := LoadSettings(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	if !loaded.AutoIncludeAPIKey {
+		t.Fatal("expected SUBHOP_AUTO_INCLUDE_API_KEY=true to override stored false")
+	}
+	stored, err := LoadSettingsStored(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadSettingsStored: %v", err)
+	}
+	if stored.AutoIncludeAPIKey {
+		t.Fatal("LoadSettingsStored must not bake transient env var")
+	}
+}
