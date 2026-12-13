@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -172,6 +174,9 @@ func (p *Provider) collectAccountMoveIdentities(
 //
 // Returns true iff top["approvedAccountMoves"] changed.
 func mergeApprovedAccountMovesIntoMap(top map[string]json.RawMessage, extraIdentities []accountMoveIdentity) bool {
+	if top == nil {
+		return false
+	}
 	seen := make(map[accountMoveIdentity]struct{}, len(extraIdentities)+2)
 	for _, id := range extraIdentities {
 		if id, ok := newAccountMoveIdentity(id.AccountUUID, id.OrganizationUUID); ok {
@@ -196,8 +201,10 @@ func mergeApprovedAccountMovesIntoMap(top map[string]json.RawMessage, extraIdent
 	if rawMoves, ok := top["approvedAccountMoves"]; ok {
 		trimmed := bytes.TrimSpace(rawMoves)
 		if len(trimmed) > 0 && string(trimmed) != "null" {
-			if err := json.Unmarshal(trimmed, &moves); err == nil {
+			if err := json.Unmarshal(trimmed, &moves); err == nil && moves != nil {
 				hadObject = true
+			} else {
+				moves = make(map[string]json.RawMessage)
 			}
 		}
 	}
@@ -238,11 +245,9 @@ func mergeGlobalConfigPayloadWithApprovedMoves(
 	newAccount json.RawMessage,
 	extraIdentities []accountMoveIdentity,
 ) ([]byte, error) {
-	top := make(map[string]json.RawMessage)
-	if len(bytes.TrimSpace(existingDoc)) > 0 {
-		if err := json.Unmarshal(existingDoc, &top); err != nil {
-			return nil, fmt.Errorf("parse existing global config: %w", err)
-		}
+	top, err := parseGlobalConfigObject(existingDoc)
+	if err != nil {
+		return nil, err
 	}
 
 	// Capture existing oauthAccount/knownAccounts identities before replacing oauthAccount.
@@ -250,22 +255,29 @@ func mergeGlobalConfigPayloadWithApprovedMoves(
 	combined = append(combined, extraIdentities...)
 	combined = append(combined, extractIdentitiesFromGlobalConfigMap(top)...)
 
-	trimmed := bytes.TrimSpace(newAccount)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		delete(top, "oauthAccount")
-	} else {
-		var compacted bytes.Buffer
-		if err := json.Compact(&compacted, trimmed); err != nil {
-			return nil, fmt.Errorf("compact oauthAccount: %w", err)
-		}
-		top["oauthAccount"] = compacted.Bytes()
+	if err := setOAuthAccountInGlobalConfig(top, newAccount); err != nil {
+		return nil, err
 	}
 
-	mergeApprovedAccountMovesIntoMap(top, combined)
+	prevMoves, hadPrevMoves := top["approvedAccountMoves"]
+	changedMoves := mergeApprovedAccountMovesIntoMap(top, combined)
 
 	encoded, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("encode global config: %w", err)
+	}
+	if changedMoves && int64(len(encoded)+1) > maxCredFileBytes {
+		// Never bloat ~/.claude.json past subhop's own read limit; fall back to
+		// updating oauthAccount while preserving any pre-existing approvedAccountMoves.
+		if hadPrevMoves {
+			top["approvedAccountMoves"] = prevMoves
+		} else {
+			delete(top, "approvedAccountMoves")
+		}
+		encoded, err = json.MarshalIndent(top, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("encode global config: %w", err)
+		}
 	}
 	return append(encoded, '\n'), nil
 }
@@ -275,11 +287,9 @@ func mergeGlobalConfigPayloadWithApprovedMoves(
 // Returns (nil, false, nil) when no changes are needed so callers avoid
 // unnecessary disk rewrites.
 func mergeApprovedAccountMovesPayload(existingDoc []byte, extraIdentities []accountMoveIdentity) ([]byte, bool, error) {
-	top := make(map[string]json.RawMessage)
-	if len(bytes.TrimSpace(existingDoc)) > 0 {
-		if err := json.Unmarshal(existingDoc, &top); err != nil {
-			return nil, false, fmt.Errorf("parse existing global config: %w", err)
-		}
+	top, err := parseGlobalConfigObject(existingDoc)
+	if err != nil {
+		return nil, false, err
 	}
 	if !mergeApprovedAccountMovesIntoMap(top, extraIdentities) {
 		return nil, false, nil
@@ -288,13 +298,28 @@ func mergeApprovedAccountMovesPayload(existingDoc []byte, extraIdentities []acco
 	if err != nil {
 		return nil, false, fmt.Errorf("encode global config: %w", err)
 	}
+	if int64(len(encoded)+1) > maxCredFileBytes {
+		return nil, false, fmt.Errorf("global config with approvedAccountMoves exceeds max size %d bytes", maxCredFileBytes)
+	}
 	return append(encoded, '\n'), true, nil
 }
 
 // autoApproveMovesEnabled reports whether automatic ~/.claude.json
-// approvedAccountMoves population is enabled for this provider.
+// approvedAccountMoves population is enabled for this provider. When a
+// config.json exists on disk, it re-reads the effective setting (including
+// SUBHOP_CLAUDE_AUTO_APPROVE_MOVES) so long-running daemons honor live toggles.
 func (p *Provider) autoApproveMovesEnabled() bool {
-	return p != nil && p.settings.ClaudeAutoApproveMoves
+	if p == nil {
+		return false
+	}
+	if p.paths.ConfigFile != "" {
+		if _, err := os.Stat(p.paths.ConfigFile); err == nil {
+			if loaded, lerr := config.LoadSettings(p.paths.ConfigFile); lerr == nil {
+				return loaded.ClaudeAutoApproveMoves
+			}
+		}
+	}
+	return p.settings.ClaudeAutoApproveMoves
 }
 
 // SyncLocalConfig implements provider.AccountSyncProvider by ensuring
@@ -343,18 +368,23 @@ func (p *Provider) syncApprovedAccountMovesWithToolLock(ctx context.Context, acc
 	if isLockLost(cfgLock) {
 		return lock.ErrLockLost
 	}
-	return p.syncApprovedAccountMovesLocked(cp, accounts, nil)
+	return p.syncApprovedAccountMovesLocked(cp, accounts, nil, func() bool { return isLockLost(cfgLock) })
 }
 
 func (p *Provider) syncApprovedAccountMovesLocked(
 	cp ClaudePaths,
 	accounts []store.AccountRecord,
 	live *LiveCredentials,
+	lockLost func() bool,
 	extraSnaps ...*Snapshot,
 ) error {
 	if !p.autoApproveMovesEnabled() {
 		return nil
 	}
+	if lockLost != nil && lockLost() {
+		return lock.ErrLockLost
+	}
+	prevCfgMtimeMs := store.FileMtimeMilli(cp.GlobalConfig)
 	existingCfg, _, err := readFileIfPresent(cp.GlobalConfig)
 	if err != nil {
 		return fmt.Errorf("read live global config: %w", err)
@@ -367,7 +397,10 @@ func (p *Provider) syncApprovedAccountMovesLocked(
 	if !changed {
 		return nil
 	}
-	if err := p.writeFileAtomic(cp.GlobalConfig, merged, 0o600); err != nil {
+	if lockLost != nil && lockLost() {
+		return lock.ErrLockLost
+	}
+	if err := p.writeFileAtomicAdvance(cp.GlobalConfig, merged, 0o600, prevCfgMtimeMs); err != nil {
 		return fmt.Errorf("write global config approvedAccountMoves: %w", err)
 	}
 	return nil

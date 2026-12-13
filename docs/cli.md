@@ -461,7 +461,7 @@ subhop verify
 | `NO_COLOR` | Disable ANSI colors when set |
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
 | `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
-| `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` | Override `claude_auto_approve_moves` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; default `true`). Set to `0` or `false` to disable automatic `~/.claude.json` `approvedAccountMoves` updates |
+| `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` | Override `claude_auto_approve_moves` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; default `true`). Set to `0` or `false` to stop automatic `~/.claude.json` `approvedAccountMoves` writes (leaves any pre-existing entries untouched); setting `claude_auto_approve_moves` back to `true` via `subhop config set` syncs immediately |
 | `SUBHOP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
 | `SUBHOP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |
 | `SUBHOP_AGY_CLIENT_ID` / `SUBHOP_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |

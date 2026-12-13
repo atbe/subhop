@@ -291,7 +291,7 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 		return store.AccountRecord{}, redactSecrets(err, collectOAuthSecrets(live.OAuth)...)
 	}
 	if !isLockLost(triad) {
-		_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live)
+		_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, func() bool { return isLockLost(triad) })
 	}
 	return rec, nil
 }
@@ -581,7 +581,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 					_ = p.vault.SaveRegistry(reg)
 				}
 				if !isLockLost(triad) {
-					_ = p.syncApprovedAccountMovesLocked(cp, allClaude, live, targetSnap)
+					if serr := p.syncApprovedAccountMovesLocked(cp, allClaude, live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude approvedAccountMoves: %v", redactSecrets(serr, secrets...)))
+					}
 				}
 			}
 			res.Switched = false
@@ -610,7 +612,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 					reg.SetActive(ProviderName, targetID)
 					_ = p.vault.SaveRegistry(reg)
 					if !isLockLost(triad) {
-						_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, targetSnap)
+						if serr := p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
+							res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude approvedAccountMoves: %v", redactSecrets(serr, secrets...)))
+						}
 					}
 				}
 			}
@@ -754,6 +758,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("begin switch journal: %w", err), secrets...)
 	}
 
+	// Collect account-move identities BEFORE checking lock health so snapshot
+	// reads cannot push live surface writes past lock loss.
+	approveMoves := p.autoApproveMovesEnabled()
+	var moveIdentities []accountMoveIdentity
+	if approveMoves {
+		moveIdentities = p.collectAccountMoveIdentities(allClaude, live, targetSnap)
+	}
+
 	// Verify lock heartbeat is still healthy before starting mutations.
 	if isLockLost(triad) {
 		_ = p.commitClaudeJournal()
@@ -768,11 +780,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 
 	// Perform live surface writes preserving mcpOAuth and non-oauthAccount keys,
 	// and populating approvedAccountMoves when claude_auto_approve_moves is enabled.
-	var moveIdentities []accountMoveIdentity
-	if p.autoApproveMovesEnabled() {
-		moveIdentities = p.collectAccountMoveIdentities(allClaude, live, targetSnap)
-	}
-	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, moveIdentities, writeCredFile, writeKeychain)
+	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, moveIdentities, approveMoves, writeCredFile, writeKeychain)
 	if writeErr != nil {
 		rbErr := p.rollbackSurfacesLocked(ctx, entry)
 		if rbErr == nil {
@@ -822,6 +830,7 @@ func (p *Provider) applyLiveWrites(
 	live *LiveCredentials,
 	targetSnap *Snapshot,
 	moveIdentities []accountMoveIdentity,
+	approveMoves bool,
 	writeCredFile, writeKeychain bool,
 ) error {
 	// Commit-barrier write order for Claude Code native hot-swap:
@@ -870,7 +879,7 @@ func (p *Provider) applyLiveWrites(
 	}
 	baseCfg := live.RawConfigBytes
 	var mergedCfg []byte
-	if p.autoApproveMovesEnabled() {
+	if approveMoves {
 		mergedCfg, err = mergeGlobalConfigPayloadWithApprovedMoves(baseCfg, bumpedAccount, moveIdentities)
 	} else {
 		mergedCfg, err = mergeGlobalConfigPayload(baseCfg, bumpedAccount)

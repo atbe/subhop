@@ -1468,43 +1468,74 @@ func (a *App) cmdConfigSet(ctx context.Context, g GlobalFlags, args []string) in
 	}
 	rawVal := fs.Arg(1)
 
-	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
-	if err != nil {
-		return a.fail(g, 1, err)
-	}
-	defer func() { _ = h.Unlock() }()
+	var stored config.Settings
+	var exitCode int
+	var saveErr error
+	func() {
+		h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+		if err != nil {
+			exitCode, saveErr = 1, err
+			return
+		}
+		defer func() { _ = h.Unlock() }()
 
-	stored, err := config.LoadSettingsStored(a.Paths.ConfigFile)
-	if err != nil {
-		return a.fail(g, 1, err)
+		stored, err = config.LoadSettingsStored(a.Paths.ConfigFile)
+		if err != nil {
+			exitCode, saveErr = 1, err
+			return
+		}
+		wasEncrypted := stored.EncryptSnapshots
+		if err := applyConfigValue(&stored, key, rawVal); err != nil {
+			exitCode, saveErr = 2, err
+			return
+		}
+		if key == "encrypt_snapshots" && !wasEncrypted && stored.EncryptSnapshots && store.VaultHasPlaintextFiles(a.Paths) {
+			exitCode, saveErr = 2, errors.New("cannot enable encrypt_snapshots while plaintext vault snapshots exist; export accounts, re-initialize encrypted vault, and import")
+			return
+		}
+		if err := config.SaveSettings(a.Paths.ConfigFile, stored); err != nil {
+			exitCode, saveErr = 1, err
+			return
+		}
+		if reloaded, lerr := config.LoadSettings(a.Paths.ConfigFile); lerr == nil {
+			a.Settings = reloaded
+		} else {
+			a.Settings = stored.Normalize()
+		}
+	}()
+	if saveErr != nil {
+		return a.fail(g, exitCode, saveErr)
 	}
-	wasEncrypted := stored.EncryptSnapshots
-	if err := applyConfigValue(&stored, key, rawVal); err != nil {
-		return a.fail(g, 2, err)
-	}
-	if key == "encrypt_snapshots" && !wasEncrypted && stored.EncryptSnapshots && store.VaultHasPlaintextFiles(a.Paths) {
-		return a.fail(g, 2, errors.New("cannot enable encrypt_snapshots while plaintext vault snapshots exist; export accounts, re-initialize encrypted vault, and import"))
-	}
-	if err := config.SaveSettings(a.Paths.ConfigFile, stored); err != nil {
-		return a.fail(g, 1, err)
-	}
-	if reloaded, lerr := config.LoadSettings(a.Paths.ConfigFile); lerr == nil {
-		a.Settings = reloaded
-	} else {
-		a.Settings = stored.Normalize()
+
+	var warnings []string
+	if key == "claude_auto_approve_moves" && stored.ClaudeAutoApproveMoves && a.Settings.ClaudeAutoApproveMoves && a.Registry != nil {
+		if p, ok := a.Registry.Get("claude"); ok {
+			if sp, ok := p.(provider.AccountSyncProvider); ok {
+				if serr := sp.SyncLocalConfig(ctx); serr != nil {
+					warnings = append(warnings, fmt.Sprintf("sync %s local config: %s", p.Name(), ScrubError(serr)))
+				}
+			}
+		}
 	}
 
 	typedVal, strVal := getConfigValue(stored, key)
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{
+		out := map[string]any{
 			"ok":       true,
 			"key":      key,
 			"value":    typedVal,
 			"path":     a.Paths.ConfigFile,
 			"settings": stored,
-		})
+		}
+		if len(warnings) > 0 {
+			out["warnings"] = warnings
+		}
+		return writeJSON(a.Stdout, out)
 	}
 	if !g.Quiet {
+		for _, w := range warnings {
+			_, _ = fmt.Fprintf(a.Stderr, "Warning: %s\n", w)
+		}
 		_, _ = fmt.Fprintf(a.Stdout, "Set %s = %s\n", key, strVal)
 	}
 	return 0
@@ -1661,16 +1692,21 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 		return a.fail(g, 1, err)
 	}
 
-	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
-	if err != nil {
-		return a.fail(g, 1, err)
-	}
+	var res store.ImportResult
+	err = func() error {
+		h, lerr := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+		if lerr != nil {
+			return lerr
+		}
+		defer func() { _ = h.Unlock() }()
 
-	res, err := store.ImportBundleWithOptions(a.Vault, passphrase, inPath, store.ImportOptions{
-		Provider: provFilter,
-		Purge:    *purge,
-	})
-	_ = h.Unlock()
+		var ierr error
+		res, ierr = store.ImportBundleWithOptions(a.Vault, passphrase, inPath, store.ImportOptions{
+			Provider: provFilter,
+			Purge:    *purge,
+		})
+		return ierr
+	}()
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
@@ -1863,31 +1899,41 @@ func (a *App) cmdRestore(ctx context.Context, g GlobalFlags, args []string) int 
 		return a.fail(g, 1, err)
 	}
 
-	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
-	if err != nil {
-		return a.fail(g, 1, err)
-	}
+	err = func() error {
+		h, lerr := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+		if lerr != nil {
+			return lerr
+		}
+		defer func() { _ = h.Unlock() }()
 
-	if err := a.Vault.WriteSnapshot(p.Name(), rec.ID, raw); err != nil {
-		_ = h.Unlock()
-		return a.fail(g, 1, err)
-	}
-	reg, err := a.Vault.LoadRegistry()
+		if err := a.Vault.WriteSnapshot(p.Name(), rec.ID, raw); err != nil {
+			return err
+		}
+		reg, err := a.Vault.LoadRegistry()
+		if err != nil {
+			return err
+		}
+		reg.UpsertAccount(rec)
+		return a.Vault.SaveRegistry(reg)
+	}()
 	if err != nil {
-		_ = h.Unlock()
 		return a.fail(g, 1, err)
 	}
-	reg.UpsertAccount(rec)
-	if err := a.Vault.SaveRegistry(reg); err != nil {
-		_ = h.Unlock()
-		return a.fail(g, 1, err)
-	}
-	_ = h.Unlock()
+	var warnings []string
 	if sp, ok := p.(provider.AccountSyncProvider); ok {
-		_ = sp.SyncLocalConfig(ctx)
+		if serr := sp.SyncLocalConfig(ctx); serr != nil {
+			warnings = append(warnings, fmt.Sprintf("sync %s local config: %s", p.Name(), ScrubError(serr)))
+		}
 	}
 	if g.JSON {
-		return writeJSON(a.Stdout, map[string]any{"ok": true, "restored": true, "backup": relPath, "account": rec})
+		out := map[string]any{"ok": true, "restored": true, "backup": relPath, "account": rec}
+		if len(warnings) > 0 {
+			out["warnings"] = warnings
+		}
+		return writeJSON(a.Stdout, out)
+	}
+	for _, w := range warnings {
+		_, _ = fmt.Fprintf(a.Stderr, "Warning: %s\n", w)
 	}
 	_, _ = fmt.Fprintf(a.Stdout, "Restored %s account %s from %s (run 'subhop use %s %s' to activate)\n",
 		p.Name(), accountDisplayName(rec.Alias, rec.Email, rec.ID), relPath, p.Name(), rec.ID)
@@ -1922,19 +1968,25 @@ func (a *App) cmdRebuild(ctx context.Context, g GlobalFlags, args []string) int 
 		}
 	}
 
-	h, err := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
-	if err != nil {
-		return a.fail(g, 1, err)
-	}
-
-	reg, warnings, err := a.Vault.RebuildRegistry(a.Registry.Names(), func(provName, id string, plaintext []byte) (store.AccountRecord, error) {
-		p, ok := a.Registry.Get(provName)
-		if !ok {
-			return store.AccountRecord{}, fmt.Errorf("unknown provider %q", provName)
+	var reg *store.Registry
+	var warnings []string
+	err := func() error {
+		h, lerr := lock.AcquireFile(ctx, a.Paths.ToolLock, toolLockTimeout)
+		if lerr != nil {
+			return lerr
 		}
-		return p.RebuildAccountFromSnapshot(id, plaintext)
-	})
-	_ = h.Unlock()
+		defer func() { _ = h.Unlock() }()
+
+		var rerr error
+		reg, warnings, rerr = a.Vault.RebuildRegistry(a.Registry.Names(), func(provName, id string, plaintext []byte) (store.AccountRecord, error) {
+			p, ok := a.Registry.Get(provName)
+			if !ok {
+				return store.AccountRecord{}, fmt.Errorf("unknown provider %q", provName)
+			}
+			return p.RebuildAccountFromSnapshot(id, plaintext)
+		})
+		return rerr
+	}()
 	if err != nil {
 		return a.fail(g, 1, err)
 	}

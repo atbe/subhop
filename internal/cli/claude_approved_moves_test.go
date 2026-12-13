@@ -356,4 +356,16 @@ func TestCLIConfigToggleAndEnvOverrideForClaudeAutoApproveMoves(t *testing.T) {
 	if moves := readCLIApprovedMoves(t, home); moves != nil {
 		t.Fatalf("expected no approvedAccountMoves on use when disabled, got %v", moves)
 	}
+
+	// 7. Re-enabling via `subhop config set claude_auto_approve_moves true` immediately syncs pairs.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, disabledApp, []string{"config", "set", "claude_auto_approve_moves", "true"}); rc != 0 {
+		t.Fatalf("config set true rc=%d err=%s", rc, errBuf.String())
+	}
+	reEnabledMoves := readCLIApprovedMoves(t, home)
+	if reEnabledMoves["login:uuid-d1:org-d1>login:uuid-d2:org-d2"] != true ||
+		reEnabledMoves["login:uuid-d2:org-d2>login:uuid-d1:org-d1"] != true {
+		t.Fatalf("expected immediate sync on `config set claude_auto_approve_moves true`, got %v", reEnabledMoves)
+	}
 }
