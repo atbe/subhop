@@ -58,7 +58,10 @@ type Provider struct {
 	afterRefreshPOST  func() error
 }
 
-var _ provider.Provider = (*Provider)(nil)
+var (
+	_ provider.Provider            = (*Provider)(nil)
+	_ provider.AccountSyncProvider = (*Provider)(nil)
+)
 
 // New creates a Claude Code Provider wired to paths, vault, and settings.
 func New(paths config.Paths, vault *store.Vault, settings config.Settings) *Provider {
@@ -272,7 +275,7 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 		}
 	}
 
-	rec, err := p.saveCapturedAccountLocked(captureInput{
+	rec, reg, err := p.saveCapturedAccountLocked(captureInput{
 		Alias:     alias,
 		Email:     email,
 		Subject:   subject,
@@ -286,6 +289,9 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 	})
 	if err != nil {
 		return store.AccountRecord{}, redactSecrets(err, collectOAuthSecrets(live.OAuth)...)
+	}
+	if !isLockLost(triad) {
+		_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live)
 	}
 	return rec, nil
 }
@@ -309,13 +315,18 @@ func (p *Provider) saveCapturedAccount(ctx context.Context, in captureInput) (st
 		return store.AccountRecord{}, fmt.Errorf("acquire tool lock: %w", err)
 	}
 	defer func() { _ = toolLock.Unlock() }()
-	return p.saveCapturedAccountLocked(in)
-}
-
-func (p *Provider) saveCapturedAccountLocked(in captureInput) (store.AccountRecord, error) {
-	reg, err := p.vault.LoadRegistry()
+	rec, reg, err := p.saveCapturedAccountLocked(in)
 	if err != nil {
 		return store.AccountRecord{}, err
+	}
+	_ = p.syncApprovedAccountMovesWithToolLock(ctx, reg.AccountsForProvider(ProviderName))
+	return rec, nil
+}
+
+func (p *Provider) saveCapturedAccountLocked(in captureInput) (store.AccountRecord, *store.Registry, error) {
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return store.AccountRecord{}, nil, err
 	}
 	now := p.clock()
 	fp := CredentialFingerprint(in.OAuth, in.RawOAuth)
@@ -375,7 +386,7 @@ func (p *Provider) saveCapturedAccountLocked(in captureInput) (store.AccountReco
 	}
 
 	if err := p.writeSnapshot(snap); err != nil {
-		return store.AccountRecord{}, err
+		return store.AccountRecord{}, nil, err
 	}
 
 	rec := store.AccountRecord{
@@ -408,9 +419,9 @@ func (p *Provider) saveCapturedAccountLocked(in captureInput) (store.AccountReco
 		reg.SetActive(ProviderName, rec.ID)
 	}
 	if err := p.vault.SaveRegistry(reg); err != nil {
-		return store.AccountRecord{}, err
+		return store.AccountRecord{}, nil, err
 	}
-	return rec, nil
+	return rec, reg, nil
 }
 
 // Switch atomically switches Claude Code's active credentials and oauthAccount
@@ -564,9 +575,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if !opts.Force && live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift {
 		metadataMatches := oauthAccountsMatch(live.Account, live.RawAccount, targetSnap)
 		if live.Fingerprint == targetFP && metadataMatches {
-			if !opts.DryRun && reg.Providers[ProviderName].ActiveID != targetID {
-				reg.SetActive(ProviderName, targetID)
-				_ = p.vault.SaveRegistry(reg)
+			if !opts.DryRun {
+				if reg.Providers[ProviderName].ActiveID != targetID {
+					reg.SetActive(ProviderName, targetID)
+					_ = p.vault.SaveRegistry(reg)
+				}
+				if !isLockLost(triad) {
+					_ = p.syncApprovedAccountMovesLocked(cp, allClaude, live, targetSnap)
+				}
 			}
 			res.Switched = false
 			return res, nil
@@ -593,6 +609,9 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 				if metadataMatches {
 					reg.SetActive(ProviderName, targetID)
 					_ = p.vault.SaveRegistry(reg)
+					if !isLockLost(triad) {
+						_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, targetSnap)
+					}
 				}
 			}
 			if metadataMatches {
@@ -747,8 +766,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, redactSecrets(fmt.Errorf("advance switch journal: %w", err), secrets...)
 	}
 
-	// Perform live surface writes preserving mcpOAuth and non-oauthAccount keys.
-	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, writeCredFile, writeKeychain)
+	// Perform live surface writes preserving mcpOAuth and non-oauthAccount keys,
+	// while populating approvedAccountMoves across all known Claude accounts.
+	moveIdentities := p.collectAccountMoveIdentities(allClaude, live, targetSnap)
+	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, moveIdentities, writeCredFile, writeKeychain)
 	if writeErr != nil {
 		rbErr := p.rollbackSurfacesLocked(ctx, entry)
 		if rbErr == nil {
@@ -797,6 +818,7 @@ func (p *Provider) applyLiveWrites(
 	cp ClaudePaths,
 	live *LiveCredentials,
 	targetSnap *Snapshot,
+	moveIdentities []accountMoveIdentity,
 	writeCredFile, writeKeychain bool,
 ) error {
 	// Commit-barrier write order for Claude Code native hot-swap:
@@ -844,7 +866,7 @@ func (p *Provider) applyLiveWrites(
 		return fmt.Errorf("bump oauthAccount profileFetchedAt: %w", err)
 	}
 	baseCfg := live.RawConfigBytes
-	mergedCfg, err := mergeGlobalConfigPayload(baseCfg, bumpedAccount)
+	mergedCfg, err := mergeGlobalConfigPayloadWithApprovedMoves(baseCfg, bumpedAccount, moveIdentities)
 	if err != nil {
 		return fmt.Errorf("merge global config: %w", err)
 	}

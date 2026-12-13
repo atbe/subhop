@@ -1653,18 +1653,28 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
-	defer func() { _ = h.Unlock() }()
 
 	res, err := store.ImportBundleWithOptions(a.Vault, passphrase, inPath, store.ImportOptions{
 		Provider: provFilter,
 		Purge:    *purge,
 	})
+	_ = h.Unlock()
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
 	var warnings []string
 	if res.Providers["claude"] > 0 {
 		warnings = append(warnings, fmt.Sprintf("imported %d Claude account(s): Anthropic refresh tokens are single-use and must not be active on multiple machines simultaneously", res.Providers["claude"]))
+	}
+	for _, p := range a.Registry.All() {
+		if res.Providers[p.Name()] <= 0 {
+			continue
+		}
+		if sp, ok := p.(provider.AccountSyncProvider); ok {
+			if serr := sp.SyncLocalConfig(ctx); serr != nil {
+				warnings = append(warnings, fmt.Sprintf("sync %s local config: %s", p.Name(), ScrubError(serr)))
+			}
+		}
 	}
 	if g.JSON {
 		out := map[string]any{
@@ -1845,18 +1855,24 @@ func (a *App) cmdRestore(ctx context.Context, g GlobalFlags, args []string) int 
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
-	defer func() { _ = h.Unlock() }()
 
 	if err := a.Vault.WriteSnapshot(p.Name(), rec.ID, raw); err != nil {
+		_ = h.Unlock()
 		return a.fail(g, 1, err)
 	}
 	reg, err := a.Vault.LoadRegistry()
 	if err != nil {
+		_ = h.Unlock()
 		return a.fail(g, 1, err)
 	}
 	reg.UpsertAccount(rec)
 	if err := a.Vault.SaveRegistry(reg); err != nil {
+		_ = h.Unlock()
 		return a.fail(g, 1, err)
+	}
+	_ = h.Unlock()
+	if sp, ok := p.(provider.AccountSyncProvider); ok {
+		_ = sp.SyncLocalConfig(ctx)
 	}
 	if g.JSON {
 		return writeJSON(a.Stdout, map[string]any{"ok": true, "restored": true, "backup": relPath, "account": rec})
@@ -1898,7 +1914,6 @@ func (a *App) cmdRebuild(ctx context.Context, g GlobalFlags, args []string) int 
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
-	defer func() { _ = h.Unlock() }()
 
 	reg, warnings, err := a.Vault.RebuildRegistry(a.Registry.Names(), func(provName, id string, plaintext []byte) (store.AccountRecord, error) {
 		p, ok := a.Registry.Get(provName)
@@ -1907,8 +1922,19 @@ func (a *App) cmdRebuild(ctx context.Context, g GlobalFlags, args []string) int 
 		}
 		return p.RebuildAccountFromSnapshot(id, plaintext)
 	})
+	_ = h.Unlock()
 	if err != nil {
 		return a.fail(g, 1, err)
+	}
+	for _, p := range a.Registry.All() {
+		if len(reg.AccountsForProvider(p.Name())) == 0 {
+			continue
+		}
+		if sp, ok := p.(provider.AccountSyncProvider); ok {
+			if serr := sp.SyncLocalConfig(ctx); serr != nil {
+				warnings = append(warnings, fmt.Sprintf("sync %s local config: %s", p.Name(), ScrubError(serr)))
+			}
+		}
 	}
 	if g.JSON {
 		return writeJSON(a.Stdout, map[string]any{
