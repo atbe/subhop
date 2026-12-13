@@ -275,7 +275,7 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 	}
 
 	if live.IsAPIKeyMode() {
-		rec, _, err := p.saveAPIKeyAccountLocked(live.APIKey, alias, true)
+		rec, err := p.saveAPIKeyAccountLocked(live.APIKey, alias, true)
 		if err != nil {
 			return store.AccountRecord{}, redactSecrets(err, collectLiveSecrets(live)...)
 		}
@@ -344,21 +344,21 @@ func (p *Provider) AddAPIKey(ctx context.Context, apiKey, alias string) (store.A
 	}
 	defer func() { _ = toolLock.Unlock() }()
 
-	rec, _, err := p.saveAPIKeyAccountLocked(key, alias, false)
+	rec, err := p.saveAPIKeyAccountLocked(key, alias, false)
 	if err != nil {
 		return store.AccountRecord{}, redactSecrets(err, key)
 	}
 	return rec, nil
 }
 
-func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool) (store.AccountRecord, *store.Registry, error) {
+func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool) (store.AccountRecord, error) {
 	key, err := ValidateAPIKey(apiKey)
 	if err != nil {
-		return store.AccountRecord{}, nil, err
+		return store.AccountRecord{}, err
 	}
 	reg, err := p.vault.LoadRegistry()
 	if err != nil {
-		return store.AccountRecord{}, nil, err
+		return store.AccountRecord{}, err
 	}
 	now := p.clock()
 	fp := APIKeyFingerprint(key)
@@ -380,7 +380,7 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 	if alias != "" {
 		for _, other := range reg.AccountsForProvider(ProviderName) {
 			if other.ID != acctID && strings.EqualFold(other.Alias, alias) {
-				return store.AccountRecord{}, nil, fmt.Errorf("alias %q is already assigned to %s/%s", alias, other.Provider, other.ID)
+				return store.AccountRecord{}, fmt.Errorf("alias %q is already assigned to %s/%s", alias, other.Provider, other.ID)
 			}
 		}
 	}
@@ -413,7 +413,7 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 	}
 
 	if err := p.writeSnapshot(snap); err != nil {
-		return store.AccountRecord{}, nil, err
+		return store.AccountRecord{}, err
 	}
 
 	rec := store.AccountRecord{
@@ -443,9 +443,9 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 		reg.SetActive(ProviderName, rec.ID)
 	}
 	if err := p.vault.SaveRegistry(reg); err != nil {
-		return store.AccountRecord{}, nil, err
+		return store.AccountRecord{}, err
 	}
-	return rec, reg, nil
+	return rec, nil
 }
 
 type captureInput struct {

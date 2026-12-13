@@ -122,14 +122,14 @@ func ValidateAPIKey(raw string) (string, error) {
 		}
 	}
 	if !strings.HasPrefix(key, "sk-ant-") {
-		return "", errors.New("Anthropic API key must start with 'sk-ant-'")
+		return "", errors.New("anthropic API key must start with 'sk-ant-'")
 	}
 	lower := strings.ToLower(key)
 	if strings.HasPrefix(lower, "sk-ant-oat") || strings.HasPrefix(lower, "sk-ant-ort") {
 		return "", errors.New("OAuth tokens (sk-ant-oat/sk-ant-ort) are not Anthropic API keys; use 'subhop login --provider claude' or 'subhop add --provider claude'")
 	}
 	if len(key) < 16 {
-		return "", errors.New("Anthropic API key appears too short")
+		return "", errors.New("anthropic API key appears too short")
 	}
 	return key, nil
 }
