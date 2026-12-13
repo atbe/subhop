@@ -145,7 +145,8 @@ tasks:
           specs/AutoFailoverBuggyHysteresis.cfg \
           specs/AutoFailoverBuggyRateCap.cfg \
           specs/AutoFailoverBuggyErrorFailOpen.cfg \
-          specs/AutoFailoverBuggyCatchUpLoop.cfg; do
+          specs/AutoFailoverBuggyCatchUpLoop.cfg \
+          specs/AutoFailoverBuggyHealOverwritesHealthy.cfg; do
           check_buggy specs/AutoFailover.tla "$cfg"
         done
         $EVERYSTATE -config specs/AutoFailover.cfg specs/AutoFailover.tla

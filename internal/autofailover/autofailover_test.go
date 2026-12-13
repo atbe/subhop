@@ -509,3 +509,62 @@ func TestMergeServicePathIncludesStandardToolDirs(t *testing.T) {
 		t.Fatalf("expected caller PATH prefix preserved, got %q", merged)
 	}
 }
+
+func TestShouldHealStaleTokenDrift(t *testing.T) {
+	accts := []store.AccountRecord{
+		{ID: "acct-1", Provider: "agy", Alias: "old", Email: "old@example.com"},
+		{ID: "acct-2", Provider: "agy", Alias: "healthy", Email: "healthy@example.com"},
+		{ID: "acct-3", Provider: "agy", Alias: "disabled", Email: "disabled@example.com", Disabled: true},
+		{ID: "acct-4", Provider: "agy", Alias: "manual", Email: "manual@example.com"},
+	}
+	quotas := map[string]provider.QuotaSnapshot{
+		"acct-1": makeSnap("agy", "acct-1", 0, ""),
+		"acct-2": makeSnap("agy", "acct-2", 45, ""),
+		"acct-3": makeSnap("agy", "acct-3", 90, ""),
+		"acct-4": makeSnap("agy", "acct-4", 30, ""),
+	}
+	pol := Policy{Enabled: true, TriggerPct: 1}
+
+	// Exhausted live clobbered healthy vault active -> heal.
+	if ok, reason := ShouldHealStaleTokenDrift(accts, quotas, "acct-1", "acct-2", pol); !ok || !strings.Contains(reason, "clobbered") {
+		t.Fatalf("expected stale exhausted clobber to heal, got ok=%v reason=%q", ok, reason)
+	}
+	// Healthy manual login must never be overwritten.
+	if ok, _ := ShouldHealStaleTokenDrift(accts, quotas, "acct-4", "acct-2", pol); ok {
+		t.Fatalf("healthy manual login must not be overwritten")
+	}
+	// Unrecognized / empty live ID must never be overwritten.
+	if ok, _ := ShouldHealStaleTokenDrift(accts, quotas, "", "acct-2", pol); ok {
+		t.Fatalf("unrecognized live login must not be overwritten")
+	}
+	// Disabled vault target must never be restored.
+	if ok, _ := ShouldHealStaleTokenDrift(accts, quotas, "acct-1", "acct-3", pol); ok {
+		t.Fatalf("disabled vault account must not be restored")
+	}
+	// Disabled policy must not heal.
+	polOff := pol
+	polOff.Enabled = false
+	if ok, _ := ShouldHealStaleTokenDrift(accts, quotas, "acct-1", "acct-2", polOff); ok {
+		t.Fatalf("disabled policy must not heal")
+	}
+
+	// File-only keyring drift heals healthy active vault account, skips exhausted/disabled/disabled-policy.
+	if ok, reason := ShouldHealKeyringFileDrift(accts, quotas, "acct-2", pol); !ok || !strings.Contains(reason, "drifted") {
+		t.Fatalf("expected keyring/file drift heal for healthy acct-2, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, _ := ShouldHealKeyringFileDrift(accts, quotas, "acct-1", pol); ok {
+		t.Fatalf("exhausted vault account must not trigger keyring/file drift heal")
+	}
+	if ok, _ := ShouldHealKeyringFileDrift(accts, quotas, "acct-3", pol); ok {
+		t.Fatalf("disabled vault account must not trigger keyring/file drift heal")
+	}
+	if ok, _ := ShouldHealKeyringFileDrift(accts, quotas, "acct-2", polOff); ok {
+		t.Fatalf("disabled policy must not trigger keyring/file drift heal")
+	}
+
+	// ExhaustedAccountIDs returns only accounts at or below TriggerPct.
+	exhausted := ExhaustedAccountIDs(accts, quotas, pol)
+	if !exhausted["acct-1"] || exhausted["acct-2"] || exhausted["acct-3"] || exhausted["acct-4"] {
+		t.Fatalf("unexpected ExhaustedAccountIDs: %+v", exhausted)
+	}
+}

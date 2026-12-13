@@ -4,6 +4,14 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.9.4
+
+- Self-heal stale background Antigravity CLI (`agy`) OAuth token clobbers during auto-failover and pane reloads (`internal/provider/types.go`, `internal/agy/provider.go`, `internal/autofailover/policy.go`, `internal/cli/commands_auto.go`, `internal/cli/commands_reload.go`, `internal/cli/commands_account.go`, `internal/cli/commands_best.go`, `specs/AutoFailover.tla`):
+  - When an older running `agy` process refreshes its expired OAuth token in the background and overwrites `antigravity-oauth-token` back to an exhausted account (`<= trigger_pct`) or creates file-only keyring drift while the vault's active account is already healthy (`> trigger_pct`, not disabled or quarantined), `subhop auto tick` automatically restores the healthy active vault account (preserving the refreshed token in the old slot's snapshot) without consuming switch cooldown or hourly rate-cap budget, unblocking healthy-tick stalled-pane catch-up on the same tick.
+  - Added lock-protected compare-and-swap guards (`SwitchOptions.ExpectVaultActiveID`, `SwitchOptions.ExpectLiveID`) inside `agy.Provider.Switch` under `ToolLock` + `SessionLock` so drift healing and pre-relaunch re-assertion can never overwrite a concurrent `subhop use` switch or an unrecognized/healthy manual `agy login`.
+  - Re-assert the expected active `agy` account right before relaunching an exited pane (`BeforeRelaunch` during `auto tick`, `use --reload`, and `best --reload`) strictly when a known exhausted/outgoing account clobbered the shared token file (or caused file-only keyring drift) during the exit window, propagating re-assertion errors into `RecoverExited` retry tracking instead of silently relaunching onto a stale account.
+  - Added `ShouldHealStaleTokenDrift`, `ShouldHealKeyringFileDrift`, and `ExhaustedAccountIDs` policy helpers and extended `specs/AutoFailover.tla` with `StaleTokenClobber`, `ManualHealthyLogin`, `NeverOverwriteHealthyManualLogin`, and counterexample `specs/AutoFailoverBuggyHealOverwritesHealthy.cfg` (24 buggy counterexamples + 6 fixed specs verified via `everystate`).
+
 ## v0.9.3
 
 - Fixed `subhop auto` and `subhop reload` failing to detect and roll over quota-stalled Antigravity CLI (`agy`) sessions when bottom drawers, `Error ID:` lines, or feedback surveys push quota errors above the old 8-line tail window (`internal/mux/mux.go`, `internal/mux/codex.go`, `internal/autofailover/policy.go`, `internal/cli/commands_auto.go`):

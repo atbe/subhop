@@ -8,6 +8,7 @@ import (
 
 	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/mux"
+	"github.com/atbe/subhop/internal/provider"
 )
 
 type stringSliceFlag []string
@@ -27,6 +28,8 @@ func (s *stringSliceFlag) Set(v string) error {
 
 type reloadRequest struct {
 	Provider           string
+	ExpectedActiveID   string
+	StaleSourceIDs     map[string]bool
 	MuxKind            string
 	Session            string
 	PaneIDs            []string
@@ -99,14 +102,23 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	if req.Timeout > 0 {
 		opts.Timeout = req.Timeout
 	}
-	if opts.BeforeRelaunch == nil && a.Paths.ToolLock != "" && !opts.DryRun {
-		opts.BeforeRelaunch = func(bctx context.Context) error {
-			h, lerr := lock.AcquireFile(bctx, a.Paths.ToolLock, 5*time.Second)
-			if lerr != nil {
-				return lerr
+	if opts.BeforeRelaunch == nil && !opts.DryRun {
+		expectedID := strings.TrimSpace(req.ExpectedActiveID)
+		staleSources := req.StaleSourceIDs
+		if a.Paths.ToolLock != "" || (expectedID != "" && prov == "agy" && a.Registry != nil && a.Vault != nil) {
+			opts.BeforeRelaunch = func(bctx context.Context) error {
+				if a.Paths.ToolLock != "" {
+					h, lerr := lock.AcquireFile(bctx, a.Paths.ToolLock, 5*time.Second)
+					if lerr != nil {
+						return lerr
+					}
+					_ = h.Unlock()
+				}
+				if expectedID != "" && prov == "agy" && a.Registry != nil && a.Vault != nil {
+					return a.reassertExpectedActiveIfClobbered(bctx, prov, expectedID, staleSources)
+				}
+				return nil
 			}
-			_ = h.Unlock()
-			return nil
 		}
 	}
 
@@ -118,6 +130,51 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 		Provider: prov,
 		Report:   &rep,
 	}, nil
+}
+
+// reassertExpectedActiveIfClobbered ensures a stale background agy process refreshing an
+// exhausted/previous account's OAuth token during the reload window does not cause the
+// relaunched pane to boot onto an exhausted account. It only heals accounts in staleSources
+// (or file-only keyring drift for expectedID), and uses lock-protected CAS guards so
+// concurrent `subhop use` switches or healthy manual logins are never overwritten.
+func (a *App) reassertExpectedActiveIfClobbered(ctx context.Context, provName, expectedID string, staleSources map[string]bool) error {
+	reg, err := a.Vault.LoadRegistry()
+	if err != nil {
+		return fmt.Errorf("load vault registry before relaunch: %w", err)
+	}
+	if strings.TrimSpace(reg.Providers[provName].ActiveID) != expectedID {
+		return nil
+	}
+	p, err := a.providerByName(provName)
+	if err != nil {
+		return fmt.Errorf("resolve provider %s before relaunch: %w", provName, err)
+	}
+	live, err := p.InspectLive(ctx, reg.AccountsForProvider(provName))
+	if err != nil {
+		return fmt.Errorf("inspect live %s credential before relaunch: %w", provName, err)
+	}
+	if !live.Found || live.Wiped {
+		return nil
+	}
+	var expectLiveID string
+	switch {
+	case live.KeyringFileDrift && live.MatchedID == expectedID:
+		expectLiveID = expectedID
+	case live.MatchedID != "" && live.MatchedID != expectedID && staleSources[live.MatchedID]:
+		expectLiveID = live.MatchedID
+	default:
+		return nil
+	}
+	_, serr := p.Switch(ctx, expectedID, provider.SwitchOptions{
+		Target:              a.defaultSwitchTarget(),
+		SkipDisabled:        true,
+		ExpectVaultActiveID: expectedID,
+		ExpectLiveID:        expectLiveID,
+	})
+	if serr != nil {
+		return fmt.Errorf("re-assert active %s account %s: %w", provName, expectedID, serr)
+	}
+	return nil
 }
 
 // PaneSummary captures a lightweight snapshot of live multiplexer panes for TUI badges.

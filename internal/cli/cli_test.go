@@ -53,6 +53,7 @@ type fakeProvider struct {
 	runShareHist     bool
 	recoveredJournal bool
 	switchErr        error
+	beforeSwitch     func()
 	lastSwitchOpts   provider.SwitchOptions
 	lastLoginOpts    provider.LoginOptions
 }
@@ -98,6 +99,9 @@ func (f *fakeProvider) CaptureLive(_ context.Context, alias string) (store.Accou
 func (f *fakeProvider) Switch(_ context.Context, targetID string, opts provider.SwitchOptions) (provider.SwitchResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.beforeSwitch != nil {
+		f.beforeSwitch()
+	}
 	f.lastSwitchOpts = opts
 	if f.switchErr != nil {
 		return provider.SwitchResult{}, f.switchErr
@@ -110,12 +114,29 @@ func (f *fakeProvider) Switch(_ context.Context, targetID string, opts provider.
 	if !ok {
 		return provider.SwitchResult{}, fmt.Errorf("account %s not found", targetID)
 	}
+	toDesc := accountDisplayName(rec.Alias, rec.Email, rec.ID)
+	if opts.ExpectVaultActiveID != "" && reg.Providers[f.name].ActiveID != opts.ExpectVaultActiveID {
+		return provider.SwitchResult{
+			Provider: f.name,
+			Switched: false,
+			ToID:     targetID,
+			ToDesc:   toDesc,
+		}, nil
+	}
 	curID := f.live.MatchedID
 	if curID == "" {
 		curID = reg.Providers[f.name].ActiveID
 	}
-	toDesc := accountDisplayName(rec.Alias, rec.Email, rec.ID)
-	if curID == targetID {
+	if opts.ExpectLiveID != "" && (!f.live.Found || f.live.MatchedID != opts.ExpectLiveID) {
+		return provider.SwitchResult{
+			Provider: f.name,
+			Switched: false,
+			FromID:   f.live.MatchedID,
+			ToID:     targetID,
+			ToDesc:   toDesc,
+		}, nil
+	}
+	if curID == targetID && !f.live.KeyringFileDrift {
 		return provider.SwitchResult{
 			Provider: f.name,
 			Switched: false,
@@ -136,6 +157,7 @@ func (f *fakeProvider) Switch(_ context.Context, targetID string, opts provider.
 		f.live.Found = true
 		f.live.MatchedID = targetID
 		f.live.Email = rec.Email
+		f.live.KeyringFileDrift = false
 	}
 	return provider.SwitchResult{
 		Provider: f.name,
