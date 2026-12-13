@@ -93,10 +93,12 @@ type PaneShellChecker interface {
 
 // PaneAnalysis is the classified screen state of a Pane.
 type PaneAnalysis struct {
-	State       PaneState
-	ScreenState PaneState // underlying idle/stalled/busy/other state independent of IsSelf
-	ModalOpen   bool      // true if an esc-dismissible modal or toast is visible
-	Reason      string
+	State          PaneState
+	ScreenState    PaneState // underlying idle/stalled/busy/other state independent of IsSelf
+	ModalOpen      bool      // true if an esc-dismissible modal or toast is visible
+	SurveyOpen     bool      // true if a single-Escape feedback survey prompt is visible
+	BackgroundBusy bool      // true when StateBusy is due to background subagents while prompt is ready
+	Reason         string
 }
 
 // Multiplexer abstracts terminal multiplexer operations (rex, tmux, or test doubles).
@@ -121,6 +123,7 @@ type ReloadOptions struct {
 	Provider           string // "agy" (default) or "codex"
 	Session            string
 	PaneIDs            []string
+	ExcludePaneIDs     map[string]bool
 	Force              bool
 	IncludeIdle        bool
 	IncludeIdlePaneIDs map[string]bool
@@ -187,6 +190,7 @@ var (
 	strictUUIDRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	convLinePattern   = regexp.MustCompile(`^\s*agy\s+--conversation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$`)
 	agyResumePrefixRe = regexp.MustCompile(`(?i)^\s*agy\s+--conversation=`)
+	activeSubagentsRe = regexp.MustCompile(`(?i)\b[1-9]\d*\s+subagent(?:\(s\)|s)?\b`)
 	horizontalRule    = strings.Repeat("─", 10)
 	brailleSpinners   = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⡿⣟⣯⣷⣾⣽⣻⢿"
 )
@@ -329,7 +333,7 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	tail := tailSlice(lines, 30)
 	bottom := tailSlice(lines, 12)
 	last6 := tailSlice(lines, 6)
-	last2 := tailSlice(lines, 2)
+	last3 := tailSlice(lines, 3)
 
 	// Folder trust prompt appears before any conversation exists; never treat as reloadable.
 	for _, l := range bottom {
@@ -348,24 +352,49 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 		}
 	}
 
-	hasShortcuts := containsAnyFold(last2, "? for shortcuts")
-	hasCancel := containsAnyFold(last2, "esc to cancel")
-	hasModalClose := containsAnyFold(last2, "esc close", "esc to close", "esc back")
-	hasToastDismiss := containsAnyFold(bottom, "esc to dismiss")
-	hasModel := hasModelIndicator(last2)
-	hasInputBox := hasAgyInputBoxAtBottom(tailSlice(lines, 6))
-	hasSpinner := hasBusySpinner(tailSlice(bottom, 10))
-	hasActiveWork := hasActiveWorkSpinner(tailSlice(bottom, 10))
-	hasRetrySpin := hasRetryingSpinner(tailSlice(bottom, 10))
-	hasQuotaStall := isQuotaStalled(tailSlice(lines, 8))
-	hasHardQuotaStall := isHardQuotaStalled(tailSlice(lines, 8))
+	hasShortcuts := containsAnyFold(last3, "? for shortcuts")
+	hasCancel := containsAnyFold(last3, "esc to cancel")
+	hasModalClose := containsAnyFold(last3, "esc close", "esc to close", "esc back")
+	hasModel := hasModelIndicator(last3)
+	box, hasInputBox := findAgyInputBox(lines)
+
+	var spinnerWindow []string
+	var overlayWindow []string
+	var drawerLines []string
+	if hasInputBox {
+		spinnerWindow = tailSlice(lines[:box.topRule], 6)
+		overlayStart := box.topRule - 6
+		if overlayStart < 0 {
+			overlayStart = 0
+		}
+		overlayWindow = lines[overlayStart:]
+		drawerLines = lines[box.botRule+1:]
+	} else {
+		spinnerWindow = tailSlice(bottom, 10)
+		overlayWindow = bottom
+	}
+
+	hasToastDismiss := containsAnyFold(overlayWindow, "esc to dismiss")
+	hasFeedbackSurvey := hasAgyFeedbackSurvey(overlayWindow)
+	hasSpinner := hasBusySpinner(spinnerWindow)
+	hasActiveWork := hasActiveWorkSpinner(spinnerWindow)
+	hasRetrySpin := hasRetryingSpinner(spinnerWindow)
+	subagentFooter := tailSlice(lines, 2)
+	if hasInputBox {
+		subagentFooter = drawerLines
+	}
+	hasSubagents := hasActiveAgySubagents(drawerLines, subagentFooter)
+
+	quotaWindow := extractAgyTrailingTurnLines(lines, box, hasInputBox)
+	hasQuotaStall := isQuotaStalled(quotaWindow)
+	hasHardQuotaStall := isHardQuotaStalled(quotaWindow)
 
 	// Reject Claude Code panes that share "? for shortcuts" / horizontal rules without agy chrome.
-	if isClaudeCodeScreen(bottom) && !hasAgyHeader(tail) && !hasAgyModelIndicator(last2) {
+	if isClaudeCodeScreen(bottom) && !hasAgyHeader(tail) && !hasAgyModelIndicator(last3) {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "claude code pane (not agy)"}
 	}
 
-	isAgy := hasShortcuts || hasCancel || hasModalClose || (hasInputBox && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss || containsAnyFold(last2, "navigate", "esc")))
+	isAgy := hasShortcuts || hasCancel || hasModalClose || (hasInputBox && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss || containsAnyFold(last3, "navigate", "esc")))
 
 	if !isAgy {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "not an agy pane"}
@@ -374,6 +403,8 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	var screenState PaneState
 	var reason string
 	modalOpen := hasModalClose || hasToastDismiss
+	surveyOpen := hasFeedbackSurvey
+	backgroundBusy := false
 
 	// Never treat an actively generating/running agy pane as quota-stalled just
 	// because conversation output mentions "rate limit" or "usage limit".
@@ -393,12 +424,16 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	case quotaStalledReloadable:
 		screenState = StateStalled
 		reason = "agy quota-stalled (reloadable)"
-		if hasCancel || hasModalClose || hasToastDismiss || containsAnyFold(last2, "navigate", "esc") {
+		if hasCancel || hasModalClose || hasToastDismiss || containsAnyFold(last3, "navigate", "esc") {
 			modalOpen = true
 		}
 	case hasCancel || hasSpinner:
 		screenState = StateBusy
 		reason = "agy actively streaming or running tools"
+	case hasSubagents:
+		screenState = StateBusy
+		backgroundBusy = true
+		reason = "agy background subagents running"
 	case hasModalClose:
 		screenState = StateIdle
 		reason = "agy modal open"
@@ -416,10 +451,12 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 		reason = "self agy pane (" + string(screenState) + ")"
 	}
 	return PaneAnalysis{
-		State:       state,
-		ScreenState: screenState,
-		ModalOpen:   modalOpen,
-		Reason:      reason,
+		State:          state,
+		ScreenState:    screenState,
+		ModalOpen:      modalOpen,
+		SurveyOpen:     surveyOpen,
+		BackgroundBusy: backgroundBusy,
+		Reason:         reason,
 	}
 }
 
@@ -491,28 +528,239 @@ func hasAgyHeader(lines []string) bool {
 	return false
 }
 
-// hasAgyInputBoxAtBottom matches agy's horizontal-rule framed `>` prompt at the bottom of the viewport
-// while rejecting shell prompts like `> $`.
-func hasAgyInputBoxAtBottom(lines []string) bool {
-	firstRule := -1
-	for i, line := range lines {
-		if strings.Contains(line, horizontalRule) {
-			if firstRule >= 0 && i > firstRule+1 && len(lines)-1-i <= 2 {
-				for j := firstRule + 1; j < i; j++ {
-					t := strings.TrimSpace(lines[j])
-					if t == ">" || strings.HasPrefix(t, "> ") {
-						// Reject shell prompts like "> $".
-						if strings.HasPrefix(t, "> $") || strings.HasPrefix(t, "> #") {
-							continue
-						}
-						return true
-					}
+type agyInputBox struct {
+	topRule int
+	botRule int
+}
+
+// findAgyInputBox locates agy's horizontal-rule framed `>` prompt near the bottom of the
+// viewport (tolerating bottom drawers such as active swarm/subagent/task lists and wrapped
+// footers) while rejecting shell prompts like `> $` and old prompts buried above replies.
+func findAgyInputBox(lines []string) (agyInputBox, bool) {
+	if len(lines) < 3 {
+		return agyInputBox{}, false
+	}
+	start := len(lines) - 24
+	if start < 0 {
+		start = 0
+	}
+	var rules []int
+	for i := start; i < len(lines); i++ {
+		if strings.Contains(lines[i], horizontalRule) {
+			rules = append(rules, i)
+		}
+	}
+	if len(rules) < 2 {
+		return agyInputBox{}, false
+	}
+
+	last3 := tailSlice(lines, 3)
+	hasFooter := containsAnyFold(last3, "? for shortcuts", "esc to cancel", "esc close", "esc to close", "esc back") || hasModelIndicator(last3)
+
+	for r := len(rules) - 1; r >= 1; r-- {
+		bot := rules[r]
+		top := rules[r-1]
+		if bot-top < 2 || bot-top > 10 {
+			continue
+		}
+		below := lines[bot+1:]
+		if len(below) > 16 {
+			continue
+		}
+		if len(below) > 2 {
+			allChrome := true
+			for k, bl := range below {
+				if !isAgyBottomChromeLine(bl, len(below)-1-k, hasFooter) {
+					allChrome = false
+					break
 				}
 			}
-			firstRule = i
+			if !allChrome {
+				continue
+			}
+		}
+		for j := top + 1; j < bot; j++ {
+			t := strings.TrimSpace(lines[j])
+			if t == ">" || strings.HasPrefix(t, "> ") {
+				// Reject shell prompts like "> $ " while still allowing drafts like "> $HOME/run".
+				if isShellPromptContent(strings.TrimSpace(strings.TrimPrefix(t, ">"))) {
+					continue
+				}
+				return agyInputBox{topRule: top, botRule: bot}, true
+			}
+		}
+	}
+	return agyInputBox{}, false
+}
+
+func isShellPromptContent(s string) bool {
+	return s == "$" || strings.HasPrefix(s, "$ ") || s == "#" || strings.HasPrefix(s, "# ")
+}
+
+func isAgyBottomChromeLine(line string, distFromBottom int, hasFooter bool) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return true
+	}
+	if strings.Contains(trimmed, horizontalRule) || isSpinnerLine(trimmed) {
+		return true
+	}
+	for _, prefix := range []string{"●", "○", "✓", "✗", "▸", "▾", "└", "├", "│", "↳", "↻", "┃"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	if hasModelIndicator([]string{trimmed}) || isAgyFeedbackSurveyLine(trimmed) {
+		return true
+	}
+	if containsAnyFold(
+		[]string{trimmed},
+		"? for shortcuts",
+		"esc to cancel",
+		"esc to dismiss",
+		"esc close",
+		"esc to close",
+		"esc back",
+		"shift+tab",
+		"ctrl+",
+		"/tasks",
+		"subagent(s)",
+		"subagents",
+		"task(s)",
+		"queued",
+	) {
+		return true
+	}
+	// Narrow terminals can wrap the bottom status footer onto two lines.
+	return distFromBottom <= 1 && hasFooter
+}
+
+func isAgyFeedbackSurveyLine(line string) bool {
+	low := strings.ToLower(strings.TrimSpace(line))
+	if strings.Contains(low, "how's the cli experience so far?") {
+		return true
+	}
+	if strings.Contains(low, "[1] good") && (strings.Contains(low, "[0] skip") || strings.Contains(low, "[2] fine")) {
+		return true
+	}
+	return strings.Contains(low, "[3] bad") && strings.Contains(low, "[0] skip")
+}
+
+func hasAgyFeedbackSurvey(lines []string) bool {
+	for _, line := range lines {
+		if isAgyFeedbackSurveyLine(line) {
+			return true
 		}
 	}
 	return false
+}
+
+func isAgyErrorIDLine(line string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "error id:")
+}
+
+func isAgyToastLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "┃") || strings.Contains(strings.ToLower(trimmed), "esc to dismiss")
+}
+
+func hasActiveAgySubagents(drawerLines, footerLines []string) bool {
+	for _, line := range footerLines {
+		if activeSubagentsRe.MatchString(line) {
+			return true
+		}
+	}
+	for _, line := range drawerLines {
+		if strings.Contains(line, "● Agent(") {
+			low := strings.ToLower(line)
+			if !strings.Contains(low, "done") &&
+				!strings.Contains(low, "completed") &&
+				!strings.Contains(low, "finished") &&
+				!strings.Contains(low, "failed") &&
+				!strings.Contains(low, "stopped") &&
+				!strings.Contains(low, "canceled") &&
+				!strings.Contains(low, "cancelled") {
+				return true
+			}
+		}
+		if strings.Contains(line, "● Swarm(") {
+			low := strings.ToLower(line)
+			if strings.Contains(low, "running") && !strings.Contains(low, "done") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractAgyTrailingTurnLines returns the trailing content lines of the current turn
+// immediately above the live input box, skipping feedback surveys, Error ID footers,
+// startup toasts, and retry spinners while stopping at previous turn boundaries.
+func extractAgyTrailingTurnLines(lines []string, box agyInputBox, hasBox bool) []string {
+	if !hasBox {
+		return appendWrappedWarningLines(tailSlice(lines, 10))
+	}
+	const maxScan = 24
+	const maxContent = 8
+	minIdx := box.topRule - maxScan
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	var rev []string
+	for i := box.topRule - 1; i >= minIdx && len(rev) < maxContent; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, horizontalRule) || strings.Contains(line, "Antigravity CLI") {
+			break
+		}
+		if line == ">" || strings.HasPrefix(line, "> ") {
+			break
+		}
+		if isAgyFeedbackSurveyLine(line) || isAgyErrorIDLine(line) || isAgyToastLine(line) || hasRetryingSpinner([]string{line}) {
+			continue
+		}
+		rev = append(rev, line)
+	}
+	out := make([]string, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i]
+	}
+	return appendWrappedWarningLines(out)
+}
+
+// appendWrappedWarningLines joins soft-wrapped continuation lines following a warning/error
+// banner so narrow terminals wrapping phrases like "Individual quota\nreached" still match.
+func appendWrappedWarningLines(lines []string) []string {
+	if len(lines) < 2 {
+		return lines
+	}
+	out := make([]string, 0, len(lines)+2)
+	out = append(out, lines...)
+	for i := 0; i < len(lines); i++ {
+		low := strings.ToLower(strings.TrimSpace(lines[i]))
+		if !strings.HasPrefix(lines[i], "⚠") && !strings.HasPrefix(low, "error:") {
+			continue
+		}
+		var b strings.Builder
+		b.WriteString(strings.TrimSpace(lines[i]))
+		joined := false
+		for j := i + 1; j < len(lines); j++ {
+			next := strings.TrimSpace(lines[j])
+			nextLow := strings.ToLower(next)
+			if next == "" || strings.HasPrefix(next, "⚠") || strings.HasPrefix(next, "●") || strings.HasPrefix(next, ">") || strings.HasPrefix(nextLow, "error:") {
+				break
+			}
+			b.WriteByte(' ')
+			b.WriteString(next)
+			joined = true
+		}
+		if joined {
+			out = append(out, b.String())
+		}
+	}
+	return out
 }
 
 func hasBusySpinner(lines []string) bool {
@@ -562,6 +810,7 @@ func isHardQuotaStalled(lines []string) bool {
 		"model_capacity_exhausted",
 		"exhausted your capacity",
 		"capacity exhausted",
+		"individual quota reached",
 		"error: quota exceeded",
 		"quota exhausted",
 		"out of quota",
@@ -686,6 +935,15 @@ func ReloadAll(ctx context.Context, m Multiplexer, opts ReloadOptions) (Report, 
 	selected, err := filterPanes(dedupePanes(panes), opts.PaneIDs)
 	if err != nil {
 		return Report{}, err
+	}
+	if len(opts.ExcludePaneIDs) > 0 {
+		kept := make([]Pane, 0, len(selected))
+		for _, p := range selected {
+			if !opts.ExcludePaneIDs[p.ID] {
+				kept = append(kept, p)
+			}
+		}
+		selected = kept
 	}
 
 	report := Report{
@@ -935,9 +1193,10 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 1: If busy and --force is set, interrupt cleanly before exiting.
+	// Skip interrupt wait when busy is solely due to background subagents (prompt is already ready).
 	curCap := initialCap
 	curAnalysis := analysis
-	if curAnalysis.ScreenState == StateBusy {
+	if curAnalysis.ScreenState == StateBusy && !curAnalysis.BackgroundBusy {
 		var intErr error
 		curCap, curAnalysis, intErr = interruptBusyPane(ctx, m, pane, opts)
 		if intErr != nil {
@@ -947,8 +1206,10 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 	}
 
-	// Step 2: Dismiss any open modal or startup toast before typing /exit.
-	if curAnalysis.ModalOpen {
+	// Step 2: Dismiss any open modal, toast, or feedback survey before typing /exit.
+	// Only retry a second Escape when a real modal/toast remains open so a feedback survey
+	// lingering in scrollback cannot trigger a double-Escape rewind/edit menu.
+	if curAnalysis.ModalOpen || curAnalysis.SurveyOpen {
 		if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
 			res.Status = StatusFailed
 			res.Error = fmt.Sprintf("dismiss modal: %v", err)
@@ -1191,7 +1452,7 @@ func isAgyModeToken(s string) bool {
 
 func isAgyInputPlaceholder(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || strings.HasPrefix(trimmed, "$") || strings.HasPrefix(trimmed, "#") {
+	if trimmed == "" || isShellPromptContent(trimmed) {
 		return true
 	}
 	low := strings.ToLower(trimmed)
@@ -1223,34 +1484,29 @@ func isAgyInputPlaceholder(text string) bool {
 
 func extractAgyInputDraft(capture string) (string, bool) {
 	lines := nonEmptyLines(capture)
-	recent := tailSlice(lines, 8)
-	firstRule := -1
-	for i, line := range recent {
-		if strings.Contains(line, horizontalRule) {
-			if firstRule >= 0 && i > firstRule+1 && len(recent)-1-i <= 2 {
-				for j := firstRule + 1; j < i; j++ {
-					t := strings.TrimSpace(recent[j])
-					if strings.HasPrefix(t, "> ") {
-						draft := strings.TrimSpace(strings.TrimPrefix(t, ">"))
-						full := draft
-						for k := j + 1; k < i; k++ {
-							cont := strings.TrimSpace(recent[k])
-							if cont == "" || strings.HasPrefix(cont, "> ") {
-								break
-							}
-							if full != "" {
-								full += " "
-							}
-							full += cont
-						}
-						if isAgyInputPlaceholder(full) {
-							continue
-						}
-						return draft, true
-					}
+	box, ok := findAgyInputBox(lines)
+	if !ok {
+		return "", false
+	}
+	for j := box.topRule + 1; j < box.botRule; j++ {
+		t := strings.TrimSpace(lines[j])
+		if strings.HasPrefix(t, "> ") {
+			draft := strings.TrimSpace(strings.TrimPrefix(t, ">"))
+			full := draft
+			for k := j + 1; k < box.botRule; k++ {
+				cont := strings.TrimSpace(lines[k])
+				if cont == "" || strings.HasPrefix(cont, "> ") {
+					break
 				}
+				if full != "" {
+					full += " "
+				}
+				full += cont
 			}
-			firstRule = i
+			if isAgyInputPlaceholder(full) {
+				continue
+			}
+			return draft, true
 		}
 	}
 	return "", false

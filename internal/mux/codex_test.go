@@ -322,3 +322,18 @@ func TestCodexUnsentNaturalLanguageDraftProtected(t *testing.T) {
 		t.Fatal("expected 'Ask Codex anything' placeholder not to be treated as an unsent draft")
 	}
 }
+
+func TestClassifyCodexPaneIgnoresPriorTurnQuotaMessage(t *testing.T) {
+	recovered := strings.Join([]string{
+		"OpenAI Codex (v0.174.0)",
+		"You've hit your usage limit. Please try again later.",
+		"› this session was restarted, please continue",
+		"All tests passed cleanly.",
+		"›",
+		"  gpt-5.4 · 91% context left · ? for shortcuts",
+	}, "\n")
+	an := ClassifyCodexPane(Pane{ID: "%9"}, recovered)
+	if an.State != StateIdle || an.ScreenState != StateIdle {
+		t.Fatalf("recovered codex pane must classify as StateIdle, got %+v", an)
+	}
+}

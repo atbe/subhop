@@ -806,3 +806,149 @@ func TestAutoTickCaptureFailureDoesNotBypassIdleGuardAndCarriesBusyAcrossFailove
 		t.Fatalf("idle panes must never receive input, sent:\n%s", sentLog)
 	}
 }
+
+func TestAutoTickHealthyStalledCatchUpOncePerAccount(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	reg.UpsertAccount(store.AccountRecord{ID: "agy-3", Provider: "agy", Alias: "third", Email: "third@example.com"})
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	p50 := 50.0
+	h.agy.quotas["agy-3"] = provider.QuotaSnapshot{
+		Provider: "agy", AccountID: "agy-3",
+		Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 50}},
+		BindingRemPct: &p50, LimitingGroup: "Gemini 5h",
+	}
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+
+	fm := newCLIFakeMux()
+	fm.panes = []mux.Pane{
+		{ID: "block:late-stalled", Session: "s1", Window: "0", Label: "late-stalled"},
+		{ID: "block:plain-idle", Session: "s1", Window: "1", Label: "plain-idle"},
+	}
+	fm.screens = map[string]string{
+		"block:late-stalled": testAgyIdle,
+		"block:plain-idle":   testAgyIdle,
+	}
+	attachFakeMux(h, fm)
+
+	// Tick 1: switch agy-1 (0%) -> agy-2 (60%). Both panes are idle so neither is reloaded or queued.
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep1 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep1); err != nil {
+		t.Fatalf("decode tick 1: %v\n%s", err, out)
+	}
+	if rep1.SwitchedCount != 1 || rep1.Providers[0].PendingReloads != 0 {
+		t.Fatalf("expected 1 switch and 0 pending reloads, got %+v", rep1)
+	}
+
+	// Later, block:late-stalled (still holding old agy-1 token in memory) hits Individual quota reached
+	// with a bottom swarm/task drawer and CLI feedback survey.
+	stalledDrawerScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"> optimize build pipeline",
+		"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h9m36s.",
+		"Error ID: 12345678-1234-1234-1234-123456789abc-42",
+		" How's the CLI experience so far? Help us improve:",
+		" [1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────",
+		"  ● Swarm(Build Swarm) · 2 running · 4 pending",
+		"  ● [21:36:09] while true; sleep 30; done running",
+		"────────────────────────────────────────────",
+		"? for shortcuts   Gemini 4 Neon · high · 1 task(s) · /tasks",
+	}, "\n")
+	fm.mu.Lock()
+	fm.screens["block:late-stalled"] = stalledDrawerScreen
+	fm.mu.Unlock()
+
+	// Tick 2: agy-2 is healthy (60%) and PendingReloads is empty. Healthy-tick stalled catch-up
+	// rolls over block:late-stalled ONCE onto agy-2 while leaving block:plain-idle untouched.
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep2 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep2); err != nil {
+		t.Fatalf("decode tick 2: %v\n%s", err, out)
+	}
+	if rep2.SwitchedCount != 0 || rep2.CatchUpReloaded != 1 || rep2.Providers[0].CatchUpReloaded != 1 {
+		t.Fatalf("expected 1 healthy-tick stalled catch-up reload on tick 2, got %+v", rep2)
+	}
+	st, err := autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState tick 2: %v", err)
+	}
+	if rec, ok := st.Providers["agy"].PaneReloads["block:late-stalled"]; !ok || rec.AccountID != "agy-2" {
+		t.Fatalf("expected block:late-stalled recorded for agy-2, got %+v", st.Providers["agy"].PaneReloads)
+	}
+
+	// Tick 3: even if block:late-stalled hits quota stall AGAIN while active is STILL agy-2,
+	// anti-loop guard prevents reloading it onto the same account a second time.
+	fm.mu.Lock()
+	fm.screens["block:late-stalled"] = stalledDrawerScreen
+	sentCountBefore := len(fm.sent)
+	fm.mu.Unlock()
+
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 3 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep3 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep3); err != nil {
+		t.Fatalf("decode tick 3: %v\n%s", err, out)
+	}
+	if rep3.CatchUpReloaded != 0 {
+		t.Fatalf("expected anti-loop guard to skip repeat reload onto agy-2, got %+v", rep3)
+	}
+	fm.mu.Lock()
+	sentCountAfter := len(fm.sent)
+	fm.mu.Unlock()
+	if sentCountAfter != sentCountBefore {
+		t.Fatalf("expected zero new terminal events on guarded repeat tick, sent increased %d -> %d", sentCountBefore, sentCountAfter)
+	}
+
+	// Tick 4: active account changes externally (e.g. manual `subhop use agy-3`) to healthy agy-3 (50%).
+	// Old agy-2 record is pruned and block:late-stalled rolls over cleanly onto agy-3 ONCE.
+	fm.mu.Lock()
+	fm.stage["block:late-stalled"] = 0
+	fm.mu.Unlock()
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-3", Email: "third@example.com"}
+	h.now = h.now.Add(1 * time.Minute)
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("tick 4 failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep4 autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep4); err != nil {
+		t.Fatalf("decode tick 4: %v\n%s", err, out)
+	}
+	if rep4.SwitchedCount != 0 || rep4.CatchUpReloaded != 1 {
+		t.Fatalf("expected stalled pane to roll over onto new healthy active account agy-3, got %+v", rep4)
+	}
+	st, err = autofailover.LoadState(h.app.Paths.AutoState)
+	if err != nil {
+		t.Fatalf("LoadState tick 4: %v", err)
+	}
+	if rec, ok := st.Providers["agy"].PaneReloads["block:late-stalled"]; !ok || rec.AccountID != "agy-3" {
+		t.Fatalf("expected block:late-stalled updated to agy-3, got %+v", st.Providers["agy"].PaneReloads)
+	}
+	fm.mu.Lock()
+	sentLog := strings.Join(fm.sent, "\n")
+	fm.mu.Unlock()
+	if strings.Contains(sentLog, "block:plain-idle:") {
+		t.Fatalf("idle pane must never receive input during healthy-tick catch-up, sent:\n%s", sentLog)
+	}
+}

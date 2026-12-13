@@ -1256,3 +1256,328 @@ func TestExtractAgyInputDraftModePlaceholders(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyPaneDrawerSurveySubagentsAndTurnBoundaries(t *testing.T) {
+	t.Run("stalled_with_swarm_and_task_drawer_below_input_box", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"────────────────────────────────────────────────────────────",
+			"> make CI faster when waves of PRs merge",
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h9m36s.",
+			"Error ID: 12345678-1234-1234-1234-123456789abc-11407",
+			"────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────",
+			"  ● Swarm(CI Pipeline Swarm) · 2 running · 14 pending",
+			"  ● [21:36:09] while true; sleep 30; done running",
+			"────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high · 1 task(s) · /tasks",
+		}, "\n")
+		an := ClassifyPane(Pane{ID: "block:drawer-stalled"}, screen)
+		if an.State != StateStalled || an.ScreenState != StateStalled {
+			t.Fatalf("expected StateStalled with drawer below input box, got %+v", an)
+		}
+		if an.ModalOpen {
+			t.Fatalf("expected ModalOpen=false without survey/modal, got %+v", an)
+		}
+		if draft, ok := extractAgyInputDraft(screen); ok {
+			t.Fatalf("expected empty input box with drawer, got draft=%q", draft)
+		}
+	})
+
+	t.Run("stalled_with_repeated_quota_and_cli_feedback_survey_reloads", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h14m3s.",
+			"Error ID: 11111111-2222-3333-4444-555555555555-6596",
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h11m57s.",
+			"Error ID: 11111111-2222-3333-4444-555555555555-6608",
+			" How's the CLI experience so far? Help us improve:",
+			" [1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		pane := Pane{ID: "block:survey-stalled", Session: "work"}
+		an := ClassifyPane(pane, screen)
+		if an.State != StateStalled || an.ScreenState != StateStalled || !an.SurveyOpen || an.ModalOpen {
+			t.Fatalf("expected StateStalled + SurveyOpen=true + ModalOpen=false for feedback survey, got %+v", an)
+		}
+
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+		stage := 0
+		fm.onKey = func(id string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			switch {
+			case stage == 0 && key == KeyEscape:
+				stage = 1
+				fm.screens[id] = []string{sampleStalledScreen}
+				fm.capIdx[id] = 0
+			case stage == 1 && key == KeyEnter:
+				stage = 2
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			case stage == 2 && key == KeyEnter:
+				stage = 3
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		res := ReloadPane(context.Background(), fm, pane, fastOpts())
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected stalled pane with feedback survey to reload cleanly, got %+v", res)
+		}
+		evs := fm.EventsFor(pane.ID)
+		if len(evs) == 0 || evs[0].kind != "key" || evs[0].value != string(KeyEscape) {
+			t.Fatalf("expected Escape to dismiss survey before /exit, got events %+v", evs)
+		}
+	})
+
+	t.Run("narrow_wrapped_quota_warning_with_drawer", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"────────────────────────────────────────",
+			"> continue work",
+			"⚠ Individual quota",
+			"reached. Please upgrade your limits.",
+			"Error ID: 11111111-2222-3333-4444-555555555555-1",
+			"────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────",
+			"  ● [10:00:00] watch build running",
+			"────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon",
+			"· high · 1 task(s)",
+		}, "\n")
+		an := ClassifyPane(Pane{ID: "block:narrow-stalled"}, screen)
+		if an.State != StateStalled {
+			t.Fatalf("expected wrapped quota warning with drawer to classify as StateStalled, got %+v", an)
+		}
+	})
+
+	t.Run("recovered_turn_after_prior_quota_error_is_not_stalled", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h11m57s.",
+			"Error ID: 11111111-2222-3333-4444-555555555555-6608",
+			"────────────────────────────────────────────────────────────",
+			"> this session was restarted, please continue where you left off",
+			"All checks passed and PR is ready for review.",
+			"────────────────────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────────────────────",
+			"  ● Swarm(Refactor) · Done",
+			"────────────────────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		an := ClassifyPane(Pane{ID: "block:recovered-idle"}, screen)
+		if an.State != StateIdle || an.ScreenState != StateIdle {
+			t.Fatalf("recovered pane with finished swarm must classify as StateIdle, got %+v", an)
+		}
+	})
+
+	t.Run("draft_mentioning_quota_exceeded_with_drawer_is_idle_and_protected", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"Antigravity CLI 1.5.26",
+			"Build completed cleanly.",
+			"────────────────────────────────────────────────────────────",
+			"> why did I see quota exceeded earlier?",
+			"────────────────────────────────────────────────────────────",
+			"  ● Swarm(Refactor) · Done",
+			"  ● [10:00:00] server running",
+			"────────────────────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high · 1 task(s) · /tasks",
+		}, "\n")
+		an := ClassifyPane(Pane{ID: "block:draft-quota"}, screen)
+		if an.State != StateIdle {
+			t.Fatalf("draft text inside input box must not trigger StateStalled, got %+v", an)
+		}
+		draft, ok := extractAgyInputDraft(screen)
+		if !ok || !strings.Contains(draft, "quota exceeded") {
+			t.Fatalf("expected draft extracted despite drawer, got (%q, %v)", draft, ok)
+		}
+	})
+
+	t.Run("dollar_env_var_draft_protected_above_quota_banner", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits.",
+			"────────────────────────────────────────────────────────────",
+			"> $HOME/bin/deploy --dry-run",
+			"────────────────────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		draft, ok := extractAgyInputDraft(screen)
+		if !ok || draft != "$HOME/bin/deploy --dry-run" {
+			t.Fatalf("expected $HOME draft to be detected, got (%q, %v)", draft, ok)
+		}
+		pane := Pane{ID: "block:env-draft", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+		res := ReloadPane(context.Background(), fm, pane, fastOpts())
+		if res.Status != StatusSkipped || !strings.Contains(res.Reason, "unsent draft") || len(fm.EventsFor(pane.ID)) != 0 {
+			t.Fatalf("expected $HOME draft skipped with zero events, got res=%+v events=%v", res, fm.EventsFor(pane.ID))
+		}
+	})
+
+	t.Run("active_background_subagents_classify_as_busy_and_force_reloads_cleanly", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"Antigravity CLI 1.5.26",
+			"Launched 3 parallel research subagents.",
+			"────────────────────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────────────────────",
+			"  ● Agent(research: Check Build) · running",
+			"  ● Agent(self: Run Suite) · running",
+			"  ● Agent(research: Check Docs) · running",
+			"────────────────────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high · 3 subagent(s) · /tasks",
+		}, "\n")
+		pane := Pane{ID: "block:subagents", Session: "work"}
+		an := ClassifyPane(pane, screen)
+		if an.State != StateBusy || an.ScreenState != StateBusy || !an.BackgroundBusy {
+			t.Fatalf("expected active background subagents to classify as StateBusy with BackgroundBusy=true, got %+v", an)
+		}
+
+		// Even with IncludeIdle=true (without Force), active subagents must be skipped!
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+		idleOpts := fastOpts()
+		idleOpts.IncludeIdle = true
+		resIdle := ReloadPane(context.Background(), fm, pane, idleOpts)
+		if resIdle.Status != StatusSkipped || resIdle.State != StateBusy || len(fm.EventsFor(pane.ID)) != 0 {
+			t.Fatalf("active subagents must be skipped without --force even when IncludeIdle=true, got %+v events=%v", resIdle, fm.EventsFor(pane.ID))
+		}
+
+		// With Force=true, BackgroundBusy proceeds straight to /exit without stalling in interruptBusyPane.
+		exited := "────────────────────────────────────────\nagy --conversation=" + sampleValidUUID + "\n> $\n"
+		fm.onText = func(id, text string) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if text == "/exit" {
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			} else if strings.HasPrefix(text, "agy ") {
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		forceOpts := fastOpts()
+		forceOpts.Force = true
+		resForce := ReloadPane(context.Background(), fm, pane, forceOpts)
+		if resForce.Status != StatusReloaded {
+			t.Fatalf("expected --force reload on BackgroundBusy pane to succeed directly, got %+v", resForce)
+		}
+	})
+
+	t.Run("narrow_40col_wrapped_quota_error_id_and_survey", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"────────────────────────────────────────",
+			"> continue work",
+			"⚠ Individual quota reached. Please",
+			"upgrade your subscription to increase",
+			"your limits. Resets in 1h11m57s.",
+			"Error ID: 11111111-2222-3333-4444-",
+			"555555555555-6608",
+			" How's the CLI experience so far?",
+			" [1] Good  [2] Fine",
+			" [3] Bad   [0] Skip",
+			"────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		an := ClassifyPane(Pane{ID: "block:narrow-40"}, screen)
+		if an.State != StateStalled || !an.SurveyOpen || an.ModalOpen {
+			t.Fatalf("expected StateStalled + SurveyOpen=true on 40-col wrapped screen, got %+v", an)
+		}
+	})
+
+	t.Run("draft_mentioning_subagents_and_done_agent_are_idle", func(t *testing.T) {
+		draftScreen := strings.Join([]string{
+			"Antigravity CLI 1.5.26",
+			"Done with edits.",
+			"────────────────────────────────────────────",
+			"> spawn 2 subagents to check logs",
+			"────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		anDraft := ClassifyPane(Pane{ID: "block:subagent-draft"}, draftScreen)
+		if anDraft.State != StateIdle || anDraft.BackgroundBusy {
+			t.Fatalf("expected draft mentioning '2 subagents' to stay StateIdle, got %+v", anDraft)
+		}
+
+		doneAgentScreen := strings.Join([]string{
+			"Antigravity CLI 1.5.26",
+			"All done.",
+			"────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────",
+			"  ● Agent(explore) · Done",
+			"────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		anDone := ClassifyPane(Pane{ID: "block:done-agent"}, doneAgentScreen)
+		if anDone.State != StateIdle || anDone.BackgroundBusy {
+			t.Fatalf("expected finished Agent drawer row to classify as StateIdle, got %+v", anDone)
+		}
+	})
+
+	t.Run("survey_remaining_in_scrollback_sends_single_escape_only", func(t *testing.T) {
+		screen := strings.Join([]string{
+			"⚠ Individual quota reached. Resets in 1h.",
+			"Error ID: 11111111-2222-3333-4444-555555555555-1",
+			" How's the CLI experience so far? Help us improve:",
+			" [1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────",
+			"? for shortcuts   Gemini 4 Neon · high",
+		}, "\n")
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		pane := Pane{ID: "block:survey-scrollback", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+		// Simulate survey text remaining visible after the first Escape; /exit still exits cleanly.
+		fm.onText = func(id, text string) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if text == "/exit" {
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			} else if strings.HasPrefix(text, "agy ") {
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		res := ReloadPane(context.Background(), fm, pane, fastOpts())
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected reload success, got %+v", res)
+		}
+		escCount := 0
+		for _, ev := range fm.EventsFor(pane.ID) {
+			if ev.kind == "key" && ev.value == string(KeyEscape) {
+				escCount++
+			}
+		}
+		if escCount != 1 {
+			t.Fatalf("expected exactly 1 Escape for lingering feedback survey, got %d (%+v)", escCount, fm.EventsFor(pane.ID))
+		}
+	})
+}
+
+func TestReloadAllExcludePaneIDs(t *testing.T) {
+	panes := []Pane{
+		{ID: "b1", Session: "work", Label: "stalled-1"},
+		{ID: "b2", Session: "work", Label: "stalled-2"},
+	}
+	fm := newFakeMux("rex", panes, map[string][]string{
+		"b1": {sampleStalledScreen},
+		"b2": {sampleStalledScreen},
+	})
+	opts := fastOpts()
+	opts.DryRun = true
+	opts.ExcludePaneIDs = map[string]bool{"b1": true}
+	rep, err := ReloadAll(context.Background(), fm, opts)
+	if err != nil {
+		t.Fatalf("ReloadAll: %v", err)
+	}
+	if rep.Summary.TotalPanes != 1 || rep.Summary.WouldReload != 1 || len(rep.Results) != 1 || rep.Results[0].PaneID != "b2" {
+		t.Fatalf("expected b1 excluded and only b2 inspected, got %+v", rep)
+	}
+}

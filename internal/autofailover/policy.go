@@ -23,6 +23,7 @@ const (
 	MinInterval              = 15 * time.Second
 	MaxHistoryEntries        = 50
 	PendingReloadTTL         = 2 * time.Hour
+	PaneReloadTTL            = 24 * time.Hour
 	MaxPendingReloadAttempts = 3
 )
 
@@ -105,15 +106,25 @@ type PendingReload struct {
 	PreservedFlags []string  `json:"preserved_flags,omitempty"`
 }
 
+// PaneReloadRecord records which active account a pane was most recently reloaded (or exhausted)
+// onto so healthy-tick stalled catch-up reloads each pane at most once per active account and
+// bounds repeated failures.
+type PaneReloadRecord struct {
+	AccountID      string    `json:"account_id"`
+	ReloadedAt     time.Time `json:"reloaded_at"`
+	FailedAttempts int       `json:"failed_attempts,omitempty"`
+}
+
 // ProviderState tracks durable per-provider anti-thrash state.
 type ProviderState struct {
-	LastSwitchAt   *time.Time      `json:"last_switch_at,omitempty"`
-	LastFromID     string          `json:"last_from_id,omitempty"`
-	LastFromDesc   string          `json:"last_from_desc,omitempty"`
-	LastToID       string          `json:"last_to_id,omitempty"`
-	LastToDesc     string          `json:"last_to_desc,omitempty"`
-	RecentSwitchAt []time.Time     `json:"recent_switch_at,omitempty"`
-	PendingReloads []PendingReload `json:"pending_reloads,omitempty"`
+	LastSwitchAt   *time.Time                  `json:"last_switch_at,omitempty"`
+	LastFromID     string                      `json:"last_from_id,omitempty"`
+	LastFromDesc   string                      `json:"last_from_desc,omitempty"`
+	LastToID       string                      `json:"last_to_id,omitempty"`
+	LastToDesc     string                      `json:"last_to_desc,omitempty"`
+	RecentSwitchAt []time.Time                 `json:"recent_switch_at,omitempty"`
+	PendingReloads []PendingReload             `json:"pending_reloads,omitempty"`
+	PaneReloads    map[string]PaneReloadRecord `json:"pane_reloads,omitempty"`
 }
 
 // Event records a completed auto-failover switch for auditability (zero secrets).
@@ -508,6 +519,157 @@ func QueuePendingReloads(st *State, now time.Time, provName, targetID string, pa
 		items = append(items, PendingReload{PaneID: id})
 	}
 	QueuePendingReloadItems(st, now, provName, targetID, items)
+}
+
+// PrunePaneReloads retains only non-expired reload records matching activeID so healthy-tick
+// stalled catch-up never loops onto the same account while resetting automatically on switch.
+// When activeID is empty (e.g. transient live-identity detection failure), existing records
+// are preserved untouched (only TTL-expired entries are dropped).
+func PrunePaneReloads(records map[string]PaneReloadRecord, now time.Time, activeID string) map[string]PaneReloadRecord {
+	if len(records) == 0 {
+		return nil
+	}
+	activeID = strings.TrimSpace(activeID)
+	now = now.UTC()
+	var out map[string]PaneReloadRecord
+	for pid, rec := range records {
+		pid = strings.TrimSpace(pid)
+		aid := strings.TrimSpace(rec.AccountID)
+		if pid == "" || aid == "" || rec.ReloadedAt.IsZero() {
+			continue
+		}
+		if activeID != "" && aid != activeID {
+			continue
+		}
+		if now.Sub(rec.ReloadedAt) >= PaneReloadTTL {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]PaneReloadRecord, len(records))
+		}
+		out[pid] = PaneReloadRecord{
+			AccountID:      aid,
+			ReloadedAt:     rec.ReloadedAt.UTC(),
+			FailedAttempts: rec.FailedAttempts,
+		}
+	}
+	return out
+}
+
+// SetPaneReloads updates a provider's per-pane reload records in-place.
+func SetPaneReloads(st *State, provName string, records map[string]PaneReloadRecord) {
+	if st == nil || strings.TrimSpace(provName) == "" {
+		return
+	}
+	if st.SchemaVersion <= 0 {
+		st.SchemaVersion = CurrentStateSchema
+	}
+	if st.Providers == nil {
+		st.Providers = make(map[string]ProviderState)
+	}
+	ps := st.Providers[provName]
+	if len(records) == 0 {
+		ps.PaneReloads = nil
+	} else {
+		cp := make(map[string]PaneReloadRecord, len(records))
+		for k, v := range records {
+			cp[k] = v
+		}
+		ps.PaneReloads = cp
+	}
+	st.Providers[provName] = ps
+}
+
+// RecordPaneReloads prunes stale entries and records that each pane in paneIDs was reloaded
+// onto activeID at now.
+func RecordPaneReloads(st *State, now time.Time, provName, activeID string, paneIDs []string) {
+	if st == nil || strings.TrimSpace(provName) == "" {
+		return
+	}
+	now = now.UTC()
+	activeID = strings.TrimSpace(activeID)
+	pruned := PrunePaneReloads(st.Providers[provName].PaneReloads, now, activeID)
+	if activeID != "" {
+		for _, pid := range paneIDs {
+			pid = strings.TrimSpace(pid)
+			if pid == "" {
+				continue
+			}
+			if pruned == nil {
+				pruned = make(map[string]PaneReloadRecord, len(paneIDs))
+			}
+			pruned[pid] = PaneReloadRecord{
+				AccountID:  activeID,
+				ReloadedAt: now,
+			}
+		}
+	}
+	SetPaneReloads(st, provName, pruned)
+}
+
+// RecordPaneReloadFailures increments failed healthy-tick catch-up attempt counters for panes
+// that failed without sending /exit, capping repeated retries at MaxPendingReloadAttempts per account.
+func RecordPaneReloadFailures(st *State, now time.Time, provName, activeID string, paneIDs []string) {
+	if st == nil || strings.TrimSpace(provName) == "" || len(paneIDs) == 0 {
+		return
+	}
+	now = now.UTC()
+	activeID = strings.TrimSpace(activeID)
+	if activeID == "" {
+		return
+	}
+	pruned := PrunePaneReloads(st.Providers[provName].PaneReloads, now, activeID)
+	for _, pid := range paneIDs {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			continue
+		}
+		if pruned == nil {
+			pruned = make(map[string]PaneReloadRecord, len(paneIDs))
+		}
+		prev, had := pruned[pid]
+		if had && prev.FailedAttempts == 0 {
+			// Already recorded as completed/suppressed for this account.
+			continue
+		}
+		attempts := prev.FailedAttempts + 1
+		if attempts >= MaxPendingReloadAttempts {
+			// Reached attempt cap: mark suppressed (FailedAttempts=0) for this active account.
+			attempts = 0
+		}
+		pruned[pid] = PaneReloadRecord{
+			AccountID:      activeID,
+			ReloadedAt:     now,
+			FailedAttempts: attempts,
+		}
+	}
+	SetPaneReloads(st, provName, pruned)
+}
+
+// ReloadedPaneIDsForAccount returns the set of pane IDs already reloaded or retry-exhausted
+// onto activeID within PaneReloadTTL.
+func ReloadedPaneIDsForAccount(records map[string]PaneReloadRecord, now time.Time, activeID string) map[string]bool {
+	activeID = strings.TrimSpace(activeID)
+	if activeID == "" {
+		return nil
+	}
+	pruned := PrunePaneReloads(records, now, activeID)
+	if len(pruned) == 0 {
+		return nil
+	}
+	var out map[string]bool
+	for pid, rec := range pruned {
+		if rec.AccountID != activeID {
+			continue
+		}
+		if rec.FailedAttempts == 0 || rec.FailedAttempts >= MaxPendingReloadAttempts {
+			if out == nil {
+				out = make(map[string]bool, len(pruned))
+			}
+			out[pid] = true
+		}
+	}
+	return out
 }
 
 func activeEffectiveRemaining(

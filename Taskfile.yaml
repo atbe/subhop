@@ -72,7 +72,7 @@ tasks:
         awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
 
   model:
-    desc: Run everystate TLA+ verification across all 6 protocol specs (22 Buggy counterexamples + 6 Fixed passes)
+    desc: Run everystate TLA+ verification across all 6 protocol specs (23 Buggy counterexamples + 6 Fixed passes)
     cmds:
       - |
         if command -v everystate >/dev/null 2>&1; then
@@ -144,7 +144,8 @@ tasks:
           specs/AutoFailoverBuggyCooldown.cfg \
           specs/AutoFailoverBuggyHysteresis.cfg \
           specs/AutoFailoverBuggyRateCap.cfg \
-          specs/AutoFailoverBuggyErrorFailOpen.cfg; do
+          specs/AutoFailoverBuggyErrorFailOpen.cfg \
+          specs/AutoFailoverBuggyCatchUpLoop.cfg; do
           check_buggy specs/AutoFailover.tla "$cfg"
         done
         $EVERYSTATE -config specs/AutoFailover.cfg specs/AutoFailover.tla
