@@ -489,8 +489,9 @@ func ClassifyCodexPane(pane Pane, capture string) PaneAnalysis {
 	hasSpinner := hasBusySpinner(tailSlice(bottom, 10))
 	hasActiveWork := hasActiveWorkSpinner(tailSlice(bottom, 10)) || containsAnyFold(tailSlice(bottom, 6), "working (", "thinking")
 	hasRetrySpin := hasRetryingSpinner(tailSlice(bottom, 10))
-	hasQuotaStall := isQuotaStalled(tailSlice(lines, 8))
-	hasHardQuotaStall := isHardQuotaStalled(tailSlice(lines, 8)) || containsAnyFold(tailSlice(lines, 8), "you've hit your usage limit", "out of credits")
+	codexQuotaWindow := extractCodexTrailingTurnLines(lines)
+	hasQuotaStall := isQuotaStalled(codexQuotaWindow)
+	hasHardQuotaStall := isHardQuotaStalled(codexQuotaWindow) || containsAnyFold(codexQuotaWindow, "you've hit your usage limit", "out of credits")
 
 	isCodex := hasCodexBrand ||
 		hasContextLeft ||
@@ -578,6 +579,47 @@ func hasCodexInputPrompt(lines []string) bool {
 		}
 	}
 	return false
+}
+
+// extractCodexTrailingTurnLines returns up to 6 lines immediately above Codex's live `›`
+// prompt (stopping at any earlier user prompt), falling back to the last 10 lines when
+// no prompt is visible.
+func extractCodexTrailingTurnLines(lines []string) []string {
+	start := len(lines) - 6
+	if start < 0 {
+		start = 0
+	}
+	promptIdx := -1
+	for i := len(lines) - 1; i >= start; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "›" || strings.HasPrefix(t, "› ") {
+			promptIdx = i
+			break
+		}
+	}
+	if promptIdx < 0 {
+		return appendWrappedWarningLines(tailSlice(lines, 10))
+	}
+	minIdx := promptIdx - 8
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	var rev []string
+	for i := promptIdx - 1; i >= minIdx && len(rev) < 6; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			continue
+		}
+		if t == "›" || strings.HasPrefix(t, "› ") {
+			break
+		}
+		rev = append(rev, t)
+	}
+	out := make([]string, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i]
+	}
+	return appendWrappedWarningLines(out)
 }
 
 func extractCodexInputDraft(capture string) (string, bool) {

@@ -434,6 +434,58 @@ func TestPendingReloadQueueAndPruning(t *testing.T) {
 	}
 }
 
+func TestPaneReloadRecordsPruningAndAccountReset(t *testing.T) {
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	st := NewState()
+	RecordPaneReloads(&st, now, "agy", "acct-2", []string{"block:p1", "block:p2", " "})
+
+	got := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(time.Hour), "acct-2")
+	if !got["block:p1"] || !got["block:p2"] || len(got) != 2 {
+		t.Fatalf("expected both panes recorded for acct-2, got %+v", got)
+	}
+
+	// Switching active account resets eligibility immediately.
+	if gotOther := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(time.Minute), "acct-3"); len(gotOther) != 0 {
+		t.Fatalf("expected empty set for different active account acct-3, got %+v", gotOther)
+	}
+
+	// Transient empty activeID preserves existing records instead of wiping them.
+	if preserved := PrunePaneReloads(st.Providers["agy"].PaneReloads, now.Add(time.Minute), ""); len(preserved) != 2 {
+		t.Fatalf("expected transient empty activeID to preserve non-expired records, got %+v", preserved)
+	}
+
+	// Repeated failed catch-up attempts cap at MaxPendingReloadAttempts and suppress further retries.
+	for i := 1; i < MaxPendingReloadAttempts; i++ {
+		RecordPaneReloadFailures(&st, now.Add(time.Duration(i)*time.Minute), "agy", "acct-2", []string{"block:flaky"})
+		if sup := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(time.Duration(i)*time.Minute), "acct-2"); sup["block:flaky"] {
+			t.Fatalf("block:flaky should remain retryable before cap (attempt %d)", i)
+		}
+	}
+	RecordPaneReloadFailures(&st, now.Add(5*time.Minute), "agy", "acct-2", []string{"block:flaky"})
+	if sup := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(5*time.Minute), "acct-2"); !sup["block:flaky"] {
+		t.Fatalf("block:flaky should be suppressed once MaxPendingReloadAttempts reached, got %+v", st.Providers["agy"].PaneReloads)
+	}
+
+	// TTL expiry prunes old entries.
+	if expired := PrunePaneReloads(st.Providers["agy"].PaneReloads, now.Add(5*time.Minute+PaneReloadTTL+time.Second), "acct-2"); len(expired) != 0 {
+		t.Fatalf("expected TTL-expired pane reload records pruned, got %+v", expired)
+	}
+
+	// Round-trip persistence via SaveState / LoadState.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auto-state.json")
+	if err := SaveState(path, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if rec, ok := loaded.Providers["agy"].PaneReloads["block:p1"]; !ok || rec.AccountID != "acct-2" {
+		t.Fatalf("round-trip PaneReloads mismatch: %+v", loaded.Providers["agy"].PaneReloads)
+	}
+}
+
 func TestMergeServicePathIncludesStandardToolDirs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX PATH merging test")

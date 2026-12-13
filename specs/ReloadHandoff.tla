@@ -22,8 +22,10 @@ PaneKinds == {
     "idle",
     "idle_quota_text",
     "stalled",
+    "stalled_drawer",
     "busy",
     "busy_quota_text",
+    "busy_subagents",
     "modal",
     "self",
     "other",
@@ -80,7 +82,7 @@ vars == <<
 
 IsAgyPane == paneKind # "other"
 IsIdleKind == paneKind \in {"idle", "idle_quota_text", "modal", "wrapper_idle"}
-IsBusyKind == paneKind \in {"busy", "busy_quota_text"}
+IsBusyKind == paneKind \in {"busy", "busy_quota_text", "busy_subagents"}
 IsSelfKind == paneKind = "self"
 
 Init ==
@@ -88,7 +90,7 @@ Init ==
     /\ forceMode \in BOOLEAN
     /\ includeIdle \in BOOLEAN
     /\ includeSelf \in BOOLEAN
-    /\ paneHasFlags = (paneKind \in {"idle", "idle_quota_text", "stalled", "busy", "busy_quota_text", "modal", "self", "wrapper_idle"})
+    /\ paneHasFlags = (paneKind \in {"idle", "idle_quota_text", "stalled", "stalled_drawer", "busy", "busy_quota_text", "busy_subagents", "modal", "self", "wrapper_idle"})
     /\ capturedFlags = FALSE
     /\ activeAccount = "A"
     /\ switchInFlight = FALSE
@@ -165,12 +167,12 @@ InspectAndDecide ==
        ELSE IF paneKind = "busy" /\ ~forceMode
        THEN /\ step' = "skipped"
             /\ UNCHANGED <<capturedFlags, killedBusyOrSelf>>
-       ELSE IF paneKind = "busy_quota_text" /\ ~forceMode
+       ELSE IF paneKind \in {"busy_quota_text", "busy_subagents"} /\ ~forceMode
        THEN IF GuardBusyAndSelf
-            THEN \* Safe: busy spinner / esc-to-cancel takes precedence over quota text in scrollback.
+            THEN \* Safe: busy spinner / esc-to-cancel / active background subagents take precedence.
                  /\ step' = "skipped"
                  /\ UNCHANGED <<capturedFlags, killedBusyOrSelf>>
-            ELSE \* Buggy: isQuotaStalled overrides hasCancel/hasSpinner and kills busy pane without --force!
+            ELSE \* Buggy: ignores busy / active subagents guard and kills busy pane without --force!
                  /\ step' = "inspected"
                  /\ capturedFlags' = paneHasFlags
                  /\ UNCHANGED killedBusyOrSelf

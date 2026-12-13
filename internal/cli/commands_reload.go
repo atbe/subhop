@@ -30,6 +30,7 @@ type reloadRequest struct {
 	MuxKind            string
 	Session            string
 	PaneIDs            []string
+	ExcludePaneIDs     map[string]bool
 	Force              bool
 	IncludeIdle        bool
 	IncludeIdlePaneIDs map[string]bool
@@ -84,6 +85,7 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	opts.Provider = prov
 	opts.Session = strings.TrimSpace(req.Session)
 	opts.PaneIDs = req.PaneIDs
+	opts.ExcludePaneIDs = req.ExcludePaneIDs
 	opts.Force = req.Force
 	opts.IncludeIdle = req.IncludeIdle
 	opts.IncludeIdlePaneIDs = req.IncludeIdlePaneIDs

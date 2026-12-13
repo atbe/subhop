@@ -14,6 +14,7 @@ CONSTANTS
     EnforceHysteresis,  \* TRUE: require candidate >= MinPct and >= activeRem + MinGainPct
     EnforceRateCap,     \* TRUE: cap switches within rolling WindowTicks to MaxSwitchesPerWindow
     FailClosedOnError,  \* TRUE: never switch when active quota is unavailable/errored
+    EnforceCatchUpOnce, \* TRUE: reload a stalled pane on healthy ticks at most once per active account
     TriggerPct,         \* e.g. 0
     MinPct,             \* e.g. 5
     MinGainPct,         \* e.g. 5
@@ -41,13 +42,17 @@ VARIABLES
     prevEnabled,    \* BOOLEAN (enabled before last transition)
     prevCooldown,   \* BOOLEAN (in cooldown before last transition)
     prevRateCapped, \* BOOLEAN (at rate cap before last transition)
-    targetRem       \* RemValues (chosen target's rem at switch time)
+    targetRem,      \* RemValues (chosen target's rem at switch time)
+    paneStalled,    \* BOOLEAN (a live pane hit quota stall while active account may already be healthy)
+    reloadedFor,    \* 0 or Accounts (active account ID this pane was already reloaded onto)
+    catchUpLooped   \* BOOLEAN (safety violation: healthy-tick catch-up reloaded pane onto same account twice)
 
 vars == <<
     now, enabled, active, rem, activeErrored, disabled,
     lastSwitchTick, recentSwitches, switchedNow,
     prevActive, prevRem, prevErrored, prevEnabled,
-    prevCooldown, prevRateCapped, targetRem
+    prevCooldown, prevRateCapped, targetRem,
+    paneStalled, reloadedFor, catchUpLooped
 >>
 
 PruneWindow(seq, t) ==
@@ -92,6 +97,9 @@ Init ==
     /\ prevCooldown = FALSE
     /\ prevRateCapped = FALSE
     /\ targetRem = 0
+    /\ paneStalled = FALSE
+    /\ reloadedFor = 0
+    /\ catchUpLooped = FALSE
 
 \* Active account drains to 0 (hits limit) or recovers.
 DrainActive ==
@@ -100,7 +108,18 @@ DrainActive ==
     /\ rem' = [rem EXCEPT ![active] = 0]
     /\ switchedNow' = FALSE
     /\ UNCHANGED <<now, enabled, active, activeErrored, disabled, lastSwitchTick, recentSwitches,
-                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem>>
+                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                   paneStalled, reloadedFor, catchUpLooped>>
+
+\* A running pane hits a quota-stalled banner (e.g. an idle pane still holding an old token, or a per-model limit).
+PaneStalls ==
+    /\ now < MaxTick
+    /\ ~paneStalled
+    /\ paneStalled' = TRUE
+    /\ switchedNow' = FALSE
+    /\ UNCHANGED <<now, enabled, active, rem, activeErrored, disabled, lastSwitchTick, recentSwitches,
+                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                   reloadedFor, catchUpLooped>>
 
 \* Non-active account refills on reset or drops to low headroom (4).
 MutateBackup ==
@@ -112,7 +131,8 @@ MutateBackup ==
             /\ rem' = [rem EXCEPT ![a] = v]
     /\ switchedNow' = FALSE
     /\ UNCHANGED <<now, enabled, active, activeErrored, disabled, lastSwitchTick, recentSwitches,
-                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem>>
+                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                   paneStalled, reloadedFor, catchUpLooped>>
 
 \* Transient quota API error appears or clears on active account.
 FlipActiveError ==
@@ -120,7 +140,8 @@ FlipActiveError ==
     /\ activeErrored' = ~activeErrored
     /\ switchedNow' = FALSE
     /\ UNCHANGED <<now, enabled, active, rem, disabled, lastSwitchTick, recentSwitches,
-                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem>>
+                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                   paneStalled, reloadedFor, catchUpLooped>>
 
 \* Operator toggles kill switch.
 ToggleEnabled ==
@@ -128,7 +149,8 @@ ToggleEnabled ==
     /\ enabled' = ~enabled
     /\ switchedNow' = FALSE
     /\ UNCHANGED <<now, active, rem, activeErrored, disabled, lastSwitchTick, recentSwitches,
-                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem>>
+                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                   paneStalled, reloadedFor, catchUpLooped>>
 
 \* Clock advances by 1 tick.
 AdvanceClock ==
@@ -136,9 +158,10 @@ AdvanceClock ==
     /\ now' = now + 1
     /\ switchedNow' = FALSE
     /\ UNCHANGED <<enabled, active, rem, activeErrored, disabled, lastSwitchTick, recentSwitches,
-                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem>>
+                   prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                   paneStalled, reloadedFor, catchUpLooped>>
 
-\* One auto-failover evaluation tick.
+\* One auto-failover evaluation tick (including healthy-tick stalled-pane catch-up).
 EvalTick ==
     LET
         pruned == PruneWindow(recentSwitches, now)
@@ -157,6 +180,7 @@ EvalTick ==
             /\ canRunCool
             /\ canRunCap
             /\ cands /= {}
+        activeHealthy == canRunEnabled /\ ~activeErrored /\ rem[active] > TriggerPct
     IN
         IF shouldSwitch THEN
             LET target == BestCandidate(cands)
@@ -173,12 +197,42 @@ EvalTick ==
                 /\ prevRateCapped' = capped
                 /\ targetRem' = rem[target]
                 /\ activeErrored' = FALSE
-                /\ UNCHANGED <<now, enabled, rem, disabled>>
+                /\ reloadedFor' = IF paneStalled THEN target ELSE 0
+                /\ paneStalled' = FALSE
+                /\ UNCHANGED <<now, enabled, rem, disabled, catchUpLooped>>
+        ELSE IF activeHealthy /\ paneStalled THEN
+            IF reloadedFor /= active THEN
+                \* Safe: first catch-up reload of this stalled pane onto the healthy active account.
+                /\ recentSwitches' = pruned
+                /\ switchedNow' = FALSE
+                /\ reloadedFor' = active
+                /\ paneStalled' = FALSE
+                /\ UNCHANGED <<now, enabled, active, rem, activeErrored, disabled, lastSwitchTick,
+                               prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                               catchUpLooped>>
+            ELSE IF ~EnforceCatchUpOnce THEN
+                \* Buggy: reloads the pane repeatedly onto the exact same active account!
+                /\ recentSwitches' = pruned
+                /\ switchedNow' = FALSE
+                /\ paneStalled' = FALSE
+                /\ catchUpLooped' = TRUE
+                /\ UNCHANGED <<now, enabled, active, rem, activeErrored, disabled, lastSwitchTick,
+                               prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                               reloadedFor>>
+            ELSE
+                \* Safe: already reloaded onto active account; skip to prevent reload loop.
+                /\ recentSwitches' = pruned
+                /\ switchedNow' = FALSE
+                /\ UNCHANGED <<now, enabled, active, rem, activeErrored, disabled, lastSwitchTick,
+                               prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                               paneStalled, reloadedFor, catchUpLooped>>
         ELSE
             /\ recentSwitches' = pruned
             /\ switchedNow' = FALSE
+            /\ reloadedFor' = IF reloadedFor = active THEN reloadedFor ELSE 0
             /\ UNCHANGED <<now, enabled, active, rem, activeErrored, disabled, lastSwitchTick,
-                           prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem>>
+                           prevActive, prevRem, prevErrored, prevEnabled, prevCooldown, prevRateCapped, targetRem,
+                           paneStalled, catchUpLooped>>
 
 DoneStutter ==
     /\ now = MaxTick
@@ -186,6 +240,7 @@ DoneStutter ==
 
 Next ==
     \/ DrainActive
+    \/ PaneStalls
     \/ MutateBackup
     \/ FlipActiveError
     \/ ToggleEnabled
@@ -220,5 +275,8 @@ NoSelfSwitch ==
 
 BoundedSwitchesInWindow ==
     Len(PruneWindow(recentSwitches, now)) <= MaxSwitchesPerWindow
+
+NoHealthyTickCatchUpLoop ==
+    ~catchUpLooped
 
 ====

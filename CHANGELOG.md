@@ -4,6 +4,15 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.9.3
+
+- Fixed `subhop auto` and `subhop reload` failing to detect and roll over quota-stalled Antigravity CLI (`agy`) sessions when bottom drawers, `Error ID:` lines, or feedback surveys push quota errors above the old 8-line tail window (`internal/mux/mux.go`, `internal/mux/codex.go`, `internal/autofailover/policy.go`, `internal/cli/commands_auto.go`):
+  - Dynamically locate `agy`'s live input box across bottom drawers (`● Swarm(...)`, `● Agent(...)`, `● [HH:MM:SS] ... running`, wrapped narrow-terminal footers) for both pane classification and unsent-draft extraction, and scan turn-scoped trailing output immediately above the input box (skipping `Error ID:` lines, feedback survey prompts, startup toasts, and retry spinners while stopping at turn boundaries so prior pre-restart quota errors never false-positive and wrapped narrow-terminal warnings still match).
+  - Dismiss `agy`'s CLI feedback survey overlay (`How's the CLI experience so far? / [1] Good [2] Fine [3] Bad [0] Skip`) via `Escape` before sending `/exit`.
+  - Classify non-stalled panes with active background subagents (`N subagent(s)` / active `● Agent(...)` / running `● Swarm(...)`) as `StateBusy` (`BackgroundBusy=true`) instead of `StateIdle`, protecting live subagents during `--include-idle` and queuing them for idle drain on failover while allowing `--force` to exit directly without hanging on an interrupt loop (quota-stalled panes still roll over since subagents share the parent process's exhausted token).
+  - Added healthy-tick stalled-pane catch-up in `subhop auto tick`: when the active account is healthy (`ActionHoldHealthy`) and reload is enabled, newly quota-stalled `agy`/`codex` panes (such as idle panes left on an old exhausted token after an earlier or manual switch) roll over cleanly onto the healthy active account at most once per `(pane_id, active_account_id)` via durable `ProviderState.PaneReloads` tracking (resetting automatically on account change, and queuing `RecoverExited` hints if an exit times out).
+  - Extended `specs/AutoFailover.tla` with `EnforceCatchUpOnce`, `NoHealthyTickCatchUpLoop`, and counterexample `specs/AutoFailoverBuggyCatchUpLoop.cfg`, and extended `specs/ReloadHandoff.tla` with `stalled_drawer` and `busy_subagents` (23 buggy counterexamples + 6 fixed specs verified via `everystate`).
+
 ## v0.9.2
 
 - Fixed `subhop reload` and `subhop auto` skipping idle/stalled Antigravity CLI (`agy` >= 1.5) sessions as "unsent draft text" when the empty input box displays mode-cycle placeholders (`Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`, `Accept-edits mode`, `Plan mode`, `Best-of-N mode`, including wrapped and narrow-terminal truncated variants), while preserving unsent draft protection for real user input (`internal/mux/mux.go`).
