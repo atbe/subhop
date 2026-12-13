@@ -1123,3 +1123,136 @@ func TestIncludeIdlePaneIDsScopesIdleReloadStrictly(t *testing.T) {
 		t.Fatalf("expected p2 skipped as idle, got %+v", rep.Results[1])
 	}
 }
+
+func TestExtractAgyInputDraftModePlaceholders(t *testing.T) {
+	placeholders := []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name:  "auto_mode",
+			lines: []string{"> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"},
+		},
+		{
+			name:  "accept_edits_mode",
+			lines: []string{"> Accept-edits mode: file edits auto-approved (shift+tab to cycle)"},
+		},
+		{
+			name:  "plan_mode",
+			lines: []string{"> Plan mode: research & plan only (shift+tab to cycle)"},
+		},
+		{
+			name:  "best_of_n_mode",
+			lines: []string{"> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)"},
+		},
+		{
+			name:  "future_mode_hint",
+			lines: []string{"> Review mode: confirm before edits (shift+tab to cycle)"},
+		},
+		{
+			name: "wrapped_narrow_pane",
+			lines: []string{
+				"> Auto mode: edits & safe commands",
+				"  auto-approved (shift+tab to cycle)",
+			},
+		},
+		{
+			name:  "truncated_narrow_pane_ellipsis",
+			lines: []string{"> Auto mode: edits & safe commands auto-approved (shift+t…"},
+		},
+		{
+			name:  "truncated_narrow_pane_clipped",
+			lines: []string{"> Best-of-N mode: parallel arms, /model to pick"},
+		},
+	}
+
+	for _, tc := range placeholders {
+		t.Run("placeholder_"+tc.name, func(t *testing.T) {
+			screen := strings.Join(append(append([]string{
+				"Antigravity CLI 1.5.25",
+				"⚠ You have exhausted your capacity on this model. Your quota will reset after 1h.",
+				"────────────────────────────────────────────────────────────────────────────────",
+			}, tc.lines...),
+				"────────────────────────────────────────────────────────────────────────────────",
+				"? for shortcuts                                             Gemini 4 Neon · high",
+			), "\n")
+			if draft, ok := extractAgyInputDraft(screen); ok {
+				t.Fatalf("expected %s to be ignored as placeholder, got draft=%q", tc.name, draft)
+			}
+			// Verify non-force reload proceeds past draft check.
+			pane := Pane{ID: "block:" + tc.name, Session: "work"}
+			exited := "Resume with -c or:\nagy --conversation=" + sampleValidUUID + "\n> $\n"
+			fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+			fm.onText = func(id, text string) {
+				fm.mu.Lock()
+				defer fm.mu.Unlock()
+				if text == "/exit" {
+					fm.screens[id] = []string{exited}
+					fm.capIdx[id] = 0
+				} else if strings.HasPrefix(text, "agy ") {
+					fm.screens[id] = []string{sampleIdleScreen}
+					fm.capIdx[id] = 0
+				}
+			}
+			opts := fastOpts()
+			opts.Force = false
+			res := ReloadPane(context.Background(), fm, pane, opts)
+			if res.Status != StatusReloaded {
+				t.Fatalf("expected non-force reload to succeed for %s placeholder, got %+v", tc.name, res)
+			}
+		})
+	}
+
+	realDrafts := []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name:  "plain_draft",
+			lines: []string{"> fix the failing test"},
+		},
+		{
+			name:  "mentions_auto_mode",
+			lines: []string{"> Auto mode is broken, please fix it"},
+		},
+		{
+			name:  "extra_text_after_placeholder_prefix",
+			lines: []string{"> Auto mode: edits & safe commands auto-approved is broken"},
+		},
+		{
+			name:  "user_prompt_ending_with_shift_tab_hint",
+			lines: []string{"> please fix auto mode: edits (shift+tab to cycle)"},
+		},
+		{
+			name: "multiline_draft_starting_with_placeholder_prefix",
+			lines: []string{
+				"> Plan mode: research & plan only",
+				"  actually fix the bug instead",
+			},
+		},
+	}
+
+	for _, tc := range realDrafts {
+		t.Run("real_draft_"+tc.name, func(t *testing.T) {
+			screen := strings.Join(append(append([]string{
+				"Antigravity CLI 1.5.25",
+				"⚠ You have exhausted your capacity on this model. Your quota will reset after 1h.",
+				"────────────────────────────────────────────────────────────────────────────────",
+			}, tc.lines...),
+				"────────────────────────────────────────────────────────────────────────────────",
+				"? for shortcuts                                             Gemini 4 Neon · high",
+			), "\n")
+			if _, ok := extractAgyInputDraft(screen); !ok {
+				t.Fatalf("expected real draft %s to be detected", tc.name)
+			}
+			pane := Pane{ID: "block:" + tc.name, Session: "work"}
+			fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+			opts := fastOpts()
+			opts.Force = false
+			res := ReloadPane(context.Background(), fm, pane, opts)
+			if res.Status != StatusSkipped || !strings.Contains(res.Reason, "unsent draft") {
+				t.Fatalf("expected non-force reload to skip real draft %s, got %+v", tc.name, res)
+			}
+		})
+	}
+}

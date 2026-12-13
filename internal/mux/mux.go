@@ -1167,9 +1167,63 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 	}
 }
 
+var agyModePlaceholders = []string{
+	"auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+	"accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+	"plan mode: research & plan only (shift+tab to cycle)",
+	"best-of-n mode: parallel arms, /model to pick models (shift+tab to cycle)",
+}
+
+func isAgyModeToken(s string) bool {
+	if len(s) == 0 || len(s) > 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAgyInputPlaceholder(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasPrefix(trimmed, "$") || strings.HasPrefix(trimmed, "#") {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "type your message") ||
+		strings.HasPrefix(low, "ask anything") ||
+		strings.HasPrefix(low, "send a message") ||
+		strings.HasPrefix(low, `try "`) {
+		return true
+	}
+	// agy >= 1.5 renders a mode hint placeholder inside the empty input box,
+	// e.g. "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)".
+	if strings.HasSuffix(low, "(shift+tab to cycle)") {
+		if idx := strings.Index(low, " mode: "); idx > 0 && isAgyModeToken(low[:idx]) {
+			return true
+		}
+	}
+	// Handle narrow terminals where the known placeholder is horizontally
+	// truncated (with or without ellipsis) before "(shift+tab to cycle)".
+	clipped := strings.TrimRight(low, ".… ")
+	if len(clipped) >= 24 {
+		for _, p := range agyModePlaceholders {
+			if strings.HasPrefix(p, clipped) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func extractAgyInputDraft(capture string) (string, bool) {
 	lines := nonEmptyLines(capture)
-	recent := tailSlice(lines, 6)
+	recent := tailSlice(lines, 8)
 	firstRule := -1
 	for i, line := range recent {
 		if strings.Contains(line, horizontalRule) {
@@ -1178,10 +1232,18 @@ func extractAgyInputDraft(capture string) (string, bool) {
 					t := strings.TrimSpace(recent[j])
 					if strings.HasPrefix(t, "> ") {
 						draft := strings.TrimSpace(strings.TrimPrefix(t, ">"))
-						low := strings.ToLower(draft)
-						if draft == "" || strings.HasPrefix(draft, "$") || strings.HasPrefix(draft, "#") ||
-							strings.HasPrefix(low, "type your message") || strings.HasPrefix(low, "ask anything") ||
-							strings.HasPrefix(low, "send a message") || strings.HasPrefix(low, "try \"") {
+						full := draft
+						for k := j + 1; k < i; k++ {
+							cont := strings.TrimSpace(recent[k])
+							if cont == "" || strings.HasPrefix(cont, "> ") {
+								break
+							}
+							if full != "" {
+								full += " "
+							}
+							full += cont
+						}
+						if isAgyInputPlaceholder(full) {
 							continue
 						}
 						return draft, true

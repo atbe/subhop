@@ -4,6 +4,10 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.9.2
+
+- Fixed `subhop reload` and `subhop auto` skipping idle/stalled Antigravity CLI (`agy` >= 1.5) sessions as "unsent draft text" when the empty input box displays mode-cycle placeholders (`Auto mode: edits & safe commands auto-approved (shift+tab to cycle)`, `Accept-edits mode`, `Plan mode`, `Best-of-N mode`, including wrapped and narrow-terminal truncated variants), while preserving unsent draft protection for real user input (`internal/mux/mux.go`).
+
 ## v0.9.1
 
 - Automatically populate Claude Code's `approvedAccountMoves` map in `~/.claude.json` when Claude accounts are added, logged in, imported, restored, rebuilt, or switched so running or headless Claude Code sessions do not block on the interactive "This session belongs to another account" confirmation modal during live switches (#12):
