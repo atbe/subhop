@@ -3,6 +3,8 @@ package claude
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -678,4 +681,122 @@ exit 0
 		}
 	}
 	_ = recB
+}
+
+func TestApprovedAccountMovesHardening(t *testing.T) {
+	// 1. JSON null document must return an error cleanly (never panic on nil map write).
+	ids := []accountMoveIdentity{
+		{AccountUUID: "u1", OrganizationUUID: "o1"},
+		{AccountUUID: "u2", OrganizationUUID: "o2"},
+	}
+	if _, err := mergeGlobalConfigPayload([]byte("null"), json.RawMessage(`{"accountUuid":"u1"}`)); err == nil {
+		t.Fatal("expected error merging oauthAccount into JSON null global config")
+	}
+	if _, err := mergeGlobalConfigPayloadWithApprovedMoves([]byte("null"), json.RawMessage(`{"accountUuid":"u1"}`), ids); err == nil {
+		t.Fatal("expected error merging approvedAccountMoves into JSON null global config")
+	}
+	if _, _, err := mergeApprovedAccountMovesPayload([]byte("null"), ids); err == nil {
+		t.Fatal("expected error syncing approvedAccountMoves into JSON null global config")
+	}
+
+	// 2. Malformed JSON leaves ~/.claude.json untouched and returns an error.
+	ctx := context.Background()
+	te := newTestEnv(t)
+	cp := te.prov.claudePaths()
+	corrupt := []byte(`{"oauthAccount": {broken`)
+	if err := os.WriteFile(cp.GlobalConfig, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := te.prov.syncApprovedAccountMovesLocked(cp, nil, nil, nil)
+	if err == nil {
+		t.Fatal("expected error on malformed ~/.claude.json")
+	}
+	gotCorrupt, rerr := os.ReadFile(cp.GlobalConfig)
+	if rerr != nil || string(gotCorrupt) != string(corrupt) {
+		t.Fatalf("malformed ~/.claude.json was modified: got %q err=%v", string(gotCorrupt), rerr)
+	}
+
+	// 3. lockLost callback short-circuits sync with lock.ErrLockLost and zero writes.
+	te.writeLiveConfig(t, map[string]any{
+		"knownAccounts": map[string]any{
+			"u1": map[string]any{"organizations": map[string]any{"o1": "Org1"}},
+			"u2": map[string]any{"organizations": map[string]any{"o2": "Org2"}},
+		},
+	})
+	writes := 0
+	te.prov.writeFileAtomic = func(path string, data []byte, perm os.FileMode) error {
+		writes++
+		return store.WriteFileAtomic(path, data, perm)
+	}
+	if serr := te.prov.syncApprovedAccountMovesLocked(cp, nil, nil, func() bool { return true }); !errors.Is(serr, lock.ErrLockLost) {
+		t.Fatalf("expected ErrLockLost when lockLost=true, got %v", serr)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 writes on lost lock, got %d", writes)
+	}
+
+	// 4. Sync advances mtime strictly when writing ~/.claude.json.
+	te.prov.writeFileAtomic = store.WriteFileAtomic
+	prevMtime := store.FileMtimeMilli(cp.GlobalConfig)
+	if serr := te.prov.syncApprovedAccountMovesLocked(cp, nil, nil, func() bool { return false }); serr != nil {
+		t.Fatalf("syncApprovedAccountMovesLocked: %v", serr)
+	}
+	if afterMtime := store.FileMtimeMilli(cp.GlobalConfig); afterMtime <= prevMtime {
+		t.Fatalf("expected strictly advancing mtime on sync (%d <= %d)", afterMtime, prevMtime)
+	}
+
+	// 5. Dynamic config.json opt-out is honored by an already-constructed Provider (auto run daemon).
+	te.writeLiveConfig(t, map[string]any{
+		"knownAccounts": map[string]any{
+			"u3": map[string]any{"organizations": map[string]any{"o3": "Org3"}},
+			"u4": map[string]any{"organizations": map[string]any{"o4": "Org4"}},
+		},
+	})
+	disabled := config.DefaultSettings()
+	disabled.ClaudeAutoApproveMoves = false
+	if err := config.SaveSettings(te.paths.ConfigFile, disabled); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if te.prov.autoApproveMovesEnabled() {
+		t.Fatal("expected existing Provider to honor persisted claude_auto_approve_moves=false")
+	}
+	if serr := te.prov.SyncApprovedAccountMoves(ctx); serr != nil {
+		t.Fatalf("SyncApprovedAccountMoves with persisted false: %v", serr)
+	}
+	if moves := readApprovedMoves(t, cp.GlobalConfig); moves != nil {
+		t.Fatalf("expected no approvedAccountMoves written after live opt-out, got %v", moves)
+	}
+
+	// 6. Payload size cap prevents bloating ~/.claude.json past maxCredFileBytes (4 MiB).
+	many := make([]accountMoveIdentity, 0, 165)
+	for i := 0; i < 165; i++ {
+		many = append(many, accountMoveIdentity{
+			AccountUUID:      fmt.Sprintf("aaaaaaaa-aaaa-aaaa-aaaa-%012d", i),
+			OrganizationUUID: fmt.Sprintf("bbbbbbbb-bbbb-bbbb-bbbb-%012d", i),
+		})
+	}
+	if _, _, merr := mergeApprovedAccountMovesPayload([]byte(`{}`), many); merr == nil {
+		t.Fatal("expected mergeApprovedAccountMovesPayload to reject >4 MiB output")
+	}
+	fallbackOut, ferr := mergeGlobalConfigPayloadWithApprovedMoves(
+		[]byte(`{"projects":{"/repo":true}}`),
+		json.RawMessage(`{"accountUuid":"u1","organizationUuid":"o1"}`),
+		many,
+	)
+	if ferr != nil {
+		t.Fatalf("mergeGlobalConfigPayloadWithApprovedMoves fallback failed: %v", ferr)
+	}
+	if int64(len(fallbackOut)) > maxCredFileBytes {
+		t.Fatalf("fallback output exceeded maxCredFileBytes: %d > %d", len(fallbackOut), maxCredFileBytes)
+	}
+	var parsedFallback map[string]any
+	if err := json.Unmarshal(fallbackOut, &parsedFallback); err != nil {
+		t.Fatalf("unmarshal fallback: %v", err)
+	}
+	if _, hasMoves := parsedFallback["approvedAccountMoves"]; hasMoves {
+		t.Fatal("expected fallback switch payload to omit oversized approvedAccountMoves")
+	}
+	if _, hasAcct := parsedFallback["oauthAccount"]; !hasAcct {
+		t.Fatal("expected fallback switch payload to still update oauthAccount")
+	}
 }

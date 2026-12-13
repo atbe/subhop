@@ -349,25 +349,48 @@ func mergeCredentialsPayload(existingDoc []byte, newOAuth json.RawMessage) ([]by
 	return append(encoded, '\n'), nil
 }
 
+// parseGlobalConfigObject decodes existingDoc as a JSON object, returning an
+// empty map when existingDoc is empty/whitespace and rejecting JSON null or
+// non-object values so callers never panic on nil map writes.
+func parseGlobalConfigObject(existingDoc []byte) (map[string]json.RawMessage, error) {
+	top := make(map[string]json.RawMessage)
+	if len(bytes.TrimSpace(existingDoc)) == 0 {
+		return top, nil
+	}
+	if err := json.Unmarshal(existingDoc, &top); err != nil {
+		return nil, fmt.Errorf("parse existing global config: %w", err)
+	}
+	if top == nil {
+		return nil, fmt.Errorf("parse existing global config: expected JSON object, got null")
+	}
+	return top, nil
+}
+
+// setOAuthAccountInGlobalConfig updates or deletes top["oauthAccount"].
+func setOAuthAccountInGlobalConfig(top map[string]json.RawMessage, newAccount json.RawMessage) error {
+	trimmed := bytes.TrimSpace(newAccount)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		delete(top, "oauthAccount")
+		return nil
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, trimmed); err != nil {
+		return fmt.Errorf("compact oauthAccount: %w", err)
+	}
+	top["oauthAccount"] = compacted.Bytes()
+	return nil
+}
+
 // mergeGlobalConfigPayload replaces ONLY the "oauthAccount" key inside existingDoc,
 // preserving all other keys (projects, mcpServers, cachedFeatureFlags, tipsHistory,
 // groveConfigCache, etc.) unconditionally.
 func mergeGlobalConfigPayload(existingDoc []byte, newAccount json.RawMessage) ([]byte, error) {
-	top := make(map[string]json.RawMessage)
-	if len(bytes.TrimSpace(existingDoc)) > 0 {
-		if err := json.Unmarshal(existingDoc, &top); err != nil {
-			return nil, fmt.Errorf("parse existing global config: %w", err)
-		}
+	top, err := parseGlobalConfigObject(existingDoc)
+	if err != nil {
+		return nil, err
 	}
-	trimmed := bytes.TrimSpace(newAccount)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		delete(top, "oauthAccount")
-	} else {
-		var compacted bytes.Buffer
-		if err := json.Compact(&compacted, trimmed); err != nil {
-			return nil, fmt.Errorf("compact oauthAccount: %w", err)
-		}
-		top["oauthAccount"] = compacted.Bytes()
+	if err := setOAuthAccountInGlobalConfig(top, newAccount); err != nil {
+		return nil, err
 	}
 	encoded, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {

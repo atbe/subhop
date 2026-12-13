@@ -4,6 +4,13 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.9.1
+
+- Automatically populate Claude Code's `approvedAccountMoves` map in `~/.claude.json` when Claude accounts are added, logged in, imported, restored, rebuilt, or switched so running or headless Claude Code sessions do not block on the interactive "This session belongs to another account" confirmation modal during live switches (#12):
+  - Generates directed `"login:<src_accountUuid>:<src_organizationUuid>>login:<dst_accountUuid>:<dst_organizationUuid>": true` pairs across saved `subhop` Claude accounts, live `oauthAccount`, and existing `~/.claude.json` `knownAccounts` (skipping API-key-only or incomplete identities) in the same atomic `0600` mtime-advancing write as `oauthAccount`.
+  - Added configurable opt-out via `claude_auto_approve_moves` in `config.json` (default `true`, persisted cleanly when set to `false`; re-enabling via `subhop config set claude_auto_approve_moves true` syncs immediately; disabling stops future writes and leaves any pre-existing entries untouched) and `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` env override, wired into `subhop config`, `config get/set`, and bash/zsh/fish completions.
+  - Hardened global config merging and live sync: rejected JSON `null` documents cleanly (no nil-map panic), guarded generated payloads against exceeding the 4 MiB read cap, re-checked lock ownership right before writing, reloaded live `config.json` opt-out in long-running daemons (`auto run`), opened files with `O_NONBLOCK` on Unix in `ReadFileNoFollow` to prevent FIFO hangs, and surfaced sync errors consistently as warnings.
+
 ## v0.9.0
 
 - Separated quota-stalled panes (`StateStalled` / JSON `state: "stalled"`) from plain idle panes (`StateIdle` / JSON `state: "idle"`) across `internal/mux`, `subhop reload`, `subhop auto`, `subhop use --reload`, `subhop best --reload`, and TUI `R` (#11):
