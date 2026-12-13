@@ -767,8 +767,11 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	}
 
 	// Perform live surface writes preserving mcpOAuth and non-oauthAccount keys,
-	// while populating approvedAccountMoves across all known Claude accounts.
-	moveIdentities := p.collectAccountMoveIdentities(allClaude, live, targetSnap)
+	// and populating approvedAccountMoves when claude_auto_approve_moves is enabled.
+	var moveIdentities []accountMoveIdentity
+	if p.autoApproveMovesEnabled() {
+		moveIdentities = p.collectAccountMoveIdentities(allClaude, live, targetSnap)
+	}
 	writeErr := p.applyLiveWrites(ctx, cp, live, targetSnap, moveIdentities, writeCredFile, writeKeychain)
 	if writeErr != nil {
 		rbErr := p.rollbackSurfacesLocked(ctx, entry)
@@ -866,7 +869,12 @@ func (p *Provider) applyLiveWrites(
 		return fmt.Errorf("bump oauthAccount profileFetchedAt: %w", err)
 	}
 	baseCfg := live.RawConfigBytes
-	mergedCfg, err := mergeGlobalConfigPayloadWithApprovedMoves(baseCfg, bumpedAccount, moveIdentities)
+	var mergedCfg []byte
+	if p.autoApproveMovesEnabled() {
+		mergedCfg, err = mergeGlobalConfigPayloadWithApprovedMoves(baseCfg, bumpedAccount, moveIdentities)
+	} else {
+		mergedCfg, err = mergeGlobalConfigPayload(baseCfg, bumpedAccount)
+	}
 	if err != nil {
 		return fmt.Errorf("merge global config: %w", err)
 	}

@@ -249,14 +249,19 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		_ = p.keychain.Write(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount, mergedCred)
 	}
 
-	// Seed session .claude.json with oauthAccount, approvedAccountMoves, and mirrored mcpServers.
+	// Seed session .claude.json with oauthAccount, mirrored mcpServers, and
+	// optional approvedAccountMoves (when claude_auto_approve_moves is enabled).
 	sessCfgPath := filepath.Join(sessionDir, ".claude.json")
 	existingSessCfg, _, err := readFileIfPresent(sessCfgPath)
 	if err != nil {
 		return 1, fmt.Errorf("read session config: %w", err)
 	}
-	moveIdentities := p.collectAccountMoveIdentities(known, nil, snap)
-	mergedCfg, err := buildSessionGlobalConfig(existingSessCfg, cp.GlobalConfig, snap.OAuthAccount, moveIdentities)
+	var moveIdentities []accountMoveIdentity
+	approveMoves := p.autoApproveMovesEnabled()
+	if approveMoves {
+		moveIdentities = p.collectAccountMoveIdentities(known, nil, snap)
+	}
+	mergedCfg, err := buildSessionGlobalConfig(existingSessCfg, cp.GlobalConfig, snap.OAuthAccount, moveIdentities, approveMoves)
 	if err != nil {
 		return 1, fmt.Errorf("prepare session config: %w", err)
 	}
@@ -421,25 +426,34 @@ func buildSessionGlobalConfig(
 	liveGlobalCfgPath string,
 	oauthAccount json.RawMessage,
 	extraIdentities []accountMoveIdentity,
+	approveMoves bool,
 ) ([]byte, error) {
 	top := make(map[string]json.RawMessage)
 	if len(bytes.TrimSpace(existingSessCfg)) > 0 {
 		_ = json.Unmarshal(existingSessCfg, &top)
 	}
-	identities := append([]accountMoveIdentity(nil), extraIdentities...)
-	// Mirror mcpServers and collect account identities from live global config.
+	var identities []accountMoveIdentity
+	if approveMoves {
+		identities = append([]accountMoveIdentity(nil), extraIdentities...)
+	}
+	// Mirror mcpServers and (when enabled) collect account identities from live global config.
 	if liveBytes, ok, err := readFileIfPresent(liveGlobalCfgPath); err == nil && ok {
 		var liveTop map[string]json.RawMessage
 		if json.Unmarshal(liveBytes, &liveTop) == nil {
 			if mcp, hasMCP := liveTop["mcpServers"]; hasMCP && len(bytes.TrimSpace(mcp)) > 0 {
 				top["mcpServers"] = mcp
 			}
-			identities = append(identities, extractIdentitiesFromGlobalConfigMap(liveTop)...)
+			if approveMoves {
+				identities = append(identities, extractIdentitiesFromGlobalConfigMap(liveTop)...)
+			}
 		}
 	}
 	base, err := json.Marshal(top)
 	if err != nil {
 		return nil, err
+	}
+	if !approveMoves {
+		return mergeGlobalConfigPayload(base, oauthAccount)
 	}
 	return mergeGlobalConfigPayloadWithApprovedMoves(base, oauthAccount, identities)
 }

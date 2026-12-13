@@ -27,6 +27,7 @@ type Settings struct {
 	NoUpdateCheck          bool   `json:"no_update_check,omitempty"`
 	AgyStorageMode         string `json:"agy_storage_mode,omitempty"`
 	AgyDesktopSync         bool   `json:"agy_desktop_sync,omitempty"`
+	ClaudeAutoApproveMoves bool   `json:"claude_auto_approve_moves"`
 	AutoReload             bool   `json:"auto_reload,omitempty"`
 	ShareHistoryOnRun      bool   `json:"share_history_on_run"`
 	RotateThreshold        int    `json:"rotate_threshold_pct"`
@@ -52,6 +53,7 @@ func DefaultSettings() Settings {
 		EncryptSnapshots:       true,
 		AgyStorageMode:         "auto",
 		AgyDesktopSync:         false,
+		ClaudeAutoApproveMoves: true,
 		ShareHistoryOnRun:      true,
 		RotateThreshold:        10,
 		MinBackupQuota:         25,
@@ -190,6 +192,9 @@ func (s Settings) Normalize() Settings {
 	if envTruthy(os.Getenv("SUBHOP_AUTO_DISABLE")) {
 		s.AutoFailover = false
 	}
+	if v, ok := envBool(os.Getenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES")); ok {
+		s.ClaudeAutoApproveMoves = v
+	}
 	if layout := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT"))); layout != "" {
 		switch layout {
 		case "matrix", "table", "split", "cards", "classic":
@@ -218,11 +223,18 @@ func (s Settings) Normalize() Settings {
 }
 
 func envTruthy(v string) bool {
+	b, ok := envBool(v)
+	return ok && b
+}
+
+func envBool(v string) (bool, bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":
-		return true
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
 	default:
-		return false
+		return false, false
 	}
 }
 

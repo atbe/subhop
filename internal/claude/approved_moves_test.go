@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -540,4 +541,141 @@ func TestSyncApprovedAccountMovesRejectsSymlink(t *testing.T) {
 	if err := te.prov.SyncApprovedAccountMoves(ctx); err == nil {
 		t.Fatal("expected SyncApprovedAccountMoves to reject symlinked global config")
 	}
+}
+
+func TestClaudeAutoApproveMovesDisabledBySettingAndEnv(t *testing.T) {
+	ctx := context.Background()
+	te := newTestEnv(t)
+	te.prov.settings.ClaudeAutoApproveMoves = false
+	cp := te.prov.claudePaths()
+	exp := te.now.Add(2 * time.Hour).UnixMilli()
+
+	// Also verify env override disables via New(..., DefaultSettings()).
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "0")
+	envProv := New(te.paths, te.vault, config.DefaultSettings())
+	if envProv.autoApproveMovesEnabled() {
+		t.Fatal("expected SUBHOP_CLAUDE_AUTO_APPROVE_MOVES=0 to disable auto-approve on New")
+	}
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
+
+	// Track any writes to ~/.claude.json during CaptureLive / SyncLocalConfig.
+	cfgWrites := 0
+	te.prov.writeFileAtomic = func(path string, data []byte, perm os.FileMode) error {
+		if path == cp.GlobalConfig {
+			cfgWrites++
+		}
+		return store.WriteFileAtomic(path, data, perm)
+	}
+
+	// 1. CaptureLive A & B with existing unrelated approvedAccountMoves entry:
+	//    neither capture may touch ~/.claude.json or add pairs.
+	te.writeLiveCreds(t, map[string]any{
+		"claudeAiOauth": makeOAuthMap("sk-ant-oat01-A", "sk-ant-ort01-A", "uuid-a", "org-a", "a@example.com", "max", exp, 0, []string{"user:profile"}),
+	})
+	te.writeLiveConfig(t, map[string]any{
+		"oauthAccount": map[string]any{
+			"accountUuid":      "uuid-a",
+			"organizationUuid": "org-a",
+			"emailAddress":     "a@example.com",
+		},
+		"approvedAccountMoves": map[string]any{
+			"login:preexisting:org-p1>login:preexisting:org-p2": true,
+		},
+		"projects":   map[string]any{"/repo": true},
+		"mcpServers": map[string]any{"srv": map[string]any{"command": "node"}},
+	})
+	recA, err := te.prov.CaptureLive(ctx, "acct-a")
+	if err != nil {
+		t.Fatalf("CaptureLive A: %v", err)
+	}
+
+	te.writeLiveCreds(t, map[string]any{
+		"claudeAiOauth": makeOAuthMap("sk-ant-oat01-B", "sk-ant-ort01-B", "uuid-b", "org-b", "b@example.com", "pro", exp, 0, []string{"user:profile"}),
+	})
+	te.writeLiveConfig(t, map[string]any{
+		"oauthAccount": map[string]any{
+			"accountUuid":      "uuid-b",
+			"organizationUuid": "org-b",
+			"emailAddress":     "b@example.com",
+		},
+		"approvedAccountMoves": map[string]any{
+			"login:preexisting:org-p1>login:preexisting:org-p2": true,
+		},
+		"projects":   map[string]any{"/repo": true},
+		"mcpServers": map[string]any{"srv": map[string]any{"command": "node"}},
+	})
+	recB, err := te.prov.CaptureLive(ctx, "acct-b")
+	if err != nil {
+		t.Fatalf("CaptureLive B: %v", err)
+	}
+	if cfgWrites != 0 {
+		t.Fatalf("expected 0 writes to ~/.claude.json on CaptureLive when disabled, got %d", cfgWrites)
+	}
+
+	// 2. SyncLocalConfig / SyncApprovedAccountMoves must be a zero-write no-op.
+	if err := te.prov.SyncLocalConfig(ctx); err != nil {
+		t.Fatalf("SyncLocalConfig when disabled: %v", err)
+	}
+	if cfgWrites != 0 {
+		t.Fatalf("expected 0 writes to ~/.claude.json on SyncLocalConfig when disabled, got %d", cfgWrites)
+	}
+
+	// 3. Switch B -> A writes ONLY oauthAccount and preserves pre-existing approvedAccountMoves
+	//    untouched without adding uuid-a/uuid-b pairs.
+	te.prov.writeFileAtomic = store.WriteFileAtomic
+	res, err := te.prov.Switch(ctx, recA.ID, provider.SwitchOptions{})
+	if err != nil || !res.Switched {
+		t.Fatalf("Switch B->A when disabled: res=%+v err=%v", res, err)
+	}
+	movesAfterSwitch := readApprovedMoves(t, cp.GlobalConfig)
+	if len(movesAfterSwitch) != 1 || movesAfterSwitch["login:preexisting:org-p1>login:preexisting:org-p2"] != true {
+		t.Fatalf("expected only pre-existing approvedAccountMoves preserved when disabled, got %v", movesAfterSwitch)
+	}
+
+	// 4. Login and RunIsolated do not inject approvedAccountMoves when disabled.
+	if runtime.GOOS != "windows" {
+		binDir := filepath.Join(t.TempDir(), "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeClaude := filepath.Join(binDir, "claude")
+		script := `#!/bin/sh
+set -e
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  cat > "$CLAUDE_CONFIG_DIR/.credentials.json" <<'JSON'
+{"claudeAiOauth":{"accessToken":"sk-ant-oat01-C","refreshToken":"sk-ant-ort01-C","accountUuid":"uuid-c","organizationUuid":"org-c","emailAddress":"c@example.com","subscriptionType":"max","scopes":["user:profile","user:inference"]}}
+JSON
+  cat > "$CLAUDE_CONFIG_DIR/.claude.json" <<'JSON'
+{"oauthAccount":{"accountUuid":"uuid-c","emailAddress":"c@example.com","organizationUuid":"org-c","organizationName":"Org C"}}
+JSON
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		te.prov.claudeBin = fakeClaude
+
+		recC, err := te.prov.Login(ctx, provider.LoginOptions{Alias: "acct-c", Activate: false})
+		if err != nil {
+			t.Fatalf("Login C when disabled: %v", err)
+		}
+		movesAfterLogin := readApprovedMoves(t, cp.GlobalConfig)
+		if len(movesAfterLogin) != 1 || movesAfterLogin["login:preexisting:org-p1>login:preexisting:org-p2"] != true {
+			t.Fatalf("Login must not add approvedAccountMoves when disabled, got %v", movesAfterLogin)
+		}
+
+		if code, err := te.prov.RunIsolated(ctx, recC, []string{"--version"}, true); err != nil || code != 0 {
+			t.Fatalf("RunIsolated C when disabled: code=%d err=%v", code, err)
+		}
+		sessCfg := te.readJSONMap(t, filepath.Join(te.prov.sessionDirFor(recC.ID), ".claude.json"))
+		if _, hasMoves := sessCfg["approvedAccountMoves"]; hasMoves {
+			t.Fatalf("RunIsolated must not inject approvedAccountMoves when disabled, got %v", sessCfg["approvedAccountMoves"])
+		}
+		if _, hasMCP := sessCfg["mcpServers"]; !hasMCP {
+			t.Fatal("RunIsolated must still mirror mcpServers when approvedAccountMoves is disabled")
+		}
+	}
+	_ = recB
 }

@@ -124,8 +124,9 @@ type Settings struct {
     NoColor           bool   `json:"no_color,omitempty"`
     NoUpdateCheck     bool   `json:"no_update_check,omitempty"`
     AgyStorageMode    string `json:"agy_storage_mode,omitempty"`   // "auto" | "file" | "keyring"
-    AgyDesktopSync    bool   `json:"agy_desktop_sync,omitempty"`   // default false (opt-in)
-    ShareHistoryOnRun bool   `json:"share_history_on_run"`         // default true for `claude` run
+    AgyDesktopSync         bool   `json:"agy_desktop_sync,omitempty"`   // default false (opt-in)
+    ClaudeAutoApproveMoves bool   `json:"claude_auto_approve_moves"`    // default true for Claude ~/.claude.json approvedAccountMoves
+    ShareHistoryOnRun      bool   `json:"share_history_on_run"`         // default true for `claude` run
     RotateThreshold   int    `json:"rotate_threshold_pct"`         // default 10 (% remaining)
     MinBackupQuota    int    `json:"min_backup_quota_pct"`         // default 25 (% remaining)
     BackupRetention   int    `json:"backup_retention"`             // default 5
@@ -437,7 +438,7 @@ Exact contracts:
    - macOS Keychain service: `Claude Code-credentials` (default) or `Claude Code-credentials-<sha256(NFC(rawEnv))[:8]>`. Pass secrets to macOS `security -i` over stdin only (never argv); redact child stderr.
 2. **Field-level merge preservation**:
    - Under the Claude lock triad, re-read live `.credentials.json` and replace ONLY `claudeAiOauth`, preserving `mcpOAuth` and sibling keys.
-   - Re-read live `.claude.json` and update `oauthAccount` and `approvedAccountMoves` (all ordered pairs across saved Claude accounts and existing `.claude.json` `oauthAccount`/`knownAccounts` identities so running Claude Code sessions do not block on account-move confirmation), preserving `projects`, `mcpServers`, `cachedFeatureFlags`, `tipsHistory`, `groveConfigCache`, existing `approvedAccountMoves`, etc.
+   - Re-read live `.claude.json` and update `oauthAccount` and (when `claude_auto_approve_moves` is enabled, default `true`; override with `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES=0`) `approvedAccountMoves` (all ordered pairs across saved Claude accounts and existing `.claude.json` `oauthAccount`/`knownAccounts` identities so running Claude Code sessions do not block on account-move confirmation), preserving `projects`, `mcpServers`, `cachedFeatureFlags`, `tipsHistory`, `groveConfigCache`, existing `approvedAccountMoves`, etc.
 3. **Fingerprint-bound outgoing classification (`classify.go`)**:
    - Any pre-lock `/api/oauth/profile` identity proof is bound to the exact SHA-256 fingerprint of the credential bytes inspected before acquiring locks.
    - Inside the Claude lock triad, re-read authoritative live credential bytes (`ReadFileNoFollow` / Keychain). If the fingerprint changed since pre-lock lookup, discard the pre-lock proof and classify solely from embedded `claudeAiOauth.accountUuid`+`organizationUuid` or refresh-token lineage:

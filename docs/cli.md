@@ -409,7 +409,7 @@ subhop rebuild --recover-journal   # recover a pending crash journal then rebuil
 
 ### `subhop config`
 
-Inspect, initialize, get, or atomically set validated `config.json` settings under `ToolLock` (`auto_reload`, `default_strategy`, `agy_storage_mode`, `warn_pct`, `default_provider`, etc.).
+Inspect, initialize, get, or atomically set validated `config.json` settings under `ToolLock` (`auto_reload`, `claude_auto_approve_moves`, `default_strategy`, `agy_storage_mode`, `warn_pct`, `default_provider`, etc.).
 
 ```sh
 subhop config
@@ -417,6 +417,7 @@ subhop config --init
 subhop config --path
 subhop config get default_strategy
 subhop config set auto_reload true
+subhop config set claude_auto_approve_moves false
 subhop config set default_strategy priority-weekly-first
 subhop config set warn_pct 20 --json
 ```
@@ -460,6 +461,7 @@ subhop verify
 | `NO_COLOR` | Disable ANSI colors when set |
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
 | `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
+| `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` | Override `claude_auto_approve_moves` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; default `true`). Set to `0` or `false` to disable automatic `~/.claude.json` `approvedAccountMoves` updates |
 | `SUBHOP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
 | `SUBHOP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |
 | `SUBHOP_AGY_CLIENT_ID` / `SUBHOP_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |
