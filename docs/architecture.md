@@ -437,7 +437,7 @@ Exact contracts:
    - macOS Keychain service: `Claude Code-credentials` (default) or `Claude Code-credentials-<sha256(NFC(rawEnv))[:8]>`. Pass secrets to macOS `security -i` over stdin only (never argv); redact child stderr.
 2. **Field-level merge preservation**:
    - Under the Claude lock triad, re-read live `.credentials.json` and replace ONLY `claudeAiOauth`, preserving `mcpOAuth` and sibling keys.
-   - Re-read live `.claude.json` and replace ONLY `oauthAccount`, preserving `projects`, `mcpServers`, `cachedFeatureFlags`, `tipsHistory`, `groveConfigCache`, etc.
+   - Re-read live `.claude.json` and update `oauthAccount` and `approvedAccountMoves` (all ordered pairs across saved Claude accounts and existing `.claude.json` `oauthAccount`/`knownAccounts` identities so running Claude Code sessions do not block on account-move confirmation), preserving `projects`, `mcpServers`, `cachedFeatureFlags`, `tipsHistory`, `groveConfigCache`, existing `approvedAccountMoves`, etc.
 3. **Fingerprint-bound outgoing classification (`classify.go`)**:
    - Any pre-lock `/api/oauth/profile` identity proof is bound to the exact SHA-256 fingerprint of the credential bytes inspected before acquiring locks.
    - Inside the Claude lock triad, re-read authoritative live credential bytes (`ReadFileNoFollow` / Keychain). If the fingerprint changed since pre-lock lookup, discard the pre-lock proof and classify solely from embedded `claudeAiOauth.accountUuid`+`organizationUuid` or refresh-token lineage:

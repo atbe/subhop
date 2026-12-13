@@ -249,13 +249,14 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		_ = p.keychain.Write(ctx, sessPaths.KeychainService, sessPaths.KeychainAccount, mergedCred)
 	}
 
-	// Seed session .claude.json with oauthAccount + mirrored mcpServers from live global config.
+	// Seed session .claude.json with oauthAccount, approvedAccountMoves, and mirrored mcpServers.
 	sessCfgPath := filepath.Join(sessionDir, ".claude.json")
 	existingSessCfg, _, err := readFileIfPresent(sessCfgPath)
 	if err != nil {
 		return 1, fmt.Errorf("read session config: %w", err)
 	}
-	mergedCfg, err := buildSessionGlobalConfig(existingSessCfg, cp.GlobalConfig, snap.OAuthAccount)
+	moveIdentities := p.collectAccountMoveIdentities(known, nil, snap)
+	mergedCfg, err := buildSessionGlobalConfig(existingSessCfg, cp.GlobalConfig, snap.OAuthAccount, moveIdentities)
 	if err != nil {
 		return 1, fmt.Errorf("prepare session config: %w", err)
 	}
@@ -415,25 +416,32 @@ func extractNonAuthCredentials(docBytes []byte) []byte {
 	return encoded
 }
 
-func buildSessionGlobalConfig(existingSessCfg []byte, liveGlobalCfgPath string, oauthAccount json.RawMessage) ([]byte, error) {
+func buildSessionGlobalConfig(
+	existingSessCfg []byte,
+	liveGlobalCfgPath string,
+	oauthAccount json.RawMessage,
+	extraIdentities []accountMoveIdentity,
+) ([]byte, error) {
 	top := make(map[string]json.RawMessage)
 	if len(bytes.TrimSpace(existingSessCfg)) > 0 {
 		_ = json.Unmarshal(existingSessCfg, &top)
 	}
-	// Mirror mcpServers from live global config into the isolated session config.
+	identities := append([]accountMoveIdentity(nil), extraIdentities...)
+	// Mirror mcpServers and collect account identities from live global config.
 	if liveBytes, ok, err := readFileIfPresent(liveGlobalCfgPath); err == nil && ok {
 		var liveTop map[string]json.RawMessage
 		if json.Unmarshal(liveBytes, &liveTop) == nil {
 			if mcp, hasMCP := liveTop["mcpServers"]; hasMCP && len(bytes.TrimSpace(mcp)) > 0 {
 				top["mcpServers"] = mcp
 			}
+			identities = append(identities, extractIdentitiesFromGlobalConfigMap(liveTop)...)
 		}
 	}
 	base, err := json.Marshal(top)
 	if err != nil {
 		return nil, err
 	}
-	return mergeGlobalConfigPayload(base, oauthAccount)
+	return mergeGlobalConfigPayloadWithApprovedMoves(base, oauthAccount, identities)
 }
 
 func syncSharedSessionLinks(sourceDir, sessionDir string, shareHistory bool) error {

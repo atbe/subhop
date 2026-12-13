@@ -169,6 +169,13 @@ type DoctorReadOnlyProvider interface {
 	DoctorReadOnly(ctx context.Context, reg *store.Registry) []DoctorCheck
 }
 
+// AccountSyncProvider is optionally implemented by providers that synchronize
+// local CLI configuration (for example, Claude Code approvedAccountMoves) after
+// vault accounts are imported, restored, or rebuilt.
+type AccountSyncProvider interface {
+	SyncLocalConfig(ctx context.Context) error
+}
+
 // Registry holds registered Provider implementations keyed by name.
 type Registry struct {
 	providers map[string]Provider
