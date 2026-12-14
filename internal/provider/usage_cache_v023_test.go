@@ -114,3 +114,47 @@ func TestUsageCacheForceRespectsActive429BackoffAndPost429Floor(t *testing.T) {
 		t.Fatalf("expected post-429 PollIntervalSec >= %v (6m), got %.2fs", Post429MinInterval, entryS.PollIntervalSec)
 	}
 }
+
+func TestUsageCacheExpiredLastGoodUnderActiveLeaseMarkedStale(t *testing.T) {
+	tmp := t.TempDir()
+	cache := NewUsageCache(filepath.Join(tmp, "usage-cache.json"), filepath.Join(tmp, ".usage.lock"))
+	curTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	cache.now = func() time.Time { return curTime }
+
+	ctx := context.Background()
+	key := CacheKey("claude", "acct_lease_stale")
+
+	toFetch, _, lease1, err := cache.Reserve(ctx, []string{key}, DefaultClaudeFreshness, false)
+	if err != nil || len(toFetch) != 1 {
+		t.Fatalf("Reserve initial: toFetch=%v err=%v", toFetch, err)
+	}
+	rem := 90.0
+	if err := cache.RecordSuccess(ctx, key, lease1, QuotaSnapshot{
+		Provider:      "claude",
+		AccountID:     "acct_lease_stale",
+		Source:        "api",
+		BindingRemPct: &rem,
+		FetchedAt:     curTime,
+	}, DefaultClaudeFreshness); err != nil {
+		t.Fatalf("RecordSuccess: %v", err)
+	}
+
+	// Advance well past freshness floor so collector A claims a fresh fetch lease.
+	curTime = curTime.Add(15 * time.Minute)
+	toFetchA, _, _, err := cache.Reserve(ctx, []string{key}, DefaultClaudeFreshness, false)
+	if err != nil || len(toFetchA) != 1 {
+		t.Fatalf("collector A Reserve: toFetch=%v err=%v", toFetchA, err)
+	}
+
+	// Collector B checks during collector A's active lease: LastGood is expired and NOT refreshed -> Stale must be true!
+	toFetchB, cachedB, _, err := cache.Reserve(ctx, []string{key}, DefaultClaudeFreshness, false)
+	if err != nil {
+		t.Fatalf("collector B Reserve: %v", err)
+	}
+	if len(toFetchB) != 0 {
+		t.Fatalf("collector B must honor active lease, got toFetch=%v", toFetchB)
+	}
+	if !cachedB[key].Stale {
+		t.Fatalf("expired LastGood returned under another collector's lease must be marked Stale=true: %+v", cachedB[key])
+	}
+}

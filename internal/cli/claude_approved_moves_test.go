@@ -26,6 +26,9 @@ func newClaudeCLIApp(t *testing.T, home, dataDir string) *App {
 	t.Cleanup(func() { _ = vault.Close() })
 
 	cp := claude.New(paths, vault, settings)
+	cp.SetKeychain(nil)
+	cp.SetAPIKeyHelperSettle(0)
+	cp.SetClaudeBin("")
 	return &App{
 		Paths:    paths,
 		Settings: settings,

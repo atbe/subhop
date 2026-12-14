@@ -130,18 +130,20 @@ type ProviderState struct {
 
 // Event records a completed auto-failover switch for auditability (zero secrets).
 type Event struct {
-	At       time.Time `json:"at"`
-	Provider string    `json:"provider"`
-	FromID   string    `json:"from_id"`
-	FromDesc string    `json:"from_desc,omitempty"`
-	ToID     string    `json:"to_id"`
-	ToDesc   string    `json:"to_desc,omitempty"`
-	FromPct  float64   `json:"from_pct"`
-	ToPct    float64   `json:"to_pct"`
-	Strategy string    `json:"strategy"`
-	Bucket   string    `json:"bucket,omitempty"`
-	Reason   string    `json:"reason,omitempty"`
-	Reloaded int       `json:"reloaded,omitempty"`
+	At         time.Time `json:"at"`
+	Provider   string    `json:"provider"`
+	FromID     string    `json:"from_id"`
+	FromDesc   string    `json:"from_desc,omitempty"`
+	ToID       string    `json:"to_id"`
+	ToDesc     string    `json:"to_desc,omitempty"`
+	FromPct    float64   `json:"from_pct"`
+	ToPct      float64   `json:"to_pct"`
+	FromAPIKey bool      `json:"from_api_key,omitempty"`
+	ToAPIKey   bool      `json:"to_api_key,omitempty"`
+	Strategy   string    `json:"strategy"`
+	Bucket     string    `json:"bucket,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	Reloaded   int       `json:"reloaded,omitempty"`
 }
 
 // State is the persistent JSON model stored in auto-state.json.
@@ -167,10 +169,12 @@ type Decision struct {
 	ActiveID          string        `json:"active_id,omitempty"`
 	ActiveDesc        string        `json:"active_desc,omitempty"`
 	ActivePct         *float64      `json:"active_pct,omitempty"`
+	ActiveIsAPIKey    bool          `json:"active_is_api_key,omitempty"`
 	LimitingGroup     string        `json:"limiting_group,omitempty"`
 	TargetID          string        `json:"target_id,omitempty"`
 	TargetDesc        string        `json:"target_desc,omitempty"`
 	TargetPct         *float64      `json:"target_pct,omitempty"`
+	TargetIsAPIKey    bool          `json:"target_is_api_key,omitempty"`
 	Strategy          rank.Strategy `json:"strategy"`
 	Bucket            string        `json:"bucket,omitempty"`
 	CooldownRemaining time.Duration `json:"cooldown_remaining_ns,omitempty"`
@@ -260,12 +264,16 @@ func Evaluate(
 	dec.ActiveDesc = displayAccount(activeRec)
 
 	// When the active account is a pay-per-token API-key account:
-	// - If IncludeAPIKey is disabled, hold (do not switch away from a manually chosen API key).
-	// - If IncludeAPIKey is enabled, automatically return to the best healthy OAuth account
-	//   as soon as any OAuth account recovers to >= max(MinPct, TriggerPct + MinGainPct),
+	// - If IncludeAPIKey is disabled AND auto did not itself fail over onto this API key,
+	//   hold (do not switch away from a manually chosen API key).
+	// - If IncludeAPIKey is enabled OR auto itself failed over onto this API key
+	//   (pstate.LastToID == activeID, so turning the flag off does not strand the user
+	//   on a paid key), automatically return to the best healthy OAuth account as soon
+	//   as any OAuth account recovers to >= max(MinPct, TriggerPct + MinGainPct),
 	//   subject to cooldown and rate cap guards.
 	if rank.IsAPIKeyAccount(activeRec) {
-		if !pol.IncludeAPIKey {
+		dec.ActiveIsAPIKey = true
+		if !pol.IncludeAPIKey && strings.TrimSpace(pstate.LastToID) != dec.ActiveID {
 			dec.Action = ActionHoldHealthy
 			dec.Reason = "active account is API-key (auto_include_api_key is disabled)"
 			return dec
@@ -382,14 +390,23 @@ func Evaluate(
 		return dec
 	}
 
-	oauthSearchFloor := effectiveFloor
-	if oauthSearchFloor > 100 {
-		oauthSearchFloor = 100
+	// When effectiveFloor > 100, no OAuth account can satisfy >= effectiveFloor
+	// (remaining quota is bounded at 100%). Restrict SelectBest to API-key
+	// candidates so rank.SelectBest does not clamp MinPct to 100 and return an
+	// OAuth account that hysteresis would immediately reject.
+	searchAccounts := others
+	if effectiveFloor > 100 {
+		searchAccounts = make([]store.AccountRecord, 0, len(others))
+		for _, acct := range others {
+			if rank.IsAPIKeyAccount(acct) {
+				searchAccounts = append(searchAccounts, acct)
+			}
+		}
 	}
-	bestRes := rank.SelectBest(provName, others, quotas, "", rank.Options{
+	bestRes := rank.SelectBest(provName, searchAccounts, quotas, "", rank.Options{
 		Strategy:      pol.Strategy,
 		Bucket:        pol.Bucket,
-		MinPct:        oauthSearchFloor,
+		MinPct:        effectiveFloor,
 		HasMin:        true,
 		MinInclusive:  true,
 		IncludeAPIKey: pol.IncludeAPIKey,
@@ -407,10 +424,18 @@ func Evaluate(
 		return dec
 	}
 	if target.APIKeyFallback {
+		// Fail closed before starting pay-per-token billing if any enabled,
+		// non-quarantined OAuth backup has unknown/errored/stale quota.
+		if unknownDesc, hasUnknown := findUnknownOAuthBackup(others, quotas, pol.Bucket); hasUnknown {
+			dec.Action = ActionHoldNoCandidate
+			dec.Reason = fmt.Sprintf("holding before paid API-key fallback: OAuth backup %s quota is unavailable or stale", unknownDesc)
+			return dec
+		}
 		dec.Action = ActionSwitch
 		dec.ShouldSwitch = true
 		dec.TargetID = target.Record.ID
 		dec.TargetDesc = displayAccount(target.Record)
+		dec.TargetIsAPIKey = true
 		dec.Reason = fmt.Sprintf("active %s hit limit (%.0f%% <= %.0f%%) and no eligible OAuth backup; failing over to API-key %s",
 			dec.ActiveDesc, activePct, pol.TriggerPct, dec.TargetDesc)
 		return dec
@@ -580,22 +605,36 @@ func RecordSwitch(st *State, now time.Time, dec Decision, reloaded int) {
 		toPct = *dec.TargetPct
 	}
 	st.History = append(st.History, Event{
-		At:       ts,
-		Provider: dec.Provider,
-		FromID:   dec.ActiveID,
-		FromDesc: dec.ActiveDesc,
-		ToID:     dec.TargetID,
-		ToDesc:   dec.TargetDesc,
-		FromPct:  fromPct,
-		ToPct:    toPct,
-		Strategy: string(dec.Strategy),
-		Bucket:   dec.Bucket,
-		Reason:   dec.Reason,
-		Reloaded: reloaded,
+		At:         ts,
+		Provider:   dec.Provider,
+		FromID:     dec.ActiveID,
+		FromDesc:   dec.ActiveDesc,
+		ToID:       dec.TargetID,
+		ToDesc:     dec.TargetDesc,
+		FromPct:    fromPct,
+		ToPct:      toPct,
+		FromAPIKey: dec.ActiveIsAPIKey,
+		ToAPIKey:   dec.TargetIsAPIKey,
+		Strategy:   string(dec.Strategy),
+		Bucket:     dec.Bucket,
+		Reason:     dec.Reason,
+		Reloaded:   reloaded,
 	})
 	if len(st.History) > MaxHistoryEntries {
 		st.History = st.History[len(st.History)-MaxHistoryEntries:]
 	}
+}
+
+func findUnknownOAuthBackup(accounts []store.AccountRecord, quotas map[string]provider.QuotaSnapshot, bucket string) (string, bool) {
+	for _, acct := range accounts {
+		if acct.Disabled || acct.Quarantined || rank.IsAPIKeyAccount(acct) {
+			continue
+		}
+		if _, _, avail, _ := activeEffectiveRemaining(acct, quotas, bucket); !avail {
+			return displayAccount(acct), true
+		}
+	}
+	return "", false
 }
 
 // PrunePendingReloads drops expired, exhausted, mismatched, or duplicate pending reloads.

@@ -288,6 +288,8 @@ type LiveCredentials struct {
 	RawAPIKeyConfig     string
 	APIKeyKeychainFound bool
 	RawAPIKeyKeychain   []byte
+	HelperState         apiKeyHelperState
+	HelperDrift         bool
 }
 
 // IsAPIKeyMode reports whether live Claude Code credentials represent a managed Anthropic API key.

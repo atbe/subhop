@@ -25,6 +25,7 @@ type apiKeyHelperState struct {
 	Existed       bool
 	RawBytes      []byte
 	Perm          os.FileMode
+	Symlink       bool
 	Corrupt       bool
 	HasKey        bool
 	CurrentCmd    string
@@ -99,7 +100,7 @@ func isSubhopAPIKeyHelper(cmd, scriptPath string) bool {
 func buildAPIKeyHelperScript(useKeychain bool, cp ClaudePaths) []byte {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
-	b.WriteString("# Managed by subhop — do not edit.\n")
+	b.WriteString("# Managed by subhop - do not edit.\n")
 	if useKeychain {
 		b.WriteString("exec /usr/bin/security find-generic-password -s ")
 		b.WriteString(shellSingleQuote(cp.APIKeyKeychainService))
@@ -119,7 +120,17 @@ func buildAPIKeyHelperScript(useKeychain bool, cp ClaudePaths) []byte {
 // readAPIKeyHelperState inspects <ConfigHome>/settings.json without modifying it.
 func readAPIKeyHelperState(settingsPath, scriptPath string) apiKeyHelperState {
 	st := apiKeyHelperState{Perm: 0o600}
-	if info, err := os.Lstat(settingsPath); err == nil && info.Mode().IsRegular() {
+	if info, err := os.Lstat(settingsPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			st.Existed = true
+			st.Symlink = true
+			return st
+		}
+		if !info.Mode().IsRegular() {
+			st.Existed = true
+			st.Corrupt = true
+			return st
+		}
 		if perm := info.Mode().Perm(); perm != 0 {
 			st.Perm = perm
 		}
@@ -222,4 +233,56 @@ func mergeSettingsAPIKeyHelper(existingDoc []byte, cmd string) ([]byte, bool, er
 		return nil, false, fmt.Errorf("encode settings.json: %w", err)
 	}
 	return append(encoded, '\n'), len(top) == 0, nil
+}
+
+// helperArtifactsMatch verifies that subhop's apiKeyHelper script and backing
+// key file exist as regular files with strict permissions and expected content
+// (and that no stale plaintext key file remains when macOS Keychain mode is active).
+func helperArtifactsMatch(cp ClaudePaths, useKeychain bool, expectedKey string) (bool, string) {
+	scriptInfo, err := os.Lstat(cp.APIKeyHelperScript)
+	if err != nil {
+		return false, "apiKeyHelper script is missing"
+	}
+	if !scriptInfo.Mode().IsRegular() {
+		return false, "apiKeyHelper script is not a regular file"
+	}
+	scriptPerm := scriptInfo.Mode().Perm()
+	if scriptPerm&0o077 != 0 || scriptPerm&0o100 == 0 {
+		return false, fmt.Sprintf("apiKeyHelper script has mode %04o (want 0700)", scriptPerm)
+	}
+	scriptBytes, ok, err := readFileIfPresent(cp.APIKeyHelperScript)
+	if err != nil || !ok {
+		return false, "apiKeyHelper script is unreadable"
+	}
+	wantScript := buildAPIKeyHelperScript(useKeychain, cp)
+	if !bytes.Equal(scriptBytes, wantScript) {
+		return false, "apiKeyHelper script content drifted"
+	}
+
+	if useKeychain {
+		if _, err := os.Lstat(cp.APIKeyHelperKeyFile); err == nil {
+			return false, "stale plaintext apiKeyHelper key file exists in Keychain mode"
+		}
+		return true, ""
+	}
+
+	keyInfo, err := os.Lstat(cp.APIKeyHelperKeyFile)
+	if err != nil {
+		return false, "apiKeyHelper key file is missing"
+	}
+	if !keyInfo.Mode().IsRegular() {
+		return false, "apiKeyHelper key file is not a regular file"
+	}
+	keyPerm := keyInfo.Mode().Perm()
+	if keyPerm&0o077 != 0 {
+		return false, fmt.Sprintf("apiKeyHelper key file has mode %04o (want 0600)", keyPerm)
+	}
+	keyBytes, ok, err := readFileIfPresent(cp.APIKeyHelperKeyFile)
+	if err != nil || !ok {
+		return false, "apiKeyHelper key file is unreadable"
+	}
+	if strings.TrimSpace(string(keyBytes)) != strings.TrimSpace(expectedKey) {
+		return false, "apiKeyHelper key file content does not match active API key"
+	}
+	return true, ""
 }

@@ -21,7 +21,6 @@ import (
 
 var (
 	sharedConfigEntries = []string{
-		"settings.json",
 		"keybindings.json",
 		"CLAUDE.md",
 		"skills",
@@ -188,10 +187,12 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 	if reg != nil {
 		known = reg.AccountsForProvider(ProviderName)
 	}
-	if liveID, inspectErr := p.InspectLive(ctx, known); inspectErr == nil && liveID.Found && !liveID.Wiped && liveID.MatchedID == acct.ID {
-		env := p.baseEnv()
-		if !strings.EqualFold(acct.AuthMethod, AuthMethodAPIKey) {
-			env = stripEnvVar(env, "ANTHROPIC_API_KEY")
+	if liveID, inspectErr := p.InspectLive(ctx, known); inspectErr == nil && liveID.Found && !liveID.Wiped && !liveID.KeyringFileDrift && liveID.MatchedID == acct.ID {
+		env := stripEnvVar(p.baseEnv(), "ANTHROPIC_API_KEY")
+		if strings.EqualFold(acct.AuthMethod, AuthMethodAPIKey) {
+			if snap, sErr := p.readSnapshot(acct.ID); sErr == nil && snap != nil && strings.TrimSpace(snap.PrimaryAPIKey) != "" {
+				env = append(env, "ANTHROPIC_API_KEY="+strings.TrimSpace(snap.PrimaryAPIKey))
+			}
 		}
 		return p.execClaude(ctx, bin, args, env)
 	}
@@ -292,9 +293,14 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 		return 1, fmt.Errorf("write session config: %w", err)
 	}
 
-	// Sync symlinks for shared config entries (and history when shareHistory is true).
+	// Sync symlinks for shared config entries (and history when shareHistory is true),
+	// and write a session-local settings.json copy with any subhop-managed apiKeyHelper
+	// stripped so isolated OAuth or API-key runs can never inherit or bill the host key.
 	if err := syncSharedSessionLinks(cp.ConfigHome, sessionDir, shareHistory); err != nil {
 		return 1, fmt.Errorf("sync shared session links: %w", err)
+	}
+	if err := syncSessionSettings(cp.SettingsFile, cp.APIKeyHelperScript, filepath.Join(sessionDir, "settings.json")); err != nil {
+		return 1, fmt.Errorf("sync session settings: %w", err)
 	}
 
 	runEnv := buildIsolatedClaudeEnv(p.baseEnv(), sessionDir)
@@ -563,4 +569,35 @@ func syncSharedSessionLinks(sourceDir, sessionDir string, shareHistory bool) err
 		return err
 	}
 	return store.WriteFileAtomic(manifestPath, append(encoded, '\n'), 0o600)
+}
+
+// syncSessionSettings mirrors host settings.json into sessionDir as an isolated
+// regular file with any subhop-managed apiKeyHelper stripped. This guarantees an
+// isolated OAuth (or alternate API-key) session never inherits a host apiKeyHelper
+// either at launch or if the host later fails over to API-key mode.
+func syncSessionSettings(hostSettingsPath, hostHelperScriptPath, sessSettingsPath string) error {
+	// Migrate any legacy symlink to host settings.json left by earlier versions.
+	if info, err := os.Lstat(sessSettingsPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(sessSettingsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
+	raw, err := os.ReadFile(hostSettingsPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	out := raw
+	if cmd, hasKey, parseErr := extractSettingsAPIKeyHelper(raw); parseErr == nil && hasKey && isSubhopAPIKeyHelper(cmd, hostHelperScriptPath) {
+		sanitized, _, mergeErr := mergeSettingsAPIKeyHelper(raw, "")
+		if mergeErr != nil {
+			return mergeErr
+		}
+		out = sanitized
+	}
+	return store.WriteFileAtomic(sessSettingsPath, out, 0o600)
 }

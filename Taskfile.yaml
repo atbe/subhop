@@ -72,7 +72,7 @@ tasks:
         awk -v p="$pct" 'BEGIN { if (p+0 < 70.0) { print "coverage below 70% threshold"; exit 1 } }'
 
   model:
-    desc: Run everystate TLA+ verification across all 6 protocol specs (23 Buggy counterexamples + 6 Fixed passes)
+    desc: Run everystate TLA+ verification across all 7 protocol specs (30 Buggy counterexamples + 7 Fixed passes)
     cmds:
       - |
         if command -v everystate >/dev/null 2>&1; then
@@ -135,7 +135,8 @@ tasks:
           specs/BestSelectionBuggyDisabled.cfg \
           specs/BestSelectionBuggyQuarantined.cfg \
           specs/BestSelectionBuggyExhausted.cfg \
-          specs/BestSelectionBuggyPriority.cfg; do
+          specs/BestSelectionBuggyPriority.cfg \
+          specs/BestSelectionBuggyAPIKey.cfg; do
           check_buggy specs/BestSelection.tla "$cfg"
         done
         $EVERYSTATE -config specs/BestSelection.cfg specs/BestSelection.tla
@@ -150,6 +151,15 @@ tasks:
           check_buggy specs/AutoFailover.tla "$cfg"
         done
         $EVERYSTATE -config specs/AutoFailover.cfg specs/AutoFailover.tla
+
+        for cfg in \
+          specs/APIKeyFailoverBuggyOptIn.cfg \
+          specs/APIKeyFailoverBuggyUnknownOAuth.cfg \
+          specs/APIKeyFailoverBuggyReturnCooldown.cfg \
+          specs/APIKeyFailoverBuggyStrandedReturn.cfg; do
+          check_buggy specs/APIKeyFailover.tla "$cfg"
+        done
+        $EVERYSTATE -config specs/APIKeyFailover.cfg specs/APIKeyFailover.tla
 
   build:
     desc: Build subhop for the current platform

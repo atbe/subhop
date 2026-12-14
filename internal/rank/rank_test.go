@@ -1,6 +1,7 @@
 package rank
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -442,5 +443,51 @@ func TestSelectBestAPIKeyLastResort(t *testing.T) {
 	resOAuthFirst := SelectBest("claude", accts, staleOAuthQuotas, "oauth1", Options{IncludeAPIKey: true})
 	if !resOAuthFirst.Found || resOAuthFirst.Best == nil || resOAuthFirst.Best.Record.ID != "oauth2" || resOAuthFirst.Best.APIKeyFallback {
 		t.Fatalf("expected eligible OAuth account oauth2 to always outrank API-key fallback, got %+v", resOAuthFirst)
+	}
+}
+
+func TestSelectRotationAPIKeyBehavior(t *testing.T) {
+	accts := []store.AccountRecord{
+		{ID: "oauth1", Provider: "claude", Email: "one@example.com", AuthMethod: "claude.ai", Plan: "max"},
+		{ID: "oauth2", Provider: "claude", Email: "two@example.com", AuthMethod: "claude.ai", Plan: "pro"},
+		{ID: "api1", Provider: "claude", Email: "api-key:11111111", Alias: "api-low", AuthMethod: "api-key", Plan: "api-key", Priority: 10},
+		{ID: "api2", Provider: "claude", Email: "api-key:22222222", Alias: "api-high", AuthMethod: "api-key", Plan: "api-key", Priority: 50},
+	}
+
+	exhaustedQuotas := map[string]provider.QuotaSnapshot{
+		"oauth1": {Provider: "claude", AccountID: "oauth1", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 0}}},
+		"oauth2": {Provider: "claude", AccountID: "oauth2", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 2}}},
+		"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		"api2":   {Provider: "claude", AccountID: "api2", Plan: "api-key", Source: "api-key"},
+	}
+
+	// 1. Active API key without --force holds (pay-per-token has no quota percentage).
+	rotActiveAPI := SelectRotation("claude", accts, exhaustedQuotas, "api2", 10, 25, false, Options{IncludeAPIKey: true})
+	if rotActiveAPI.ShouldSwitch || rotActiveAPI.TargetID != "" {
+		t.Fatalf("expected active API key without force to hold, got %+v", rotActiveAPI)
+	}
+
+	// 2. Active exhausted OAuth with IncludeAPIKey=false holds (API keys excluded).
+	rotOptOut := SelectRotation("claude", accts, exhaustedQuotas, "oauth1", 10, 25, false, Options{IncludeAPIKey: false})
+	if rotOptOut.ShouldSwitch {
+		t.Fatalf("expected exhausted OAuth with IncludeAPIKey=false not to switch to API key, got %+v", rotOptOut)
+	}
+
+	// 3. Active exhausted OAuth with IncludeAPIKey=true rotates to highest-priority API key.
+	rotFallback := SelectRotation("claude", accts, exhaustedQuotas, "oauth1", 10, 25, false, Options{IncludeAPIKey: true})
+	if !rotFallback.ShouldSwitch || rotFallback.TargetID != "api2" || !strings.Contains(rotFallback.Reason, "api-key") {
+		t.Fatalf("expected rotation to api2 fallback, got %+v", rotFallback)
+	}
+
+	// 4. Forced rotation off an active API key when an OAuth backup has headroom moves back to OAuth.
+	recoveredQuotas := map[string]provider.QuotaSnapshot{
+		"oauth1": {Provider: "claude", AccountID: "oauth1", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 60}}},
+		"oauth2": {Provider: "claude", AccountID: "oauth2", Buckets: []provider.Bucket{{ID: "5h", Group: "Claude", Window: "5h", RemainingPct: 2}}},
+		"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		"api2":   {Provider: "claude", AccountID: "api2", Plan: "api-key", Source: "api-key"},
+	}
+	rotBack := SelectRotation("claude", accts, recoveredQuotas, "api2", 10, 25, true, Options{IncludeAPIKey: true})
+	if !rotBack.ShouldSwitch || rotBack.TargetID != "oauth1" || rotBack.TargetRem != 60 {
+		t.Fatalf("expected forced rotation from api2 back to oauth1, got %+v", rotBack)
 	}
 }

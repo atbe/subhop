@@ -168,6 +168,9 @@ func TestCLIAutoFailoverToClaudeAPIKeyAndAutoReturnToOAuth(t *testing.T) {
 	t.Cleanup(func() { _ = vault.Close() })
 
 	cp := claude.New(paths, vault, settings)
+	cp.SetKeychain(nil)
+	cp.SetAPIKeyHelperSettle(0)
+	cp.SetClaudeBin("")
 	cp.SetEndpoints(srv.URL+"/token", srv.URL+"/usage", srv.URL+"/profile", srv.URL+"/messages")
 	cp.SetClock(func() time.Time { return now })
 
@@ -294,5 +297,55 @@ func TestCLIAutoFailoverToClaudeAPIKeyAndAutoReturnToOAuth(t *testing.T) {
 		if strings.Contains(string(settingsBack), `"apiKeyHelper"`) {
 			t.Fatalf("expected settings.json apiKeyHelper removed on return to OAuth, got %s", string(settingsBack))
 		}
+	}
+
+	// 6. Verify `subhop auto status` renders "(api-key)" instead of "(0%)" in RECENT SWITCHES!
+	rc, out, errOut = run("", "auto", "status")
+	if rc != 0 {
+		t.Fatalf("auto status failed: rc=%d out=%s err=%s", rc, out, errOut)
+	}
+	if !strings.Contains(out, "api-fallback (api-key) -> personal (80%)") {
+		t.Fatalf("expected auto status history to render api-key instead of 0%%, got:\n%s", out)
+	}
+	if !strings.Contains(out, "work (0%) -> api-fallback (api-key)") {
+		t.Fatalf("expected auto status history to render target api-key instead of 0%%, got:\n%s", out)
+	}
+
+	// 7. Verify executeAutoTick dynamically reloads auto_include_api_key from config when not
+	// explicitly overridden (mirrors long-running `subhop auto run` picking up `config set`).
+	mu.Lock()
+	utilizationByTok["sk-ant-oat01-pers-access-1234567890"] = 100.0
+	mu.Unlock()
+	if rc, out, errOut := run("", "config", "set", "auto_include_api_key", "false"); rc != 0 {
+		t.Fatalf("config set auto_include_api_key false: rc=%d out=%s err=%s", rc, out, errOut)
+	}
+	now = now.Add(6 * time.Minute)
+	// Start with stale opts.IncludeAPIKey=false (as auto run would), then toggle config to true on disk.
+	staleOpts := autoTickOptions{
+		Providers:     []string{"claude"},
+		TriggerPct:    1,
+		MinPct:        5,
+		MinGainPct:    5,
+		Cooldown:      5 * time.Minute,
+		MaxPerHour:    10,
+		IncludeAPIKey: false,
+	}
+	repHold, err := app.executeAutoTick(ctx, staleOpts)
+	if err != nil {
+		t.Fatalf("executeAutoTick (config=false): %v", err)
+	}
+	if repHold.SwitchedCount != 0 {
+		t.Fatalf("expected hold when config=false, got %+v", repHold)
+	}
+	if rc, out, errOut := run("", "config", "set", "auto_include_api_key", "true"); rc != 0 {
+		t.Fatalf("config set auto_include_api_key true: rc=%d out=%s err=%s", rc, out, errOut)
+	}
+	now = now.Add(6 * time.Minute)
+	repReload, err := app.executeAutoTick(ctx, staleOpts)
+	if err != nil {
+		t.Fatalf("executeAutoTick (config reloaded to true): %v", err)
+	}
+	if repReload.SwitchedCount != 1 || len(repReload.Providers) != 1 || !repReload.Providers[0].Decision.TargetIsAPIKey {
+		t.Fatalf("expected dynamic config reload to enable API-key failover, got %+v", repReload)
 	}
 }

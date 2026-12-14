@@ -534,6 +534,13 @@ func SelectRotation(
 	if activeID != "" {
 		for _, acct := range accounts {
 			if acct.ID == activeID {
+				if IsAPIKeyAccount(acct) {
+					if !force {
+						decision.Reason = "active account is API-key (pass --force to rotate away)"
+						return decision
+					}
+					break
+				}
 				activeCand := evaluateCandidate(acct, quotas, activeID, bucketFilter, 0, true, opts.IncludeAPIKey)
 				if activeCand.RemainingPct != nil && activeCand.Healthy {
 					decision.CurrentRem = *activeCand.RemainingPct
@@ -561,7 +568,17 @@ func SelectRotation(
 	rankOpts.MinInclusive = true
 
 	bestRes := SelectBest(provName, others, quotas, "", rankOpts)
-	if !bestRes.Found || bestRes.Best == nil || bestRes.Best.RemainingPct == nil {
+	if !bestRes.Found || bestRes.Best == nil {
+		decision.Reason = fmt.Sprintf("no eligible backup account with >= %d%% remaining quota", minBackupPct)
+		return decision
+	}
+	if bestRes.Best.APIKeyFallback {
+		decision.ShouldSwitch = true
+		decision.TargetID = bestRes.Best.Record.ID
+		decision.Reason = fmt.Sprintf("selected %s (api-key fallback)", bestRes.Best.Record.ID)
+		return decision
+	}
+	if bestRes.Best.RemainingPct == nil {
 		decision.Reason = fmt.Sprintf("no eligible backup account with >= %d%% remaining quota", minBackupPct)
 		return decision
 	}

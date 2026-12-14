@@ -8,10 +8,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/atbe/subhop/internal/config"
 )
+
+var backupSeq atomic.Uint64
 
 // SurfaceJournal records pre-write state for one live credential/config surface.
 type SurfaceJournal struct {
@@ -89,7 +92,8 @@ func (v *Vault) UpdateJournal(entry JournalEntry) error {
 	return v.writeRootAtomic(rel, encoded)
 }
 
-// CommitJournalFor deletes the provider-scoped journal (and legacy .journal.json if it matches provider).
+// CommitJournalFor deletes the provider-scoped journal (and legacy .journal.json if it matches provider),
+// then cleans up any journal-scoped ("journal-*") backups referenced by the committed entry.
 func (v *Vault) CommitJournalFor(provider string) error {
 	rel, err := v.journalRelPath(provider)
 	if err != nil {
@@ -98,12 +102,24 @@ func (v *Vault) CommitJournalFor(provider string) error {
 	if err := v.runBeforeCommitJournalHook(provider); err != nil {
 		return err
 	}
+	var committed []*JournalEntry
+	if existing, rerr := v.readJournalFile(rel); rerr == nil && existing != nil {
+		committed = append(committed, existing)
+	}
 	if err := v.root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if rel != ".journal.json" {
 		if legacy, lerr := v.readJournalFile(".journal.json"); lerr == nil && legacy != nil && legacy.Provider == provider {
+			committed = append(committed, legacy)
 			_ = v.root.Remove(".journal.json")
+		}
+	}
+	for _, entry := range committed {
+		for _, s := range entry.Surfaces {
+			if strings.HasPrefix(filepath.Base(s.BackupPath), "journal-") {
+				_ = v.RemoveBackup(s.BackupPath)
+			}
 		}
 	}
 	return nil
@@ -288,8 +304,9 @@ func (v *Vault) SaveBackup(kind, provider string, plaintext []byte) (string, err
 		ext = ".enc"
 	}
 	ts := time.Now().UTC().Format("20060102T150405.000000000Z")
+	seq := backupSeq.Add(1)
 	prefix := kind + "-" + provider + "-"
-	rel := filepath.Join("backups", prefix+ts+ext)
+	rel := filepath.Join("backups", fmt.Sprintf("%s%s-%04d%s", prefix, ts, seq, ext))
 	if err := v.writeRootAtomic(rel, payload); err != nil {
 		return "", err
 	}
@@ -297,6 +314,19 @@ func (v *Vault) SaveBackup(kind, provider string, plaintext []byte) (string, err
 		v.pruneBackups(prefix, ext)
 	}
 	return rel, nil
+}
+
+// RemoveBackup deletes a single backup file inside backups/ by vault-relative path.
+func (v *Vault) RemoveBackup(relPath string) error {
+	clean := filepath.Clean(relPath)
+	if !strings.HasPrefix(clean, "backups"+string(os.PathSeparator)) {
+		return fmt.Errorf("invalid backup path %q", relPath)
+	}
+	err := v.root.Remove(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // ReadBackup reads and decrypts a backup by its vault-relative path.

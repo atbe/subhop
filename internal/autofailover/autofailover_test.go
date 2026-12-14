@@ -690,4 +690,58 @@ func TestEvaluateAPIKeyLastResortAndAutoReturnToOAuth(t *testing.T) {
 			t.Fatalf("expected hold on manually active api1 when IncludeAPIKey=false, got %+v", dec)
 		}
 	})
+
+	t.Run("still returns from auto-selected api key even after IncludeAPIKey is turned off", func(t *testing.T) {
+		pol := basePolicy
+		pol.IncludeAPIKey = false
+		old := now.Add(-10 * time.Minute)
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 80, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		pstate := ProviderState{LastSwitchAt: &old, LastToID: "api1"}
+		dec := Evaluate(now, "claude", accts, q, "api1", pstate, pol)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "oauth2" || !dec.ActiveIsAPIKey || dec.TargetIsAPIKey {
+			t.Fatalf("expected auto-selected api1 to return to recovered oauth2 even when IncludeAPIKey=false, got %+v", dec)
+		}
+		st := NewState()
+		RecordSwitch(&st, now, dec, 0)
+		if len(st.History) != 1 || !st.History[0].FromAPIKey || st.History[0].ToAPIKey {
+			t.Fatalf("expected Event.FromAPIKey=true ToAPIKey=false, got %+v", st.History)
+		}
+	})
+
+	t.Run("fails closed before paid api key when an enabled oauth backup has unknown quota", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			// oauth2 missing/errored -> unknown headroom
+			"oauth2": makeSnap("claude", "oauth2", 0, "HTTP 500"),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, basePolicy)
+		if dec.ShouldSwitch || dec.Action != ActionHoldNoCandidate {
+			t.Fatalf("expected fail-closed hold when oauth2 quota is unknown, got %+v", dec)
+		}
+	})
+
+	t.Run("falls back to api key cleanly when effectiveFloor exceeds 100", func(t *testing.T) {
+		pol := basePolicy
+		pol.TriggerPct = 1
+		pol.MinGainPct = 100 // active=1% + 100% -> effectiveFloor=101%
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 1, ""),
+			"oauth2": makeSnap("claude", "oauth2", 100, ""), // cannot satisfy 101%
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "api1" || !dec.TargetIsAPIKey {
+			t.Fatalf("expected api1 fallback when effectiveFloor=101%%, got %+v", dec)
+		}
+		st := NewState()
+		RecordSwitch(&st, now, dec, 0)
+		if len(st.History) != 1 || st.History[0].FromAPIKey || !st.History[0].ToAPIKey {
+			t.Fatalf("expected Event.FromAPIKey=false ToAPIKey=true, got %+v", st.History)
+		}
+	})
 }

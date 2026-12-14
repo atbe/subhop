@@ -245,9 +245,12 @@ func (p *Provider) InspectLive(ctx context.Context, accounts []store.AccountReco
 		AuthMethod:       authMethod,
 		Fingerprint:      live.Fingerprint,
 		Wiped:            live.IsWiped(),
-		KeyringFileDrift: live.KeyringFileDrift,
+		KeyringFileDrift: live.KeyringFileDrift || live.HelperDrift,
 	}
-	if !live.Corrupt && !live.IsWiped() {
+	// If live OAuth coexists with a subhop-owned apiKeyHelper, Claude Code gives
+	// the helper precedence over OAuth, so do not claim a clean OAuth match.
+	oauthShadowedByHelper := !live.IsAPIKeyMode() && live.HelperState.OwnedBySubhop
+	if !live.Corrupt && !live.IsWiped() && !oauthShadowedByHelper {
 		id.MatchedID = matchAccountID(live, accounts)
 	}
 	return id, nil
@@ -384,6 +387,16 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 	acctID := DeriveAPIKeyAccountID(fp)
 	email := DefaultAPIKeyEmail(fp)
 
+	alias = strings.TrimSpace(alias)
+	if alias == "-" {
+		return store.AccountRecord{}, errors.New("alias '-' is reserved for switching to previous account")
+	}
+	if alias != "" {
+		if err := p.vault.ValidateID(alias); err != nil {
+			return store.AccountRecord{}, fmt.Errorf("invalid alias %q (use letters, digits, '-' or '_')", alias)
+		}
+	}
+
 	var existing store.AccountRecord
 	found := false
 	for _, a := range reg.AccountsForProvider(ProviderName) {
@@ -394,8 +407,21 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 			break
 		}
 	}
+	// Guard against 32-bit ID prefix collisions with a distinct API key.
+	if !found {
+		for _, prefixLen := range []int{8, 12, 16, 24, 32, len(fp)} {
+			if prefixLen > len(fp) {
+				prefixLen = len(fp)
+			}
+			candidateID := "claude-apikey-" + fp[:prefixLen]
+			other, taken := reg.FindAccount(ProviderName, candidateID)
+			if !taken || other.Fingerprint == fp {
+				acctID = candidateID
+				break
+			}
+		}
+	}
 
-	alias = strings.TrimSpace(alias)
 	if alias != "" {
 		for _, other := range reg.AccountsForProvider(ProviderName) {
 			if other.ID != acctID && strings.EqualFold(other.Alias, alias) {
@@ -647,6 +673,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if !ok {
 		return provider.SwitchResult{}, fmt.Errorf("claude account %q not found", targetID)
 	}
+	if opts.ExpectVaultActiveID != "" && strings.TrimSpace(reg.Providers[ProviderName].ActiveID) != opts.ExpectVaultActiveID {
+		return provider.SwitchResult{
+			Provider: ProviderName,
+			Switched: false,
+			ToID:     targetRec.ID,
+			ToDesc:   accountDesc(targetRec),
+		}, nil
+	}
 	if targetRec.Quarantined && !opts.Force {
 		// Self-heal false quarantine if live credentials currently hold a newer
 		// verified non-spent token belonging to targetID.
@@ -716,6 +750,17 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if live.Found && !live.Corrupt && !live.IsWiped() {
 		matchedLiveID = matchAccountID(live, allClaude)
 	}
+	if opts.ExpectLiveID != "" {
+		if !live.Found || live.Corrupt || live.IsWiped() || matchedLiveID != opts.ExpectLiveID {
+			return provider.SwitchResult{
+				Provider: ProviderName,
+				Switched: false,
+				FromID:   matchedLiveID,
+				ToID:     targetRec.ID,
+				ToDesc:   accountDesc(targetRec),
+			}, nil
+		}
+	}
 	hintActiveID := reg.Providers[ProviderName].ActiveID
 	switch {
 	case matchedLiveID != "":
@@ -753,9 +798,29 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 
 	// Inspect settings.json apiKeyHelper state (used to hot-swap running Claude Code
 	// sessions onto and off managed API keys without a restart).
-	helperState := readAPIKeyHelperState(cp.SettingsFile, cp.APIKeyHelperScript)
-	scriptBytes, scriptExisted, _ := readFileIfPresent(cp.APIKeyHelperScript)
-	keyFileBytes, keyFileExisted, _ := readFileIfPresent(cp.APIKeyHelperKeyFile)
+	helperState := live.HelperState
+	if p.supportsAPIKeyHelper() && !helperState.Existed && !helperState.Symlink && !helperState.Corrupt {
+		helperState = readAPIKeyHelperState(cp.SettingsFile, cp.APIKeyHelperScript)
+	}
+	var scriptBytes, keyFileBytes []byte
+	var scriptExisted, keyFileExisted bool
+	if p.supportsAPIKeyHelper() {
+		if err := store.CheckRegularOrAbsent(cp.APIKeyHelperScript); err != nil {
+			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("unsafe apiKeyHelper script path: %w", err), secrets...)
+		}
+		if err := store.CheckRegularOrAbsent(cp.APIKeyHelperKeyFile); err != nil {
+			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("unsafe apiKeyHelper key path: %w", err), secrets...)
+		}
+		var rErr error
+		scriptBytes, scriptExisted, rErr = readFileIfPresent(cp.APIKeyHelperScript)
+		if rErr != nil {
+			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("read apiKeyHelper script: %w", rErr), secrets...)
+		}
+		keyFileBytes, keyFileExisted, rErr = readFileIfPresent(cp.APIKeyHelperKeyFile)
+		if rErr != nil {
+			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("read apiKeyHelper key file: %w", rErr), secrets...)
+		}
+	}
 
 	// Benign idempotent no-op when target is already live, clean, without drift,
 	// and both credentials and global config metadata match (unless --force).
@@ -764,19 +829,26 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if targetSnap.IsAPIKeyMode() && p.supportsAPIKeyHelper() {
 		desiredHelperCmd = apiKeyHelperCommand(cp.APIKeyHelperScript, targetFP)
 	}
-	canManageHelper := p.supportsAPIKeyHelper() && !helperState.Corrupt && !helperState.Foreign
+	settingsSafeToEdit := !helperState.Corrupt && !helperState.Symlink
+	canManageHelper := p.supportsAPIKeyHelper() && settingsSafeToEdit && !helperState.Foreign
 	installHelper := targetSnap.IsAPIKeyMode() && canManageHelper
-	removeHelper := !targetSnap.IsAPIKeyMode() && p.supportsAPIKeyHelper() && !helperState.Corrupt && helperState.OwnedBySubhop
-	cleanHelperFiles := !targetSnap.IsAPIKeyMode() && (removeHelper || scriptExisted || keyFileExisted)
+	removeHelper := !targetSnap.IsAPIKeyMode() && p.supportsAPIKeyHelper() && settingsSafeToEdit && helperState.OwnedBySubhop
+	// Never delete helper files when settings.json is corrupt or symlinked and
+	// might still reference subhop's script (Claude Code follows symlinks).
+	cleanHelperFiles := !targetSnap.IsAPIKeyMode() && p.supportsAPIKeyHelper() && settingsSafeToEdit &&
+		(removeHelper || (!helperState.OwnedBySubhop && (scriptExisted || keyFileExisted)))
 
-	if !opts.Force && live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift {
+	if !opts.Force && live.Found && !live.Corrupt && !live.IsWiped() && !live.KeyringFileDrift && !live.HelperDrift {
 		if targetSnap.IsAPIKeyMode() {
 			apiKeySurfaceClean := (writeAPIKeyKeychain && live.APIKeyKeychainFound && !live.APIKeyConfigExisted) ||
 				(!writeAPIKeyKeychain && live.APIKeyConfigExisted)
+			helperArtifactsOK := true
+			if installHelper {
+				helperArtifactsOK, _ = helperArtifactsMatch(cp, writeAPIKeyKeychain, strings.TrimSpace(targetSnap.PrimaryAPIKey))
+			}
 			helperMatches := !installHelper || (helperState.OwnedBySubhop &&
 				helperState.CurrentCmd == desiredHelperCmd &&
-				scriptExisted &&
-				(writeAPIKeyKeychain || keyFileExisted))
+				helperArtifactsOK)
 			if live.IsAPIKeyMode() && live.Fingerprint == targetFP &&
 				len(bytes.TrimSpace(live.RawOAuth)) == 0 && len(bytes.TrimSpace(live.RawAccount)) == 0 &&
 				apiKeySurfaceClean && helperMatches {
@@ -789,7 +861,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			}
 		} else {
 			metadataMatches := oauthAccountsMatch(live.Account, live.RawAccount, targetSnap)
-			noStaleAPIKey := !live.IsAPIKeyMode() && !live.APIKeyConfigExisted && !live.APIKeyKeychainFound && !helperState.OwnedBySubhop
+			noStaleAPIKey := !live.IsAPIKeyMode() && !live.APIKeyConfigExisted && !live.APIKeyKeychainFound && !helperState.OwnedBySubhop && !cleanHelperFiles
 			if noStaleAPIKey && live.Fingerprint == targetFP && metadataMatches {
 				if !opts.DryRun {
 					if reg.Providers[ProviderName].ActiveID != targetID {
@@ -846,9 +918,17 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 
 	if targetSnap.IsAPIKeyMode() && p.supportsAPIKeyHelper() {
 		if helperState.Foreign {
-			res.Warnings = append(res.Warnings, "claude settings.json already defines a custom apiKeyHelper; preserved it — running Claude Code sessions may require a restart to pick up the switched API key")
+			res.Warnings = append(res.Warnings, "claude settings.json already defines a custom apiKeyHelper; preserved it; running Claude Code sessions may require a restart to pick up the switched API key")
+		} else if helperState.Symlink {
+			res.Warnings = append(res.Warnings, "claude settings.json is a symlink; preserved it untouched; running Claude Code sessions may require a restart to pick up the switched API key")
 		} else if helperState.Corrupt {
-			res.Warnings = append(res.Warnings, "claude settings.json could not be parsed; preserved it untouched — running Claude Code sessions may require a restart to pick up the switched API key")
+			res.Warnings = append(res.Warnings, "claude settings.json could not be parsed; preserved it untouched; running Claude Code sessions may require a restart to pick up the switched API key")
+		}
+	} else if !targetSnap.IsAPIKeyMode() && p.supportsAPIKeyHelper() && !settingsSafeToEdit && (scriptExisted || keyFileExisted) {
+		if helperState.Symlink {
+			res.Warnings = append(res.Warnings, "claude settings.json is a symlink; preserved apiKeyHelper files untouched to avoid breaking references in settings.json")
+		} else if helperState.Corrupt {
+			res.Warnings = append(res.Warnings, "claude settings.json could not be parsed; preserved apiKeyHelper files untouched to avoid breaking references in settings.json")
 		}
 	}
 
@@ -950,8 +1030,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			BeforeFingerprint:        live.Fingerprint,
 			ExpectedAfterFingerprint: expectedCredFP,
 		}
-		if live.FileExisted && len(live.RawFileBytes) > 0 {
-			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawFileBytes)
+		if live.FileExisted {
+			bak, bErr := p.vault.SaveBackup("journal", ProviderName, live.RawFileBytes)
 			if bErr != nil {
 				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live credentials file: %w", bErr), secrets...)
 			}
@@ -972,8 +1052,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			BeforeFingerprint:        live.Fingerprint,
 			ExpectedAfterFingerprint: expectedKCFP,
 		}
-		if live.KeychainExisted && len(live.RawKeychainBytes) > 0 {
-			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawKeychainBytes)
+		if live.KeychainExisted {
+			bak, bErr := p.vault.SaveBackup("journal", ProviderName, live.RawKeychainBytes)
 			if bErr != nil {
 				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live keychain credentials: %w", bErr), secrets...)
 			}
@@ -994,8 +1074,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			BeforeFingerprint:        live.Fingerprint,
 			ExpectedAfterFingerprint: expectedAPIKCFP,
 		}
-		if live.APIKeyKeychainFound && len(live.RawAPIKeyKeychain) > 0 {
-			bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawAPIKeyKeychain)
+		if live.APIKeyKeychainFound {
+			bak, bErr := p.vault.SaveBackup("journal", ProviderName, live.RawAPIKeyKeychain)
 			if bErr != nil {
 				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live API-key keychain item: %w", bErr), secrets...)
 			}
@@ -1012,8 +1092,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if targetSnap.IsAPIKeyMode() && !writeAPIKeyKeychain {
 		cfgSurface.ExpectedAfterFingerprint = targetFP
 	}
-	if live.ConfigExisted && len(live.RawConfigBytes) > 0 {
-		bak, bErr := p.vault.SaveBackup("active", ProviderName, live.RawConfigBytes)
+	if live.ConfigExisted {
+		bak, bErr := p.vault.SaveBackup("journal", ProviderName, live.RawConfigBytes)
 		if bErr != nil {
 			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live global config: %w", bErr), secrets...)
 		}
@@ -1027,8 +1107,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			Path:    cp.SettingsFile,
 			Existed: helperState.Existed,
 		}
-		if helperState.Existed && len(helperState.RawBytes) > 0 {
-			bak, bErr := p.vault.SaveBackup("active", ProviderName, helperState.RawBytes)
+		if helperState.Existed {
+			bak, bErr := p.vault.SaveBackup("journal", ProviderName, helperState.RawBytes)
 			if bErr != nil {
 				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live claude settings: %w", bErr), secrets...)
 			}
@@ -1042,8 +1122,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			Path:    cp.APIKeyHelperScript,
 			Existed: scriptExisted,
 		}
-		if scriptExisted && len(scriptBytes) > 0 {
-			bak, bErr := p.vault.SaveBackup("active", ProviderName, scriptBytes)
+		if scriptExisted {
+			bak, bErr := p.vault.SaveBackup("journal", ProviderName, scriptBytes)
 			if bErr != nil {
 				return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live apiKeyHelper script: %w", bErr), secrets...)
 			}
@@ -1057,8 +1137,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 				Path:    cp.APIKeyHelperKeyFile,
 				Existed: keyFileExisted,
 			}
-			if keyFileExisted && len(keyFileBytes) > 0 {
-				bak, bErr := p.vault.SaveBackup("active", ProviderName, keyFileBytes)
+			if keyFileExisted {
+				bak, bErr := p.vault.SaveBackup("journal", ProviderName, keyFileBytes)
 				if bErr != nil {
 					return provider.SwitchResult{}, redactSecrets(fmt.Errorf("backup live apiKeyHelper key file: %w", bErr), secrets...)
 				}
@@ -1111,7 +1191,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		lockLostCh:          triad.Lost(),
 	})
 	if writeErr != nil {
-		rbErr := p.rollbackSurfacesLocked(ctx, entry)
+		// Never mutate live surfaces while lock ownership is lost; leave the
+		// journal pending so the next locked call recovers safely.
+		if isLockLost(triad) || errors.Is(writeErr, lock.ErrLockLost) {
+			return provider.SwitchResult{}, redactSecrets(writeErr, secrets...)
+		}
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		rbErr := p.rollbackSurfacesLocked(rbCtx, entry)
+		rbCancel()
 		if rbErr == nil {
 			_ = p.commitClaudeJournal()
 		}
@@ -1122,12 +1209,21 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, redactSecrets(combined, secrets...)
 	}
 
+	if isLockLost(triad) {
+		return provider.SwitchResult{}, lock.ErrLockLost
+	}
+
 	// Update registry active/previous pointers, ActivationGen, and LastUsedAt, then commit journal.
 	targetRec.LastUsedAt = p.clock()
 	reg.UpsertAccount(targetRec)
 	reg.Activate(ProviderName, targetRec.ID)
 	if err := p.vault.SaveRegistry(reg); err != nil {
-		rbErr := p.rollbackSurfacesLocked(ctx, entry)
+		if isLockLost(triad) {
+			return provider.SwitchResult{}, redactSecrets(fmt.Errorf("save registry after switch (lock lost; journal retained): %w", err), secrets...)
+		}
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		rbErr := p.rollbackSurfacesLocked(rbCtx, entry)
+		rbCancel()
 		if rbErr == nil {
 			_ = p.commitClaudeJournal()
 		}
@@ -1170,7 +1266,22 @@ type liveWritePlan struct {
 	lockLostCh          <-chan struct{}
 }
 
+func isLockLostCh(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 func waitAPIKeyHelperSettle(ctx context.Context, d time.Duration, lockLostCh <-chan struct{}) error {
+	if isLockLostCh(lockLostCh) {
+		return lock.ErrLockLost
+	}
 	if d <= 0 {
 		return nil
 	}
@@ -1178,8 +1289,14 @@ func waitAPIKeyHelperSettle(ctx context.Context, d time.Duration, lockLostCh <-c
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+		if isLockLostCh(lockLostCh) {
+			return lock.ErrLockLost
+		}
 		return nil
 	case <-ctx.Done():
+		if isLockLostCh(lockLostCh) {
+			return lock.ErrLockLost
+		}
 		return ctx.Err()
 	case <-lockLostCh:
 		return lock.ErrLockLost
@@ -1225,12 +1342,16 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 		if err := p.writeFileAtomic(cp.APIKeyHelperScript, scriptBytes, 0o700); err != nil {
 			return fmt.Errorf("write apiKeyHelper script: %w", err)
 		}
+		freshSettings := readAPIKeyHelperState(cp.SettingsFile, cp.APIKeyHelperScript)
+		if freshSettings.Corrupt || freshSettings.Symlink || freshSettings.Foreign {
+			return errors.New("claude settings.json changed to unsafe or foreign state during switch")
+		}
 		prevSettingsMtimeMs := store.FileMtimeMilli(cp.SettingsFile)
-		mergedSettings, _, err := mergeSettingsAPIKeyHelper(plan.helperState.RawBytes, plan.desiredHelperCmd)
+		mergedSettings, _, err := mergeSettingsAPIKeyHelper(freshSettings.RawBytes, plan.desiredHelperCmd)
 		if err != nil {
 			return fmt.Errorf("merge claude settings.json: %w", err)
 		}
-		perm := plan.helperState.Perm
+		perm := freshSettings.Perm
 		if perm == 0 {
 			perm = 0o600
 		}
@@ -1249,9 +1370,16 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 		}
 	}
 
+	if isLockLostCh(plan.lockLostCh) {
+		return lock.ErrLockLost
+	}
+
 	if plan.writeCredFile {
 		prevCredMtimeMs := store.FileMtimeMilli(cp.CredentialsFile)
 		baseDoc := live.RawFileBytes
+		if freshCred, ok, rErr := readFileIfPresent(cp.CredentialsFile); rErr == nil && ok {
+			baseDoc = freshCred
+		}
 		if live.Corrupt {
 			baseDoc = nil
 		}
@@ -1266,6 +1394,9 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 
 	if plan.touchOAuthKeychain {
 		baseKC := live.RawKeychainBytes
+		if freshKC, ok, rErr := p.keychain.Read(ctx, cp.KeychainService, cp.KeychainAccount); rErr == nil && ok {
+			baseKC = freshKC
+		}
 		if live.Corrupt {
 			baseKC = nil
 		}
@@ -1284,6 +1415,10 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 		}
 	}
 
+	if isLockLostCh(plan.lockLostCh) {
+		return lock.ErrLockLost
+	}
+
 	prevCfgMtimeMs := store.FileMtimeMilli(cp.GlobalConfig)
 	// On macOS default profile the API key lives in Keychain ("Claude Code"),
 	// so primaryApiKey is cleared from ~/.claude.json; on Linux and custom
@@ -1294,7 +1429,11 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 	if !plan.touchAPIKeyKeychain {
 		primaryKeyForConfig = apiKey
 	}
-	mergedCfg, err := mergeGlobalConfigAuthPayloadWithApprovedAPIKey(live.RawConfigBytes, nil, primaryKeyForConfig, apiKey)
+	baseCfg := live.RawConfigBytes
+	if freshCfg, ok, rErr := readFileIfPresent(cp.GlobalConfig); rErr == nil && ok {
+		baseCfg = freshCfg
+	}
+	mergedCfg, err := mergeGlobalConfigAuthPayloadWithApprovedAPIKey(baseCfg, nil, primaryKeyForConfig, apiKey)
 	if err != nil {
 		return fmt.Errorf("merge global config: %w", err)
 	}
@@ -1311,9 +1450,10 @@ func (p *Provider) applyOAuthLiveWrites(ctx context.Context, plan liveWritePlan)
 
 	// Commit-barrier write order for Claude Code native hot-swap:
 	// 1. Write OAuth credentials (.credentials.json and/or Keychain) FIRST with strictly advancing mtime.
-	// 2. Delete any active API-key Keychain item.
-	// 3. Write ~/.claude.json with bumped oauthAccount.profileFetchedAt (clearing primaryApiKey) and strictly advancing mtime.
-	// 4. AFTER OAuth is live, remove any subhop-owned apiKeyHelper from settings.json and delete helper artifacts.
+	// 2. Write ~/.claude.json with bumped oauthAccount.profileFetchedAt (clearing primaryApiKey) and strictly advancing mtime.
+	// 3. Remove any subhop-owned apiKeyHelper from settings.json, wait settle when removed so
+	//    running sessions stop invoking the helper before its backing store disappears.
+	// 4. Delete any active API-key Keychain item and helper artifacts (.subhop-api-key, script).
 	if plan.writeCredFile {
 		prevCredMtimeMs := store.FileMtimeMilli(cp.CredentialsFile)
 		baseDoc := live.RawFileBytes
@@ -1343,12 +1483,6 @@ func (p *Provider) applyOAuthLiveWrites(ctx context.Context, plan liveWritePlan)
 		}
 	}
 
-	if plan.touchAPIKeyKeychain {
-		if err := p.keychain.Delete(ctx, cp.APIKeyKeychainService, cp.KeychainAccount); err != nil {
-			return fmt.Errorf("delete API-key keychain item: %w", err)
-		}
-	}
-
 	prevCfgMtimeMs := store.FileMtimeMilli(cp.GlobalConfig)
 	prevLiveFetchedAt := extractProfileFetchedAt(live.RawAccount)
 	bumpedAccount, bumpErr := bumpOAuthAccountProfileFetchedAt(
@@ -1360,12 +1494,16 @@ func (p *Provider) applyOAuthLiveWrites(ctx context.Context, plan liveWritePlan)
 	if bumpErr != nil {
 		return fmt.Errorf("bump oauthAccount profileFetchedAt: %w", bumpErr)
 	}
+	baseCfg := live.RawConfigBytes
+	if freshCfg, ok, rErr := readFileIfPresent(cp.GlobalConfig); rErr == nil && ok {
+		baseCfg = freshCfg
+	}
 	var mergedCfg []byte
 	var err error
 	if plan.approveMoves {
-		mergedCfg, err = mergeGlobalConfigAuthPayloadWithApprovedMoves(live.RawConfigBytes, bumpedAccount, "", plan.moveIdentities)
+		mergedCfg, err = mergeGlobalConfigAuthPayloadWithApprovedMoves(baseCfg, bumpedAccount, "", plan.moveIdentities)
 	} else {
-		mergedCfg, err = mergeGlobalConfigAuthPayload(live.RawConfigBytes, bumpedAccount, "")
+		mergedCfg, err = mergeGlobalConfigAuthPayload(baseCfg, bumpedAccount, "")
 	}
 	if err != nil {
 		return fmt.Errorf("merge global config: %w", err)
@@ -1375,17 +1513,38 @@ func (p *Provider) applyOAuthLiveWrites(ctx context.Context, plan liveWritePlan)
 	}
 
 	if plan.removeHelper {
-		prevSettingsMtimeMs := store.FileMtimeMilli(cp.SettingsFile)
-		mergedSettings, _, err := mergeSettingsAPIKeyHelper(plan.helperState.RawBytes, "")
-		if err != nil {
-			return fmt.Errorf("remove apiKeyHelper from claude settings.json: %w", err)
+		freshSettings := readAPIKeyHelperState(cp.SettingsFile, cp.APIKeyHelperScript)
+		if freshSettings.Corrupt || freshSettings.Symlink || freshSettings.Foreign {
+			return errors.New("claude settings.json changed to unsafe or foreign state during switch")
 		}
-		perm := plan.helperState.Perm
-		if perm == 0 {
-			perm = 0o600
+		if freshSettings.OwnedBySubhop {
+			prevSettingsMtimeMs := store.FileMtimeMilli(cp.SettingsFile)
+			mergedSettings, _, err := mergeSettingsAPIKeyHelper(freshSettings.RawBytes, "")
+			if err != nil {
+				return fmt.Errorf("remove apiKeyHelper from claude settings.json: %w", err)
+			}
+			perm := freshSettings.Perm
+			if perm == 0 {
+				perm = 0o600
+			}
+			if err := p.writeFileAtomicAdvance(cp.SettingsFile, mergedSettings, perm, prevSettingsMtimeMs); err != nil {
+				return fmt.Errorf("write claude settings.json: %w", err)
+			}
+			if p.apiKeyHelperSettle > 0 {
+				if err := waitAPIKeyHelperSettle(ctx, p.apiKeyHelperSettle, plan.lockLostCh); err != nil {
+					return fmt.Errorf("wait for claude settings.json reload: %w", err)
+				}
+			}
 		}
-		if err := p.writeFileAtomicAdvance(cp.SettingsFile, mergedSettings, perm, prevSettingsMtimeMs); err != nil {
-			return fmt.Errorf("write claude settings.json: %w", err)
+	}
+
+	if isLockLostCh(plan.lockLostCh) {
+		return lock.ErrLockLost
+	}
+
+	if plan.touchAPIKeyKeychain {
+		if err := p.keychain.Delete(ctx, cp.APIKeyKeychainService, cp.KeychainAccount); err != nil {
+			return fmt.Errorf("delete API-key keychain item: %w", err)
 		}
 	}
 
@@ -1462,20 +1621,60 @@ func (p *Provider) recoverJournalWithToolLock(ctx context.Context, entry store.J
 
 func (p *Provider) liveMatchesJournalTarget(ctx context.Context, cp ClaudePaths, entry store.JournalEntry) bool {
 	expectedFP := ""
+	hasSettingsSurface := false
+	hasHelperScriptSurface := false
+	hasHelperKeySurface := false
 	for _, s := range entry.Surfaces {
-		if (s.Surface == surfaceCreds || s.Surface == surfaceKeychain || s.Surface == surfaceAPIKeyKeychain || s.Surface == surfaceConfig) && s.ExpectedAfterFingerprint != "" {
+		switch s.Surface {
+		case surfaceSettings:
+			hasSettingsSurface = true
+		case surfaceAPIKeyHelperScript:
+			hasHelperScriptSurface = true
+		case surfaceAPIKeyHelperKey:
+			hasHelperKeySurface = true
+		}
+		if (s.Surface == surfaceCreds || s.Surface == surfaceKeychain || s.Surface == surfaceAPIKeyKeychain || s.Surface == surfaceConfig) && s.ExpectedAfterFingerprint != "" && expectedFP == "" {
 			expectedFP = s.ExpectedAfterFingerprint
-			break
 		}
 	}
 	if expectedFP == "" {
 		return false
 	}
 	live, err := p.readLiveCredentials(ctx, cp)
-	if err != nil || !live.Found || live.Corrupt || live.IsWiped() || live.KeyringFileDrift {
+	if err != nil || !live.Found || live.Corrupt || live.IsWiped() || live.KeyringFileDrift || live.HelperDrift {
 		return false
 	}
-	return live.Fingerprint == expectedFP
+	if live.Fingerprint != expectedFP {
+		return false
+	}
+	if p.supportsAPIKeyHelper() {
+		if live.IsAPIKeyMode() {
+			if hasSettingsSurface {
+				wantCmd := apiKeyHelperCommand(cp.APIKeyHelperScript, expectedFP)
+				if !live.HelperState.OwnedBySubhop || live.HelperState.CurrentCmd != wantCmd {
+					return false
+				}
+				if ok, _ := helperArtifactsMatch(cp, p.useAPIKeyKeychain(cp), live.APIKey); !ok {
+					return false
+				}
+			}
+		} else {
+			if live.HelperState.OwnedBySubhop {
+				return false
+			}
+			if hasHelperScriptSurface {
+				if _, err := os.Lstat(cp.APIKeyHelperScript); !errors.Is(err, os.ErrNotExist) {
+					return false
+				}
+			}
+			if hasHelperKeySurface {
+				if _, err := os.Lstat(cp.APIKeyHelperKeyFile); !errors.Is(err, os.ErrNotExist) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // reconcileLiveForAccount checks whether live Claude credentials hold a verified
@@ -1649,12 +1848,14 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.Journ
 		}
 	}
 
-	// Restore credentials FIRST, then global config, and order settings/helper
-	// cleanup safely so active sessions keep valid auth throughout rollback.
+	// Restore credentials FIRST, then global config, then settings.json, and defer
+	// deleting newly created API-key Keychain items / helper files until settings.json
+	// rollback succeeds so running sessions never execute a broken apiKeyHelper.
 	var firstErr error
 	var cfgSurfaces []store.SurfaceJournal
 	var settingsSurfaces []store.SurfaceJournal
 	var removeHelperSurfaces []store.SurfaceJournal
+	var removeAPIKeyKCSurfaces []store.SurfaceJournal
 	for _, s := range entry.Surfaces {
 		var err error
 		switch s.Surface {
@@ -1675,7 +1876,11 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.Journ
 		case surfaceKeychain:
 			err = p.rollbackKeychainSurface(ctx, cp, s, newerSnap)
 		case surfaceAPIKeyKeychain:
-			err = p.rollbackAPIKeyKeychainSurface(ctx, cp, s, newerSnap)
+			if s.Existed {
+				err = p.rollbackAPIKeyKeychainSurface(ctx, cp, s, newerSnap)
+			} else {
+				removeAPIKeyKCSurfaces = append(removeAPIKeyKCSurfaces, s)
+			}
 		case surfaceConfig:
 			cfgSurfaces = append(cfgSurfaces, s)
 		case surfaceSettings:
@@ -1686,22 +1891,33 @@ func (p *Provider) rollbackSurfacesLocked(ctx context.Context, entry store.Journ
 		}
 	}
 	for _, s := range cfgSurfaces {
-		if err := p.rollbackConfigSurface(s, newerSnap); err != nil && firstErr == nil {
+		if err := p.rollbackConfigSurface(cp, s, newerSnap); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	settingsRollbackOK := true
 	for _, s := range settingsSurfaces {
-		if err := p.rollbackSettingsSurface(cp, s); err != nil && firstErr == nil {
-			firstErr = err
+		if err := p.rollbackSettingsSurface(cp, s); err != nil {
+			settingsRollbackOK = false
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	for _, s := range removeHelperSurfaces {
-		perm := os.FileMode(0o600)
-		if s.Surface == surfaceAPIKeyHelperScript {
-			perm = 0o700
+	if settingsRollbackOK {
+		for _, s := range removeAPIKeyKCSurfaces {
+			if err := p.rollbackAPIKeyKeychainSurface(ctx, cp, s, newerSnap); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-		if err := p.rollbackHelperFileSurface(s, perm); err != nil && firstErr == nil {
-			firstErr = err
+		for _, s := range removeHelperSurfaces {
+			perm := os.FileMode(0o600)
+			if s.Surface == surfaceAPIKeyHelperScript {
+				perm = 0o700
+			}
+			if err := p.rollbackHelperFileSurface(s, perm); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	return firstErr
@@ -1715,7 +1931,9 @@ func (p *Provider) rollbackHelperFileSurface(s store.SurfaceJournal, perm os.Fil
 		return nil
 	}
 	if s.BackupPath == "" {
-		return nil
+		// Pre-existing empty file (0 bytes) with no backup file recorded: restore empty bytes
+		// rather than leaving newly written secret material on disk.
+		return store.WriteFileAtomic(s.Path, nil, perm)
 	}
 	bakBytes, err := p.vault.ReadBackup(s.BackupPath)
 	if err != nil {
@@ -1737,8 +1955,11 @@ func (p *Provider) rollbackSettingsSurface(cp ClaudePaths, s store.SurfaceJourna
 	}
 
 	curState := readAPIKeyHelperState(s.Path, cp.APIKeyHelperScript)
+	if curState.Symlink {
+		return fmt.Errorf("cannot rollback claude settings.json: %s is a symlink", s.Path)
+	}
 	if curState.Corrupt {
-		return nil
+		return fmt.Errorf("cannot rollback claude settings.json: %s is corrupt or unreadable", s.Path)
 	}
 	// Never clobber a foreign apiKeyHelper that appeared after the switch started.
 	if curState.Foreign {
@@ -1896,7 +2117,7 @@ func (p *Provider) rollbackAPIKeyKeychainSurface(ctx context.Context, cp ClaudeP
 	return nil
 }
 
-func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snapshot) error {
+func (p *Provider) rollbackConfigSurface(cp ClaudePaths, s store.SurfaceJournal, newerSnap *Snapshot) error {
 	if !s.Existed {
 		if err := os.Remove(s.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -1907,7 +2128,9 @@ func (p *Provider) rollbackConfigSurface(s store.SurfaceJournal, newerSnap *Snap
 	var desiredAcct json.RawMessage
 	var desiredPrimaryAPIKey string
 	if newerSnap != nil && newerSnap.IsAPIKeyMode() {
-		desiredPrimaryAPIKey = strings.TrimSpace(newerSnap.PrimaryAPIKey)
+		if !p.useAPIKeyKeychain(cp) {
+			desiredPrimaryAPIKey = strings.TrimSpace(newerSnap.PrimaryAPIKey)
+		}
 	} else if newerSnap != nil && len(bytes.TrimSpace(newerSnap.OAuthAccount)) > 0 {
 		desiredAcct = newerSnap.OAuthAccount
 	} else if s.BackupPath != "" {
@@ -2057,10 +2280,17 @@ func (p *Provider) DoctorReadOnly(ctx context.Context, reg *store.Registry) []pr
 // DoctorPermissionTargets exposes Claude local credential/config files for `doctor --fix`.
 func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
 	cp := p.claudePaths()
-	return []provider.DoctorPermissionTarget{
+	targets := []provider.DoctorPermissionTarget{
 		{Path: cp.CredentialsFile, Mode: 0o600},
 		{Path: cp.GlobalConfig, Mode: 0o600},
 	}
+	if p.supportsAPIKeyHelper() {
+		targets = append(targets,
+			provider.DoctorPermissionTarget{Path: cp.APIKeyHelperKeyFile, Mode: 0o600},
+			provider.DoctorPermissionTarget{Path: cp.APIKeyHelperScript, Mode: 0o700},
+		)
+	}
+	return targets
 }
 
 // DoctorLockTargets exposes Claude proper-lockfile dirs for `doctor --fix`.
@@ -2102,9 +2332,13 @@ func (p *Provider) doctor(ctx context.Context, reg *store.Registry, autoHeal boo
 		})
 	}
 
-	// 2. Symlink and regular-file safety on live credential & config paths.
+	// 2. Symlink and regular-file safety on live credential, config, and managed helper paths.
 	var symFails []string
-	for _, target := range []string{cp.CredentialsFile, cp.GlobalConfig} {
+	symTargets := []string{cp.CredentialsFile, cp.GlobalConfig}
+	if p.supportsAPIKeyHelper() {
+		symTargets = append(symTargets, cp.APIKeyHelperScript, cp.APIKeyHelperKeyFile)
+	}
+	for _, target := range symTargets {
 		if err := store.CheckRegularOrAbsent(target); err != nil {
 			symFails = append(symFails, err.Error())
 		}
@@ -2187,7 +2421,14 @@ func (p *Provider) doctor(ctx context.Context, reg *store.Registry, autoHeal boo
 	// 7. Invoking-shell env var conflicts that block Claude native live hot-swap.
 	checks = append(checks, p.checkHotSwapEnv())
 
-	// 8. Credential vs global-config oauthAccount parity (OAuth mode only).
+	// 8. Managed apiKeyHelper hook & artifact consistency.
+	if liveErr == nil && p.supportsAPIKeyHelper() {
+		if helperChk, ok := p.checkClaudeAPIKeyHelper(cp, live, reg); ok {
+			checks = append(checks, helperChk)
+		}
+	}
+
+	// 9. Credential vs global-config oauthAccount parity (OAuth mode only).
 	if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() && !live.IsAPIKeyMode() {
 		checks = append(checks, checkClaudeMetadataParity(live))
 	}
@@ -2337,6 +2578,83 @@ func checkClaudeMetadataParity(live *LiveCredentials) provider.DoctorCheck {
 	}
 }
 
+func (p *Provider) checkClaudeAPIKeyHelper(cp ClaudePaths, live *LiveCredentials, reg *store.Registry) (provider.DoctorCheck, bool) {
+	hasAPIKeyAccounts := false
+	if reg != nil {
+		for _, a := range reg.AccountsForProvider(ProviderName) {
+			if strings.EqualFold(a.AuthMethod, AuthMethodAPIKey) {
+				hasAPIKeyAccounts = true
+				break
+			}
+		}
+	}
+	hs := live.HelperState
+	_, scriptErr := os.Lstat(cp.APIKeyHelperScript)
+	_, keyErr := os.Lstat(cp.APIKeyHelperKeyFile)
+	hasHelperFiles := scriptErr == nil || keyErr == nil
+
+	if !hasAPIKeyAccounts && !hs.OwnedBySubhop && !hasHelperFiles && !live.IsAPIKeyMode() {
+		return provider.DoctorCheck{}, false
+	}
+
+	if live.Found && !live.Corrupt && !live.IsWiped() && !live.IsAPIKeyMode() && hs.OwnedBySubhop {
+		return provider.DoctorCheck{
+			Name:        "claude.apikey_helper",
+			Status:      "warn",
+			Detail:      "settings.json still points apiKeyHelper to subhop while live OAuth credentials exist (Claude Code gives apiKeyHelper precedence over OAuth)",
+			Remediation: "Run `subhop use --provider claude <oauth-account>` to remove the stale apiKeyHelper hook",
+		}, true
+	}
+	if live.IsAPIKeyMode() && hs.OwnedBySubhop {
+		wantCmd := apiKeyHelperCommand(cp.APIKeyHelperScript, live.Fingerprint)
+		if hs.CurrentCmd != wantCmd {
+			return provider.DoctorCheck{
+				Name:        "claude.apikey_helper",
+				Status:      "warn",
+				Detail:      "settings.json apiKeyHelper fingerprint does not match the active API key",
+				Remediation: "Run `subhop use --provider claude <api-key-account>` to resynchronize the apiKeyHelper hook",
+			}, true
+		}
+		if ok, reason := helperArtifactsMatch(cp, p.useAPIKeyKeychain(cp), live.APIKey); !ok {
+			return provider.DoctorCheck{
+				Name:        "claude.apikey_helper",
+				Status:      "warn",
+				Detail:      reason,
+				Remediation: "Run `subhop use --provider claude <api-key-account>` to repair apiKeyHelper artifacts",
+			}, true
+		}
+	}
+	if hs.Symlink && (hasAPIKeyAccounts || live.IsAPIKeyMode()) {
+		return provider.DoctorCheck{
+			Name:        "claude.apikey_helper",
+			Status:      "warn",
+			Detail:      "settings.json is a symlink; subhop cannot manage apiKeyHelper for API-key hot-swap",
+			Remediation: "Use a regular file for ~/.claude/settings.json if you want automatic API-key hot-swap",
+		}, true
+	}
+	if hs.Corrupt && (hasAPIKeyAccounts || live.IsAPIKeyMode()) {
+		return provider.DoctorCheck{
+			Name:        "claude.apikey_helper",
+			Status:      "warn",
+			Detail:      "settings.json is corrupt or unreadable; subhop cannot manage apiKeyHelper",
+			Remediation: "Fix JSON syntax in ~/.claude/settings.json",
+		}, true
+	}
+	if !live.IsAPIKeyMode() && !hs.OwnedBySubhop && hasHelperFiles {
+		return provider.DoctorCheck{
+			Name:        "claude.apikey_helper",
+			Status:      "warn",
+			Detail:      "orphaned subhop apiKeyHelper files found on disk while in OAuth mode",
+			Remediation: "Run `subhop use --provider claude <oauth-account>` to clean up orphaned helper files",
+		}, true
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.apikey_helper",
+		Status: "ok",
+		Detail: "managed apiKeyHelper hook and artifacts are consistent",
+	}, true
+}
+
 func checkClaudePermissions(cp ClaudePaths) provider.DoctorCheck {
 	if runtime.GOOS == "windows" {
 		return provider.DoctorCheck{
@@ -2346,7 +2664,7 @@ func checkClaudePermissions(cp ClaudePaths) provider.DoctorCheck {
 		}
 	}
 	var bad []string
-	for _, target := range []string{cp.CredentialsFile, cp.GlobalConfig} {
+	for _, target := range []string{cp.CredentialsFile, cp.GlobalConfig, cp.APIKeyHelperKeyFile} {
 		info, err := os.Lstat(target)
 		if err != nil {
 			continue
@@ -2359,12 +2677,18 @@ func checkClaudePermissions(cp ClaudePaths) provider.DoctorCheck {
 			bad = append(bad, fmt.Sprintf("%s has mode %04o (want 0600)", filepath.Base(target), mode))
 		}
 	}
+	if info, err := os.Lstat(cp.APIKeyHelperScript); err == nil && info.Mode().IsRegular() {
+		mode := info.Mode().Perm()
+		if mode&0o077 != 0 || mode&0o100 == 0 {
+			bad = append(bad, fmt.Sprintf("%s has mode %04o (want 0700)", filepath.Base(cp.APIKeyHelperScript), mode))
+		}
+	}
 	if len(bad) > 0 {
 		return provider.DoctorCheck{
 			Name:        "claude.permissions",
 			Status:      "warn",
 			Detail:      strings.Join(bad, "; "),
-			Remediation: fmt.Sprintf("chmod 0600 %s %s", cp.CredentialsFile, cp.GlobalConfig),
+			Remediation: "Run `subhop doctor --fix` to tighten Claude credential and helper permissions",
 		}
 	}
 	return provider.DoctorCheck{
@@ -2635,6 +2959,21 @@ func (p *Provider) readLiveCredentials(ctx context.Context, cp ClaudePaths) (*Li
 		live.Fingerprint = APIKeyFingerprint(activeAPIKey)
 		live.RawCredHash = store.SHA256Hex([]byte("claude-apikey:" + activeAPIKey))
 		live.Source = live.APIKeySource
+	}
+
+	// Inspect subhop-managed apiKeyHelper state to surface live OAuth shadowing
+	// or broken/drifted helper artifacts.
+	if p.supportsAPIKeyHelper() {
+		live.HelperState = readAPIKeyHelperState(cp.SettingsFile, cp.APIKeyHelperScript)
+		if hasValidOAuth && live.HelperState.OwnedBySubhop {
+			live.HelperDrift = true
+		} else if live.IsAPIKeyMode() && live.HelperState.OwnedBySubhop {
+			wantCmd := apiKeyHelperCommand(cp.APIKeyHelperScript, live.Fingerprint)
+			artifactsOK, _ := helperArtifactsMatch(cp, p.useAPIKeyKeychain(cp), activeAPIKey)
+			if live.HelperState.CurrentCmd != wantCmd || !artifactsOK {
+				live.HelperDrift = true
+			}
+		}
 	}
 
 	return live, nil

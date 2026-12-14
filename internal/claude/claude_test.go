@@ -1144,11 +1144,19 @@ exit 0
 	}
 
 	sessDir := te.prov.sessionDirFor(recLogin.ID)
-	for _, linked := range []string{"settings.json", "CLAUDE.md", "skills", "projects", "history.jsonl"} {
+	for _, linked := range []string{"CLAUDE.md", "skills", "projects", "history.jsonl"} {
 		info, lErr := os.Lstat(filepath.Join(sessDir, linked))
 		if lErr != nil || info.Mode()&os.ModeSymlink == 0 {
 			t.Fatalf("expected symlink for %s in session dir, err=%v", linked, lErr)
 		}
+	}
+	sessSettingsInfo, sErr := os.Lstat(filepath.Join(sessDir, "settings.json"))
+	if sErr != nil || !sessSettingsInfo.Mode().IsRegular() {
+		t.Fatalf("expected isolated regular copy of settings.json in session dir, err=%v", sErr)
+	}
+	sessSettingsBytes, _ := os.ReadFile(filepath.Join(sessDir, "settings.json"))
+	if !strings.Contains(string(sessSettingsBytes), `"theme":"dark"`) {
+		t.Fatalf("expected host settings.json content copied into session dir, got %s", string(sessSettingsBytes))
 	}
 	sessCfg := te.readJSONMap(t, filepath.Join(sessDir, ".claude.json"))
 	if _, ok := sessCfg["mcpServers"]; !ok {

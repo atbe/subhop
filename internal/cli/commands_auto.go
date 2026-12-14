@@ -25,22 +25,23 @@ import (
 const autoTickLockTimeout = 100 * time.Millisecond
 
 type autoTickOptions struct {
-	Providers     []string
-	Strategy      rank.Strategy
-	Bucket        string
-	TriggerPct    float64
-	MinPct        float64
-	MinGainPct    float64
-	Cooldown      time.Duration
-	MaxPerHour    int
-	Reload        bool
-	IncludeAPIKey bool
-	MuxKind       string
-	Prompt        string
-	NoPrompt      bool
-	DryRun        bool
-	Daemon        bool
-	RespectCfgOn  bool
+	Providers             []string
+	Strategy              rank.Strategy
+	Bucket                string
+	TriggerPct            float64
+	MinPct                float64
+	MinGainPct            float64
+	Cooldown              time.Duration
+	MaxPerHour            int
+	Reload                bool
+	IncludeAPIKey         bool
+	IncludeAPIKeyExplicit bool
+	MuxKind               string
+	Prompt                string
+	NoPrompt              bool
+	DryRun                bool
+	Daemon                bool
+	RespectCfgOn          bool
 }
 
 type autoProviderTickResult struct {
@@ -321,6 +322,7 @@ func (a *App) buildAutoTickOptions(fs *flag.FlagSet, cf *autoCommonFlags, base a
 	}
 	if flagWasSet(fs, "include-api-key") {
 		opts.IncludeAPIKey = *cf.includeAPIKey
+		opts.IncludeAPIKeyExplicit = true
 	}
 	opts.MuxKind = strings.TrimSpace(*cf.muxKind)
 	opts.Prompt = *cf.prompt
@@ -431,6 +433,11 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 	})
 	rep.Warnings = append(rep.Warnings, fetchWarnings...)
 
+	includeAPIKey := opts.IncludeAPIKey
+	if !opts.IncludeAPIKeyExplicit {
+		includeAPIKey = latestCfg.AutoIncludeAPIKey
+	}
+
 	pol := autofailover.Policy{
 		Enabled:              true,
 		Strategy:             opts.Strategy,
@@ -441,7 +448,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 		Cooldown:             opts.Cooldown,
 		RateWindow:           autofailover.DefaultRateWindow,
 		MaxSwitchesPerWindow: opts.MaxPerHour,
-		IncludeAPIKey:        opts.IncludeAPIKey,
+		IncludeAPIKey:        includeAPIKey,
 	}
 
 	stateDirty := false
@@ -518,10 +525,17 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 		}
 
 		if dec.ShouldSwitch && !opts.DryRun {
-			swRes, serr := p.Switch(ctx, dec.TargetID, provider.SwitchOptions{
+			swOpts := provider.SwitchOptions{
 				Target:       a.defaultSwitchTarget(),
 				SkipDisabled: true,
-			})
+			}
+			if vaultActiveID != "" {
+				swOpts.ExpectVaultActiveID = vaultActiveID
+			}
+			if activeID != "" {
+				swOpts.ExpectLiveID = activeID
+			}
+			swRes, serr := p.Switch(ctx, dec.TargetID, swOpts)
 			if serr != nil {
 				out.Error = ScrubError(serr)
 				rep.OK = false
@@ -1426,8 +1440,16 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 		_, _ = fmt.Fprintf(a.Stdout, "%sRECENT SWITCHES%s\n", pal.bold, pal.reset)
 		for i := len(recent) - 1; i >= 0; i-- {
 			ev := recent[i]
-			_, _ = fmt.Fprintf(a.Stdout, "  %s  %-6s %s (%.0f%%) -> %s (%.0f%%)",
-				ev.At.Local().Format("2006-01-02 15:04:05"), ev.Provider, ev.FromDesc, ev.FromPct, ev.ToDesc, ev.ToPct)
+			fromLabel := fmt.Sprintf("%.0f%%", ev.FromPct)
+			if ev.FromAPIKey {
+				fromLabel = "api-key"
+			}
+			toLabel := fmt.Sprintf("%.0f%%", ev.ToPct)
+			if ev.ToAPIKey {
+				toLabel = "api-key"
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "  %s  %-6s %s (%s) -> %s (%s)",
+				ev.At.Local().Format("2006-01-02 15:04:05"), ev.Provider, ev.FromDesc, fromLabel, ev.ToDesc, toLabel)
 			if ev.Reloaded > 0 {
 				_, _ = fmt.Fprintf(a.Stdout, " [reloaded %d]", ev.Reloaded)
 			}
