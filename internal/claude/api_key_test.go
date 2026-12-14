@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
@@ -606,5 +608,335 @@ func TestClaudeAPIKeyRunIsolated(t *testing.T) {
 	}
 	if _, rawOAuth, _ := extractClaudeAiOAuth(sessCredBytes); len(rawOAuth) > 0 {
 		t.Fatalf("session .credentials.json must not contain claudeAiOauth for API-key target")
+	}
+}
+
+func TestClaudeAPIKeyHelperHotSwapOrderSettleAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX apiKeyHelper test requires Unix")
+	}
+	t.Parallel()
+	te := newTestEnv(t)
+	ctx := context.Background()
+	cp := te.prov.claudePaths()
+
+	// Seed OAuth account and pre-existing settings.json with unrelated user keys and mode 0644.
+	if err := os.WriteFile(cp.CredentialsFile, []byte(`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-hot-access-1234567890","refreshToken":"sk-ant-ort01-hot-refresh-1234567890","expiresAt":4102444800000,"accountUuid":"uuid-hot","organizationUuid":"org-hot"}}`), 0o600); err != nil {
+		t.Fatalf("write creds: %v", err)
+	}
+	if err := os.WriteFile(cp.GlobalConfig, []byte(`{"oauthAccount":{"accountUuid":"uuid-hot","emailAddress":"hot@example.com","organizationUuid":"org-hot"}}`), 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"theme":"dark","permissions":{"allow":["Bash"]}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+
+	oauthRec, err := te.prov.CaptureLive(ctx, "hot-oauth")
+	if err != nil {
+		t.Fatalf("CaptureLive: %v", err)
+	}
+	apiKey1 := "sk-ant-api03-hotswapkeyone111111111111111"
+	apiKey2 := "sk-ant-api03-hotswapkeytwo222222222222222"
+	apiRec1, err := te.prov.AddAPIKey(ctx, apiKey1, "hot-api-1")
+	if err != nil {
+		t.Fatalf("AddAPIKey 1: %v", err)
+	}
+	apiRec2, err := te.prov.AddAPIKey(ctx, apiKey2, "hot-api-2")
+	if err != nil {
+		t.Fatalf("AddAPIKey 2: %v", err)
+	}
+
+	// Track write order and timestamps to verify settings.json is written and settled BEFORE .credentials.json is cleared.
+	te.prov.SetAPIKeyHelperSettle(40 * time.Millisecond)
+	var writeOrder []string
+	var settingsWriteAt, credsWriteAt time.Time
+	te.prov.SetWriteFileAtomic(func(path string, data []byte, perm os.FileMode) error {
+		writeOrder = append(writeOrder, filepath.Base(path))
+		now := time.Now()
+		switch path {
+		case cp.SettingsFile:
+			settingsWriteAt = now
+		case cp.CredentialsFile:
+			credsWriteAt = now
+		}
+		return store.WriteFileAtomic(path, data, perm)
+	})
+
+	if _, err := te.prov.Switch(ctx, apiRec1.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch OAuth -> API key 1: %v", err)
+	}
+	wantOrder := []string{".subhop-api-key", "subhop-api-key-helper.sh", "settings.json", ".credentials.json", ".claude.json"}
+	if strings.Join(writeOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("OAuth -> API key write order = %v, want %v", writeOrder, wantOrder)
+	}
+	if credsWriteAt.Sub(settingsWriteAt) < 35*time.Millisecond {
+		t.Fatalf("expected settle delay between settings.json write and .credentials.json clear, got %v", credsWriteAt.Sub(settingsWriteAt))
+	}
+
+	// Verify settings.json preserved user keys, mode 0644, and installed subhop apiKeyHelper with 12-hex fingerprint.
+	settingsInfo, err := os.Stat(cp.SettingsFile)
+	if err != nil {
+		t.Fatalf("stat settings.json: %v", err)
+	}
+	if settingsInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("settings.json perm = %04o, want 0644", settingsInfo.Mode().Perm())
+	}
+	settingsBytes, _ := os.ReadFile(cp.SettingsFile)
+	var settingsObj map[string]any
+	if err := json.Unmarshal(settingsBytes, &settingsObj); err != nil {
+		t.Fatalf("unmarshal settings.json: %v", err)
+	}
+	if settingsObj["theme"] != "dark" {
+		t.Fatalf("expected unrelated theme key preserved in settings.json, got %s", string(settingsBytes))
+	}
+	cmd1, _ := settingsObj["apiKeyHelper"].(string)
+	wantCmd1 := apiKeyHelperCommand(cp.APIKeyHelperScript, apiRec1.Fingerprint)
+	if cmd1 != wantCmd1 {
+		t.Fatalf("settings.json apiKeyHelper = %q, want %q", cmd1, wantCmd1)
+	}
+
+	// Execute the installed apiKeyHelper command via /bin/sh -c and verify it outputs apiKey1.
+	out1, err := exec.Command("/bin/sh", "-c", cmd1).Output()
+	if err != nil {
+		t.Fatalf("exec apiKeyHelper 1 failed: %v", err)
+	}
+	if strings.TrimSpace(string(out1)) != apiKey1 {
+		t.Fatalf("apiKeyHelper 1 output = %q, want %q", strings.TrimSpace(string(out1)), apiKey1)
+	}
+
+	// Verify ~/.claude.json recorded key1[-20:] in customApiKeyResponses.approved.
+	cfg1Bytes, _ := os.ReadFile(cp.GlobalConfig)
+	if !strings.Contains(string(cfg1Bytes), approvedAPIKeySuffix(apiKey1)) {
+		t.Fatalf("expected customApiKeyResponses.approved to include %q, got %s", approvedAPIKeySuffix(apiKey1), string(cfg1Bytes))
+	}
+
+	// Key 1 -> Key 2: command string fingerprint changes so Claude Code busts its helper cache.
+	writeOrder = nil
+	if _, err := te.prov.Switch(ctx, apiRec2.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch API key 1 -> 2: %v", err)
+	}
+	settingsBytes2, _ := os.ReadFile(cp.SettingsFile)
+	cmd2, hasCmd2, _ := extractSettingsAPIKeyHelper(settingsBytes2)
+	if !hasCmd2 || cmd2 == cmd1 || cmd2 != apiKeyHelperCommand(cp.APIKeyHelperScript, apiRec2.Fingerprint) {
+		t.Fatalf("expected updated apiKeyHelper command for key 2, got %q (prev %q)", cmd2, cmd1)
+	}
+	out2, err := exec.Command("/bin/sh", "-c", cmd2).Output()
+	if err != nil {
+		t.Fatalf("exec apiKeyHelper 2 failed: %v", err)
+	}
+	if strings.TrimSpace(string(out2)) != apiKey2 {
+		t.Fatalf("apiKeyHelper 2 output = %q, want %q", strings.TrimSpace(string(out2)), apiKey2)
+	}
+
+	// API key 2 -> OAuth: OAuth written FIRST, then settings.json apiKeyHelper removed and helper files deleted.
+	writeOrder = nil
+	if _, err := te.prov.Switch(ctx, oauthRec.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch API key 2 -> OAuth: %v", err)
+	}
+	wantBackOrder := []string{".credentials.json", ".claude.json", "settings.json"}
+	if strings.Join(writeOrder, ",") != strings.Join(wantBackOrder, ",") {
+		t.Fatalf("API key -> OAuth write order = %v, want %v", writeOrder, wantBackOrder)
+	}
+	settingsBack, _ := os.ReadFile(cp.SettingsFile)
+	if _, hasHelper, _ := extractSettingsAPIKeyHelper(settingsBack); hasHelper {
+		t.Fatalf("expected apiKeyHelper removed from settings.json on return to OAuth, got %s", string(settingsBack))
+	}
+	if !strings.Contains(string(settingsBack), `"theme": "dark"`) {
+		t.Fatalf("expected unrelated settings.json keys preserved on return to OAuth, got %s", string(settingsBack))
+	}
+	if _, err := os.Stat(cp.APIKeyHelperScript); !os.IsNotExist(err) {
+		t.Fatalf("expected apiKeyHelper script deleted on return to OAuth, stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperKeyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected apiKeyHelper key file deleted on return to OAuth, stat err=%v", err)
+	}
+}
+
+func TestClaudeAPIKeyHelperForeignAndCorruptSettingsPreserved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX apiKeyHelper test requires Unix")
+	}
+	t.Parallel()
+	te := newTestEnv(t)
+	ctx := context.Background()
+	cp := te.prov.claudePaths()
+
+	if err := os.WriteFile(cp.CredentialsFile, []byte(`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-for-access-1234567890","refreshToken":"sk-ant-ort01-for-refresh-1234567890","expiresAt":4102444800000,"accountUuid":"uuid-for","organizationUuid":"org-for"}}`), 0o600); err != nil {
+		t.Fatalf("write creds: %v", err)
+	}
+	if err := os.WriteFile(cp.GlobalConfig, []byte(`{"oauthAccount":{"accountUuid":"uuid-for","emailAddress":"for@example.com","organizationUuid":"org-for"}}`), 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+	foreignCmd := "/usr/local/bin/my-1password-helper"
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"apiKeyHelper":"`+foreignCmd+`","theme":"light"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+
+	oauthRec, err := te.prov.CaptureLive(ctx, "for-oauth")
+	if err != nil {
+		t.Fatalf("CaptureLive: %v", err)
+	}
+	apiRec, err := te.prov.AddAPIKey(ctx, "sk-ant-api03-foreignpreserve111111111111", "for-api")
+	if err != nil {
+		t.Fatalf("AddAPIKey: %v", err)
+	}
+
+	// Switch to API key: foreign apiKeyHelper must NEVER be overwritten, warning emitted.
+	swRes, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{})
+	if err != nil {
+		t.Fatalf("Switch to API key with foreign helper: %v", err)
+	}
+	if len(swRes.Warnings) == 0 || !strings.Contains(strings.Join(swRes.Warnings, "\n"), "custom apiKeyHelper") {
+		t.Fatalf("expected warning about custom apiKeyHelper, got %v", swRes.Warnings)
+	}
+	gotSettings, _ := os.ReadFile(cp.SettingsFile)
+	gotCmd, hasCmd, _ := extractSettingsAPIKeyHelper(gotSettings)
+	if !hasCmd || gotCmd != foreignCmd {
+		t.Fatalf("foreign apiKeyHelper was modified: got %q want %q", gotCmd, foreignCmd)
+	}
+
+	// Switch back to OAuth: foreign apiKeyHelper must NEVER be deleted.
+	if _, err := te.prov.Switch(ctx, oauthRec.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch back to OAuth with foreign helper: %v", err)
+	}
+	gotSettingsBack, _ := os.ReadFile(cp.SettingsFile)
+	gotCmdBack, hasCmdBack, _ := extractSettingsAPIKeyHelper(gotSettingsBack)
+	if !hasCmdBack || gotCmdBack != foreignCmd {
+		t.Fatalf("foreign apiKeyHelper was deleted on return to OAuth: got %q (has=%v)", gotCmdBack, hasCmdBack)
+	}
+
+	// Corrupt settings.json must NEVER be clobbered.
+	corruptPayload := "{not valid json"
+	if err := os.WriteFile(cp.SettingsFile, []byte(corruptPayload), 0o600); err != nil {
+		t.Fatalf("write corrupt settings.json: %v", err)
+	}
+	swRes2, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{})
+	if err != nil {
+		t.Fatalf("Switch to API key with corrupt settings.json: %v", err)
+	}
+	if !strings.Contains(strings.Join(swRes2.Warnings, "\n"), "could not be parsed") {
+		t.Fatalf("expected warning for unparsable settings.json, got %v", swRes2.Warnings)
+	}
+	afterCorrupt, _ := os.ReadFile(cp.SettingsFile)
+	if string(afterCorrupt) != corruptPayload {
+		t.Fatalf("corrupt settings.json was modified: got %q", string(afterCorrupt))
+	}
+}
+
+func TestClaudeAPIKeyHelperMacOSKeychainScriptAndSpacesPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX apiKeyHelper test requires Unix")
+	}
+	t.Parallel()
+	te := newTestEnv(t)
+	te.keychain = newMockKeychain(true)
+	te.prov.keychain = te.keychain
+	ctx := context.Background()
+	cp := te.prov.claudePaths()
+
+	apiKey := "sk-ant-api03-mackeychainhelper11111111111"
+	apiRec, err := te.prov.AddAPIKey(ctx, apiKey, "mac-helper-api")
+	if err != nil {
+		t.Fatalf("AddAPIKey: %v", err)
+	}
+	if _, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch to API key on macOS Keychain: %v", err)
+	}
+
+	// Helper script reads from macOS Keychain; no plaintext .subhop-api-key file on disk.
+	scriptBytes, err := os.ReadFile(cp.APIKeyHelperScript)
+	if err != nil {
+		t.Fatalf("read macOS helper script: %v", err)
+	}
+	if !strings.Contains(string(scriptBytes), "/usr/bin/security find-generic-password -s 'Claude Code' -a 'tester' -w") {
+		t.Fatalf("unexpected macOS helper script:\n%s", string(scriptBytes))
+	}
+	if _, err := os.Stat(cp.APIKeyHelperKeyFile); !os.IsNotExist(err) {
+		t.Fatalf("macOS Keychain mode must not write plaintext .subhop-api-key file")
+	}
+	// ~/.claude.json must approve key[-20:] without writing plaintext primaryApiKey.
+	cfgBytes, _ := os.ReadFile(cp.GlobalConfig)
+	if _, hasPrimary, _ := extractPrimaryAPIKey(cfgBytes); hasPrimary {
+		t.Fatalf("macOS Keychain mode must not write primaryApiKey to ~/.claude.json")
+	}
+	if !strings.Contains(string(cfgBytes), approvedAPIKeySuffix(apiKey)) {
+		t.Fatalf("macOS Keychain mode must still approve key suffix in customApiKeyResponses.approved")
+	}
+
+	// Custom CLAUDE_CONFIG_DIR with spaces and single quote in path produces valid shell-quoted command and script.
+	trickyDir := filepath.Join(te.home, "my claude's dir")
+	if err := os.MkdirAll(trickyDir, 0o700); err != nil {
+		t.Fatalf("mkdir tricky dir: %v", err)
+	}
+	te.envMap["CLAUDE_CONFIG_DIR"] = trickyDir
+	trickyCP := te.prov.claudePaths()
+	if _, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch under tricky CLAUDE_CONFIG_DIR: %v", err)
+	}
+	trickySettings, err := os.ReadFile(trickyCP.SettingsFile)
+	if err != nil {
+		t.Fatalf("read tricky settings.json: %v", err)
+	}
+	trickyCmd, ok, err := extractSettingsAPIKeyHelper(trickySettings)
+	if err != nil || !ok {
+		t.Fatalf("extract tricky apiKeyHelper: ok=%v err=%v", ok, err)
+	}
+	out, err := exec.Command("/bin/sh", "-c", trickyCmd).Output()
+	if err != nil {
+		t.Fatalf("exec tricky apiKeyHelper (%s) failed: %v", trickyCmd, err)
+	}
+	if strings.TrimSpace(string(out)) != apiKey {
+		t.Fatalf("tricky apiKeyHelper output = %q, want %q", strings.TrimSpace(string(out)), apiKey)
+	}
+}
+
+func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX apiKeyHelper test requires Unix")
+	}
+	t.Parallel()
+	te := newTestEnv(t)
+	ctx := context.Background()
+	cp := te.prov.claudePaths()
+
+	if err := os.WriteFile(cp.CredentialsFile, []byte(`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-rbh-access-1234567890","refreshToken":"sk-ant-ort01-rbh-refresh-1234567890","expiresAt":4102444800000,"accountUuid":"uuid-rbh","organizationUuid":"org-rbh"}}`), 0o600); err != nil {
+		t.Fatalf("write creds: %v", err)
+	}
+	if err := os.WriteFile(cp.GlobalConfig, []byte(`{"oauthAccount":{"accountUuid":"uuid-rbh","emailAddress":"rbh@example.com","organizationUuid":"org-rbh"}}`), 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+	if _, err := te.prov.CaptureLive(ctx, "rbh-oauth"); err != nil {
+		t.Fatalf("CaptureLive: %v", err)
+	}
+	apiRec, err := te.prov.AddAPIKey(ctx, "sk-ant-api03-rbhelper9999999999999999999", "rbh-api")
+	if err != nil {
+		t.Fatalf("AddAPIKey: %v", err)
+	}
+
+	// Fault-inject failure when writing ~/.claude.json (after settings.json, script, and key file were written).
+	te.prov.SetWriteFileAtomic(func(path string, data []byte, perm os.FileMode) error {
+		if path == cp.GlobalConfig {
+			return errors.New("simulated config write failure")
+		}
+		return store.WriteFileAtomic(path, data, perm)
+	})
+	if _, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{}); err == nil {
+		t.Fatalf("expected Switch to fail on injected global config write error")
+	}
+
+	// Rollback must remove newly created settings.json, script, and key file, and restore OAuth.
+	if _, err := os.Stat(cp.SettingsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created settings.json removed on rollback, stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperScript); !os.IsNotExist(err) {
+		t.Fatalf("expected helper script removed on rollback, stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperKeyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected helper key file removed on rollback, stat err=%v", err)
+	}
+	credAfter, _ := os.ReadFile(cp.CredentialsFile)
+	oauthAfter, _, _ := extractClaudeAiOAuth(credAfter)
+	if oauthAfter.AccessToken != "sk-ant-oat01-rbh-access-1234567890" {
+		t.Fatalf("rollback failed to restore claudeAiOauth: %+v", oauthAfter)
 	}
 }

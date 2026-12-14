@@ -139,6 +139,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	p.now = func() time.Time { return te.now }
 	p.lockTimeout = 2 * time.Second
+	p.apiKeyHelperSettle = 0
 	p.stdin = strings.NewReader("")
 	p.stdout = io.Discard
 	p.stderr = io.Discard

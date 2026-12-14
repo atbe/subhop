@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -234,13 +235,19 @@ func TestCLIAutoFailoverToClaudeAPIKeyAndAutoReturnToOAuth(t *testing.T) {
 	if !strings.Contains(out, "Auto-switched claude:") || !strings.Contains(out, "api-fallback (api-key)") {
 		t.Fatalf("unexpected failover output: %q", out)
 	}
-	// Verify disk state switched to primaryApiKey and cleared OAuth.
+	// Verify disk state switched to primaryApiKey, registered settings.json apiKeyHelper, and cleared OAuth.
 	cfgBytes, _ := os.ReadFile(filepath.Join(home, ".claude.json"))
 	if !strings.Contains(string(cfgBytes), apiKey) {
 		t.Fatalf("expected primaryApiKey written to ~/.claude.json")
 	}
 	if strings.Contains(string(cfgBytes), "oauthAccount") {
 		t.Fatalf("expected oauthAccount cleared when failed over to API key")
+	}
+	if runtime.GOOS != "windows" {
+		settingsBytes, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+		if err != nil || !strings.Contains(string(settingsBytes), `"apiKeyHelper"`) {
+			t.Fatalf("expected settings.json apiKeyHelper installed on failover (err=%v body=%s)", err, string(settingsBytes))
+		}
 	}
 
 	// 4. Advance clock past cooldown (6m) and cache freshness (4m): OAuth still exhausted -> stay on API key.
@@ -281,5 +288,11 @@ func TestCLIAutoFailoverToClaudeAPIKeyAndAutoReturnToOAuth(t *testing.T) {
 	credBack, _ := os.ReadFile(filepath.Join(home, ".claude", ".credentials.json"))
 	if !strings.Contains(string(credBack), "sk-ant-oat01-pers-access-1234567890") {
 		t.Fatalf("expected personal claudeAiOauth restored in .credentials.json")
+	}
+	if runtime.GOOS != "windows" {
+		settingsBack, _ := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+		if strings.Contains(string(settingsBack), `"apiKeyHelper"`) {
+			t.Fatalf("expected settings.json apiKeyHelper removed on return to OAuth, got %s", string(settingsBack))
+		}
 	}
 }

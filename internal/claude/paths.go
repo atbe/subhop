@@ -24,6 +24,9 @@ type ClaudePaths struct {
 	SecureDir             string
 	CredentialsFile       string
 	GlobalConfig          string
+	SettingsFile          string
+	APIKeyHelperScript    string
+	APIKeyHelperKeyFile   string
 	KeychainService       string
 	APIKeyKeychainService string
 	KeychainAccount       string
@@ -98,6 +101,9 @@ func ResolveClaudePaths(home string, envLookup func(string) (string, bool)) Clau
 		SecureDir:             secureDir,
 		CredentialsFile:       filepath.Join(secureDir, ".credentials.json"),
 		GlobalConfig:          globalConfig,
+		SettingsFile:          filepath.Join(configHome, "settings.json"),
+		APIKeyHelperScript:    filepath.Join(configHome, "subhop-api-key-helper.sh"),
+		APIKeyHelperKeyFile:   filepath.Join(configHome, ".subhop-api-key"),
 		KeychainService:       keychainService,
 		APIKeyKeychainService: defaultAPIKeyKeychainService,
 		KeychainAccount:       strings.TrimSpace(acctName),

@@ -513,10 +513,62 @@ func setPrimaryAPIKeyInGlobalConfig(top map[string]json.RawMessage, primaryAPIKe
 	return nil
 }
 
+// approvedAPIKeySuffix returns the last 20 characters of apiKey, matching
+// Claude Code's normalizeApiKeyForConfig used in customApiKeyResponses.approved.
+func approvedAPIKeySuffix(apiKey string) string {
+	key := strings.TrimSpace(apiKey)
+	if len(key) <= 20 {
+		return key
+	}
+	return key[len(key)-20:]
+}
+
+// ensureCustomAPIKeyApprovedInGlobalConfig records approvedAPIKeySuffix(apiKey)
+// in top["customApiKeyResponses"].approved while preserving all other fields.
+func ensureCustomAPIKeyApprovedInGlobalConfig(top map[string]json.RawMessage, apiKey string) error {
+	suffix := approvedAPIKeySuffix(apiKey)
+	if suffix == "" {
+		return nil
+	}
+	responses := make(map[string]any)
+	if raw, ok := top["customApiKeyResponses"]; ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+		if err := json.Unmarshal(raw, &responses); err != nil || responses == nil {
+			responses = make(map[string]any)
+		}
+	}
+	var approved []string
+	if rawList, ok := responses["approved"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				approved = append(approved, s)
+			}
+		}
+	}
+	if !slices.Contains(approved, suffix) {
+		approved = append(approved, suffix)
+	}
+	responses["approved"] = approved
+	if _, hasRejected := responses["rejected"]; !hasRejected {
+		responses["rejected"] = []string{}
+	}
+	encoded, err := json.Marshal(responses)
+	if err != nil {
+		return fmt.Errorf("encode customApiKeyResponses: %w", err)
+	}
+	top["customApiKeyResponses"] = encoded
+	return nil
+}
+
 // mergeGlobalConfigAuthPayload replaces ONLY "oauthAccount" and "primaryApiKey"
-// inside existingDoc, preserving all other keys (projects, mcpServers,
-// cachedFeatureFlags, tipsHistory, groveConfigCache, approvedAccountMoves, etc.).
+// inside existingDoc (and when approvedAPIKey != "", ensures its 20-char suffix
+// is present in "customApiKeyResponses.approved"), preserving all other keys
+// (projects, mcpServers, cachedFeatureFlags, tipsHistory, groveConfigCache,
+// approvedAccountMoves, etc.).
 func mergeGlobalConfigAuthPayload(existingDoc []byte, newAccount json.RawMessage, primaryAPIKey string) ([]byte, error) {
+	return mergeGlobalConfigAuthPayloadWithApprovedAPIKey(existingDoc, newAccount, primaryAPIKey, primaryAPIKey)
+}
+
+func mergeGlobalConfigAuthPayloadWithApprovedAPIKey(existingDoc []byte, newAccount json.RawMessage, primaryAPIKey, approvedAPIKey string) ([]byte, error) {
 	top, err := parseGlobalConfigObject(existingDoc)
 	if err != nil {
 		return nil, err
@@ -526,6 +578,11 @@ func mergeGlobalConfigAuthPayload(existingDoc []byte, newAccount json.RawMessage
 	}
 	if err := setPrimaryAPIKeyInGlobalConfig(top, primaryAPIKey); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(approvedAPIKey) != "" {
+		if err := ensureCustomAPIKeyApprovedInGlobalConfig(top, approvedAPIKey); err != nil {
+			return nil, err
+		}
 	}
 	encoded, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {
