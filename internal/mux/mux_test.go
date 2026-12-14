@@ -1559,6 +1559,199 @@ func TestClassifyPaneDrawerSurveySubagentsAndTurnBoundaries(t *testing.T) {
 			t.Fatalf("expected exactly 1 Escape for lingering feedback survey, got %d (%+v)", escCount, fm.EventsFor(pane.ID))
 		}
 	})
+
+	t.Run("stalled_task_drawer_containing_esc_or_navigate_substrings_is_not_modal", func(t *testing.T) {
+		screens := map[string]string{
+			"path_with_esc_substring": strings.Join([]string{
+				"────────────────────────────────────────────────────────────",
+				"> continue",
+				"⚠ Individual quota reached. Please upgrade your subscription to increase your limits.",
+				"Resets in 97h47m16s.",
+				"Error ID: 11111111-2222-3333-4444-555555555555-885",
+				"────────────────────────────────────────────────────────────────────────────────",
+				">",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"  ● [15:28:19] python3 /home/describe/monorepo/scripts/scorecard.py running",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"? for shortcuts                                 Gemini 4 Neon · high · 1 task(s) · /tasks",
+			}, "\n"),
+			"task_mentioning_navigate_and_esc_close": strings.Join([]string{
+				"────────────────────────────────────────────────────────────",
+				"> continue",
+				"⚠ Individual quota reached. Please upgrade your subscription to increase your limits.",
+				"Error ID: 11111111-2222-3333-4444-555555555555-886",
+				"────────────────────────────────────────────────────────────────────────────────",
+				">",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"  ● [15:28:19] python3 navigate.py --hint 'esc close esc to dismiss' running",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"? for shortcuts                                 Gemini 4 Neon · high · 1 task(s) · /tasks",
+			}, "\n"),
+		}
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		for name, screen := range screens {
+			t.Run(name, func(t *testing.T) {
+				pane := Pane{ID: "block:" + name, Session: "work"}
+				an := ClassifyPane(pane, screen)
+				if an.State != StateStalled || an.ScreenState != StateStalled || an.ModalOpen || an.SurveyOpen {
+					t.Fatalf("expected StateStalled with ModalOpen=false and SurveyOpen=false, got %+v", an)
+				}
+				fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screen}})
+				fm.onText = func(id, text string) {
+					fm.mu.Lock()
+					defer fm.mu.Unlock()
+					if text == "/exit" {
+						fm.screens[id] = []string{exited}
+						fm.capIdx[id] = 0
+					} else if strings.HasPrefix(text, "agy ") {
+						fm.screens[id] = []string{sampleIdleScreen}
+						fm.capIdx[id] = 0
+					}
+				}
+				res := ReloadPane(context.Background(), fm, pane, fastOpts())
+				if res.Status != StatusReloaded {
+					t.Fatalf("expected reload success, got %+v", res)
+				}
+				for _, ev := range fm.EventsFor(pane.ID) {
+					if ev.kind == "key" && ev.value == string(KeyEscape) {
+						t.Fatalf("expected zero Escape keys on normal task-drawer stalled pane, got %+v", fm.EventsFor(pane.ID))
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("stalled_with_rewind_modal_detects_modal_and_dismisses_with_escape", func(t *testing.T) {
+		rewindModalScreen := strings.Join([]string{
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits.",
+			"Error ID: 11111111-2222-3333-4444-555555555555-887",
+			"────────────────────────────────────────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Rewind Conversation (chat only)",
+			"> (current)",
+			"Keyboard: ↑/↓ Navigate  enter Select  esc Cancel",
+			"                                                            Gemini 4 Neon · high",
+		}, "\n")
+		pane := Pane{ID: "block:rewind-open", Session: "work"}
+		an := ClassifyPane(pane, rewindModalScreen)
+		if an.State != StateStalled || !an.ModalOpen {
+			t.Fatalf("expected StateStalled + ModalOpen=true for Rewind Conversation modal, got %+v", an)
+		}
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {rewindModalScreen}})
+		stage := 0
+		fm.onKey = func(id string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			switch {
+			case stage == 0 && key == KeyEscape:
+				stage = 1
+				fm.screens[id] = []string{sampleStalledScreen}
+				fm.capIdx[id] = 0
+			case stage == 1 && key == KeyEnter:
+				stage = 2
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			case stage == 2 && key == KeyEnter:
+				stage = 3
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		res := ReloadPane(context.Background(), fm, pane, fastOpts())
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected reload success after dismissing rewind modal, got %+v", res)
+		}
+		escCount := 0
+		for _, ev := range fm.EventsFor(pane.ID) {
+			if ev.kind == "key" && ev.value == string(KeyEscape) {
+				escCount++
+			}
+		}
+		if escCount != 1 {
+			t.Fatalf("expected exactly 1 Escape to dismiss rewind modal, got %d (%+v)", escCount, fm.EventsFor(pane.ID))
+		}
+	})
+
+	t.Run("unchanged_prompt_with_lingering_toast_never_sends_double_escape", func(t *testing.T) {
+		lingeringToastStalled := strings.Join([]string{
+			"⚠ Individual quota reached. Resets in 1h.",
+			" ┃ Auto is now the default agent mode",
+			" ┃ esc to dismiss",
+			"────────────────────────────────────────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"? for shortcuts                                             Gemini 4 Neon · high",
+		}, "\n")
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		pane := Pane{ID: "block:lingering-toast", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {lingeringToastStalled}})
+		// Screen stays unchanged after Escape #1; second Escape must be suppressed because
+		// "? for shortcuts" is already active (avoiding agy's double-Escape Rewind modal).
+		fm.onText = func(id, text string) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if text == "/exit" {
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			} else if strings.HasPrefix(text, "agy ") {
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		res := ReloadPane(context.Background(), fm, pane, fastOpts())
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected reload success, got %+v", res)
+		}
+		escCount := 0
+		for _, ev := range fm.EventsFor(pane.ID) {
+			if ev.kind == "key" && ev.value == string(KeyEscape) {
+				escCount++
+			}
+		}
+		if escCount != 1 {
+			t.Fatalf("expected at most 1 Escape on unchanged active prompt, got %d (%+v)", escCount, fm.EventsFor(pane.ID))
+		}
+	})
+
+	t.Run("blocking_modal_without_shortcuts_still_retries_second_escape", func(t *testing.T) {
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		pane := Pane{ID: "block:nested-modal", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleModalScreen}})
+		escSeen := 0
+		fm.onKey = func(id string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if key == KeyEscape {
+				escSeen++
+				if escSeen >= 2 {
+					fm.screens[id] = []string{sampleIdleScreen}
+					fm.capIdx[id] = 0
+				}
+			}
+		}
+		fm.onText = func(id, text string) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if text == "/exit" {
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			} else if strings.HasPrefix(text, "agy ") {
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		opts := fastOpts()
+		opts.IncludeIdle = true
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected reload success after 2 Escapes on blocking modal, got %+v", res)
+		}
+		if escSeen != 2 {
+			t.Fatalf("expected 2 Escapes for blocking modal without shortcuts, got %d", escSeen)
+		}
+	})
 }
 
 func TestReloadAllExcludePaneIDs(t *testing.T) {
