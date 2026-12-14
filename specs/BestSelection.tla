@@ -3,10 +3,10 @@ EXTENDS Integers, FiniteSets
 
 \* Formal model of subhop's best-account selection protocol (internal/rank + `subhop best`).
 \* Verifies hard safety filters (skip disabled, skip quarantined, skip exhausted <= MinPct,
-\* prefer healthy over errored/unauthenticated), strategy optimality (most-headroom,
-\* weekly-first, 5h-first, priority-weekly-first), deterministic tie-breaking
-\* (headroom -> reset -> active -> account id), and zero-churn no-op behavior when
-\* the active account is already best.
+\* prefer healthy over errored/unauthenticated), API-key last-resort opt-in and strict
+\* OAuth-always-outranks-API-key ordering, strategy optimality (most-headroom, weekly-first,
+\* 5h-first, priority-weekly-first), deterministic tie-breaking, and zero-churn no-op behavior
+\* when the active account is already best.
 \*
 \* Verified WITHOUT -deadlock.
 
@@ -15,6 +15,7 @@ CONSTANTS
     SkipQuarantined,         \* TRUE: hard-exclude quarantined accounts
     SkipExhaustedAndErrored, \* TRUE: hard-exclude rem <= MinPct and errored accounts when healthy exist
     RespectPriority,         \* TRUE: priority-weekly-first ranks higher priority tier first
+    EnforceAPIKeyLastResort, \* TRUE: API-key accounts require includeAPIKey and only qualify when no OAuth is eligible
     MinPct                   \* e.g. 5
 
 Accounts == {1, 2, 3}
@@ -22,34 +23,39 @@ RemValues == {0, 5, 50, 80}
 Strategies == {"most-headroom", "weekly-first", "5h-first", "priority-weekly-first"}
 
 VARIABLES
-    disabled,    \* [Accounts -> BOOLEAN]
-    quarantined, \* [Accounts -> BOOLEAN]
-    errored,     \* [Accounts -> BOOLEAN]
-    priority,    \* [Accounts -> 0..2] (higher = preferred tier)
-    rem,         \* [Accounts -> RemValues]
-    weeklyReset, \* [Accounts -> 1..3] (smaller = resets sooner)
-    fiveHReset,  \* [Accounts -> 1..3] (smaller = resets sooner)
-    active,      \* Accounts
-    strategy,    \* Strategies
-    selected,    \* 0 (none) or Accounts
-    switched,    \* BOOLEAN
-    alreadyBest, \* BOOLEAN
-    phase        \* "ready" | "done"
+    disabled,      \* [Accounts -> BOOLEAN]
+    quarantined,   \* [Accounts -> BOOLEAN]
+    errored,       \* [Accounts -> BOOLEAN]
+    isAPIKey,      \* [Accounts -> BOOLEAN]
+    includeAPIKey, \* BOOLEAN (opt-in flag for API-key last-resort fallback)
+    priority,      \* [Accounts -> 0..2] (higher = preferred tier)
+    rem,           \* [Accounts -> RemValues]
+    weeklyReset,   \* [Accounts -> 1..3] (smaller = resets sooner)
+    fiveHReset,    \* [Accounts -> 1..3] (smaller = resets sooner)
+    active,        \* Accounts
+    strategy,      \* Strategies
+    selected,      \* 0 (none) or Accounts
+    switched,      \* BOOLEAN
+    alreadyBest,   \* BOOLEAN
+    phase          \* "ready" | "done"
 
 vars == <<
-    disabled, quarantined, errored, priority, rem, weeklyReset, fiveHReset,
+    disabled, quarantined, errored, isAPIKey, includeAPIKey,
+    priority, rem, weeklyReset, fiveHReset,
     active, strategy, selected, switched, alreadyBest, phase
 >>
 
-\* True when account a is enabled, healthy, and strictly above MinPct.
+\* True when OAuth account a is enabled, healthy, and strictly above MinPct.
 IsHealthyUsable(a) ==
+    /\ ~isAPIKey[a]
     /\ ~disabled[a]
     /\ ~quarantined[a]
     /\ ~errored[a]
     /\ rem[a] > MinPct
 
-\* True when account a passes the configured (fixed or buggy) candidate filter.
-IsCandidate(a) ==
+\* True when OAuth account a passes the configured (fixed or buggy) OAuth filter.
+IsOAuthCandidate(a) ==
+    /\ ~isAPIKey[a]
     /\ (IF SkipDisabled THEN ~disabled[a] ELSE TRUE)
     /\ (IF SkipQuarantined THEN ~quarantined[a] ELSE TRUE)
     /\ (IF SkipExhaustedAndErrored
@@ -57,6 +63,19 @@ IsCandidate(a) ==
              /\ (~errored[a] \/ \A b \in Accounts : ~IsHealthyUsable(b))
              /\ ~errored[a]
         ELSE TRUE)
+
+\* True when API-key account a passes the configured (fixed or buggy) last-resort filter.
+IsAPIKeyCandidate(a) ==
+    /\ isAPIKey[a]
+    /\ (IF SkipDisabled THEN ~disabled[a] ELSE TRUE)
+    /\ (IF SkipQuarantined THEN ~quarantined[a] ELSE TRUE)
+    /\ IF EnforceAPIKeyLastResort
+       THEN includeAPIKey /\ (\A b \in Accounts : ~IsOAuthCandidate(b))
+       ELSE TRUE
+
+\* True when account a passes the configured (fixed or buggy) candidate filter.
+IsCandidate(a) ==
+    IsOAuthCandidate(a) \/ IsAPIKeyCandidate(a)
 
 \* Deterministic strict total order: returns TRUE iff a strictly beats b under strategy.
 StrictlyBetter(a, b) ==
@@ -104,7 +123,7 @@ StrictlyBetter(a, b) ==
            ELSE a < b
 
 \* Keep the initial state space compact while covering every interesting combination of
-\* disabled, quarantined, errored, exhausted, priority tiers, equal-headroom ties, and reset timers.
+\* disabled, quarantined, errored, exhausted, API-key fallback, priority tiers, ties, and resets.
 Init ==
     /\ disabled \in { [a \in Accounts |-> FALSE],
                       [a \in Accounts |-> a = 1],
@@ -116,6 +135,9 @@ Init ==
     /\ errored \in { [a \in Accounts |-> FALSE],
                      [a \in Accounts |-> a = 1],
                      [a \in Accounts |-> a = 3] }
+    /\ isAPIKey \in { [a \in Accounts |-> FALSE],
+                      [a \in Accounts |-> a = 3] }
+    /\ includeAPIKey \in { FALSE, TRUE }
     /\ priority \in { [a \in Accounts |-> IF a = 1 THEN 0 ELSE IF a = 2 THEN 1 ELSE 2],
                       [a \in Accounts |-> IF a = 1 THEN 2 ELSE IF a = 2 THEN 2 ELSE 0] }
     /\ rem \in { [a \in Accounts |-> IF a = 1 THEN 80 ELSE IF a = 2 THEN 50 ELSE 5],
@@ -140,7 +162,8 @@ SelectAndSwitch ==
                /\ switched' = FALSE
                /\ alreadyBest' = FALSE
                /\ phase' = "done"
-               /\ UNCHANGED <<disabled, quarantined, errored, priority, rem, weeklyReset, fiveHReset, active, strategy>>
+               /\ UNCHANGED <<disabled, quarantined, errored, isAPIKey, includeAPIKey,
+                              priority, rem, weeklyReset, fiveHReset, active, strategy>>
           ELSE \E best \in eligible :
                /\ \A other \in eligible : other = best \/ StrictlyBetter(best, other)
                /\ selected' = best
@@ -152,7 +175,8 @@ SelectAndSwitch ==
                        /\ alreadyBest' = FALSE
                        /\ active' = best
                /\ phase' = "done"
-               /\ UNCHANGED <<disabled, quarantined, errored, priority, rem, weeklyReset, fiveHReset, strategy>>
+               /\ UNCHANGED <<disabled, quarantined, errored, isAPIKey, includeAPIKey,
+                              priority, rem, weeklyReset, fiveHReset, strategy>>
 
 DoneStutter ==
     /\ phase = "done"
@@ -173,10 +197,10 @@ NeverSelectQuarantined ==
     selected /= 0 => ~quarantined[selected]
 
 NeverSelectExhausted ==
-    selected /= 0 => rem[selected] > MinPct
+    (selected /= 0 /\ ~isAPIKey[selected]) => rem[selected] > MinPct
 
 NeverSelectErroredWhenHealthyExists ==
-    (selected /= 0 /\ \E a \in Accounts : IsHealthyUsable(a)) => ~errored[selected]
+    (selected /= 0 /\ ~isAPIKey[selected] /\ \E a \in Accounts : IsHealthyUsable(a)) => ~errored[selected]
 
 CompletenessWhenHealthyExists ==
     (phase = "done" /\ \E a \in Accounts : IsHealthyUsable(a)) => selected /= 0
@@ -184,12 +208,16 @@ CompletenessWhenHealthyExists ==
 NoChurnWhenAlreadyBest ==
     alreadyBest => ~switched
 
+NeverSelectAPIKeyUnlessOptedIn ==
+    (selected /= 0 /\ isAPIKey[selected]) => includeAPIKey
+
+OAuthAlwaysOutranksAPIKey ==
+    (selected /= 0 /\ isAPIKey[selected]) => \A a \in Accounts : ~IsHealthyUsable(a)
+
 OptimalSelectionForStrategy ==
-    (phase = "done" /\ selected /= 0) =>
+    (phase = "done" /\ selected /= 0 /\ ~isAPIKey[selected]) =>
         \A a \in Accounts :
             (IsHealthyUsable(a) /\ a /= selected) =>
-                \* When alreadyBest=FALSE we already switched active'=selected, so check via
-                \* non-active-dependent optimality on primary strategy + headroom + reset, or id.
                 LET stratCmp ==
                         IF strategy = "weekly-first" THEN
                             IF weeklyReset[a] < weeklyReset[selected] THEN 1

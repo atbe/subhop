@@ -282,6 +282,9 @@ func (p *Provider) RefreshAccount(ctx context.Context, acctID string, isActive b
 	if err != nil {
 		return nil, err
 	}
+	if snap.IsAPIKeyMode() {
+		return snap, nil
+	}
 	oauth, err := snap.ParseOAuth()
 	if err != nil {
 		return nil, err
@@ -614,6 +617,18 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		}, nil
 	}
 
+	if strings.EqualFold(acct.AuthMethod, AuthMethodAPIKey) {
+		qSnap := provider.QuotaSnapshot{
+			Provider:  ProviderName,
+			AccountID: acct.ID,
+			Plan:      PlanAPIKey,
+			Source:    "api-key",
+			FetchedAt: p.clock(),
+		}
+		_ = p.usageCache.RecordSuccess(ctx, key, lease, qSnap, floor)
+		return qSnap, nil
+	}
+
 	// Reconcile any fresher verified live credentials into the vault before using
 	// the snapshot (prevents posting a spent refresh token when native Claude Code
 	// rotated tokens on disk, and self-heals false quarantine on active slots).
@@ -636,6 +651,17 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 	if err != nil {
 		_ = p.usageCache.RecordFailure(ctx, key, lease, err.Error(), false, 0)
 		return fallbackOrError(cached[key], acct, err), err
+	}
+	if snapDoc.IsAPIKeyMode() {
+		qSnap := provider.QuotaSnapshot{
+			Provider:  ProviderName,
+			AccountID: acct.ID,
+			Plan:      PlanAPIKey,
+			Source:    "api-key",
+			FetchedAt: p.clock(),
+		}
+		_ = p.usageCache.RecordSuccess(ctx, key, lease, qSnap, floor)
+		return qSnap, nil
 	}
 	oauth, err := snapDoc.ParseOAuth()
 	if err != nil {

@@ -21,6 +21,11 @@ const (
 	currentSnapshotSchema = 1
 	maxCredFileBytes      = 4 << 20
 	maxSpentAncestors     = 8
+
+	AuthMethodOAuth      = "claude.ai"
+	AuthMethodSetupToken = "setup_token"
+	AuthMethodAPIKey     = "api-key"
+	PlanAPIKey           = "api-key"
 )
 
 var secretPatternRe = regexp.MustCompile(`sk-ant-[a-zA-Z0-9_-]{8,}`)
@@ -100,6 +105,65 @@ type OAuthAccount struct {
 	ProfileFetchedAt int64  `json:"profileFetchedAt,omitempty"`
 }
 
+// ValidateAPIKey validates a managed Anthropic API key string.
+// Accepts bare sk-ant-... keys and explicitly rejects Claude OAuth tokens
+// (sk-ant-oat... / sk-ant-ort...). Never echoes the raw key in error messages.
+func ValidateAPIKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return "", errors.New("API key must not be empty")
+	}
+	if strings.ContainsAny(key, " \t\r\n") {
+		return "", errors.New("API key must not contain whitespace")
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x21 || key[i] > 0x7e {
+			return "", errors.New("API key contains invalid control or non-ASCII characters")
+		}
+	}
+	if !strings.HasPrefix(key, "sk-ant-") {
+		return "", errors.New("anthropic API key must start with 'sk-ant-'")
+	}
+	lower := strings.ToLower(key)
+	if strings.HasPrefix(lower, "sk-ant-oat") || strings.HasPrefix(lower, "sk-ant-ort") {
+		return "", errors.New("OAuth tokens (sk-ant-oat/sk-ant-ort) are not Anthropic API keys; use 'subhop login --provider claude' or 'subhop add --provider claude'")
+	}
+	if len(key) < 16 {
+		return "", errors.New("anthropic API key appears too short")
+	}
+	return key, nil
+}
+
+// APIKeyFingerprint computes a deterministic non-secret SHA-256 fingerprint for
+// a managed Anthropic API key. Never returns raw key bytes.
+func APIKeyFingerprint(apiKey string) string {
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return ""
+	}
+	return store.SHA256Hex([]byte("claude-key:" + key))
+}
+
+// DeriveAPIKeyAccountID computes a deterministic, filesystem-safe account ID
+// from an API-key SHA-256 fingerprint without revealing raw key bytes.
+func DeriveAPIKeyAccountID(fingerprint string) string {
+	h := strings.TrimSpace(fingerprint)
+	if len(h) < 12 {
+		h = store.SHA256Hex([]byte("claude-apikey:" + h))
+	}
+	return "claude-apikey-" + h[:8]
+}
+
+// DefaultAPIKeyEmail returns a non-secret display label derived from an API-key
+// fingerprint when no email or alias is provided.
+func DefaultAPIKeyEmail(fingerprint string) string {
+	h := strings.TrimSpace(fingerprint)
+	if len(h) < 8 {
+		h = store.SHA256Hex([]byte("claude-apikey:" + h))
+	}
+	return "api-key:" + h[:8]
+}
+
 // Snapshot is the authoritative per-account payload persisted inside Vault.
 type Snapshot struct {
 	SchemaVersion       int             `json:"schema_version"`
@@ -111,12 +175,21 @@ type Snapshot struct {
 	Plan                string          `json:"plan,omitempty"`
 	AuthMethod          string          `json:"auth_method,omitempty"`
 	Generation          int64           `json:"generation,omitempty"`
-	ClaudeAiOAuth       json.RawMessage `json:"claudeAiOauth"`
+	ClaudeAiOAuth       json.RawMessage `json:"claudeAiOauth,omitempty"`
 	OAuthAccount        json.RawMessage `json:"oauthAccount,omitempty"`
+	PrimaryAPIKey       string          `json:"primaryApiKey,omitempty"`
 	LineageHashes       []string        `json:"lineage_hashes,omitempty"`
 	SpentAncestorHashes []string        `json:"spent_ancestor_hashes,omitempty"`
 	CapturedAt          time.Time       `json:"captured_at"`
 	UpdatedAt           time.Time       `json:"updated_at"`
+}
+
+// IsAPIKeyMode reports whether this snapshot stores a managed Anthropic API key.
+func (s *Snapshot) IsAPIKeyMode() bool {
+	if s == nil {
+		return false
+	}
+	return strings.TrimSpace(s.PrimaryAPIKey) != ""
 }
 
 // ParseOAuth decodes the embedded claudeAiOauth JSON object.
@@ -143,6 +216,12 @@ func (s *Snapshot) ParseAccount() OAuthAccount {
 
 // Fingerprint computes the canonical mutable token fingerprint for the snapshot.
 func (s *Snapshot) Fingerprint() string {
+	if s == nil {
+		return ""
+	}
+	if s.IsAPIKeyMode() {
+		return APIKeyFingerprint(s.PrimaryAPIKey)
+	}
 	oauth, err := s.ParseOAuth()
 	if err != nil {
 		return ""
@@ -185,28 +264,42 @@ func (s *Snapshot) IsSpentAncestor(fp string) bool {
 
 // LiveCredentials holds parsed and raw state read from live Claude Code credential surfaces.
 type LiveCredentials struct {
-	Found            bool
-	Corrupt          bool
-	Source           string // "file" | "keychain" | "both"
-	KeyringFileDrift bool
-	OAuth            OAuthCredential
-	RawOAuth         json.RawMessage
-	RawCredBytes     []byte // authoritative credential document bytes (keychain if present, else file)
-	RawFileBytes     []byte
-	FileExisted      bool
-	RawKeychainBytes []byte
-	KeychainExisted  bool
-	RawCredHash      string // SHA-256 of authoritative RawCredBytes (binds pre-lock proofs)
-	Fingerprint      string // canonical token fingerprint
-	Account          OAuthAccount
-	RawAccount       json.RawMessage
-	RawConfigBytes   []byte
-	ConfigExisted    bool
+	Found               bool
+	Corrupt             bool
+	Source              string // "file" | "keychain" | "config" | "both"
+	KeyringFileDrift    bool
+	AuthMethod          string // "claude.ai" | "setup_token" | "api-key"
+	OAuth               OAuthCredential
+	RawOAuth            json.RawMessage
+	RawCredBytes        []byte // authoritative credential document bytes (keychain if present, else file)
+	RawFileBytes        []byte
+	FileExisted         bool
+	RawKeychainBytes    []byte
+	KeychainExisted     bool
+	RawCredHash         string // SHA-256 of authoritative RawCredBytes (binds pre-lock proofs)
+	Fingerprint         string // canonical token or API-key SHA-256 fingerprint
+	Account             OAuthAccount
+	RawAccount          json.RawMessage
+	RawConfigBytes      []byte
+	ConfigExisted       bool
+	APIKey              string // active managed Anthropic API key, if in API-key mode
+	APIKeySource        string // "" | "config" | "keychain" | "both"
+	APIKeyConfigExisted bool
+	RawAPIKeyConfig     string
+	APIKeyKeychainFound bool
+	RawAPIKeyKeychain   []byte
+	HelperState         apiKeyHelperState
+	HelperDrift         bool
 }
 
-// IsWiped returns true when credentials exist but both tokens are empty.
+// IsAPIKeyMode reports whether live Claude Code credentials represent a managed Anthropic API key.
+func (l *LiveCredentials) IsAPIKeyMode() bool {
+	return l != nil && l.Found && !l.Corrupt && l.AuthMethod == AuthMethodAPIKey && strings.TrimSpace(l.APIKey) != ""
+}
+
+// IsWiped returns true when OAuth credentials exist but both tokens are empty.
 func (l *LiveCredentials) IsWiped() bool {
-	return l != nil && l.Found && !l.Corrupt && l.OAuth.IsWiped()
+	return l != nil && l.Found && !l.Corrupt && !l.IsAPIKeyMode() && l.OAuth.IsWiped()
 }
 
 // EffectiveEmail returns the best non-empty email from oauthAccount or claudeAiOauth.
@@ -324,6 +417,32 @@ func extractOAuthAccount(cfgBytes []byte) (OAuthAccount, json.RawMessage, error)
 	return acct, raw, nil
 }
 
+// extractPrimaryAPIKey extracts the top-level "primaryApiKey" string from a global config document.
+func extractPrimaryAPIKey(cfgBytes []byte) (string, bool, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(cfgBytes, &top); err != nil {
+		return "", false, err
+	}
+	raw, ok := top["primaryApiKey"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return "", false, nil
+	}
+	var key string
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return "", true, err
+	}
+	return strings.TrimSpace(key), true, nil
+}
+
+// isEmptyJSONObject reports whether docBytes encodes an empty JSON object "{}".
+func isEmptyJSONObject(docBytes []byte) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(docBytes, &top); err != nil {
+		return false
+	}
+	return len(top) == 0
+}
+
 // mergeCredentialsPayload replaces ONLY the "claudeAiOauth" key inside existingDoc,
 // preserving "mcpOAuth" and all other top-level keys unconditionally.
 func mergeCredentialsPayload(existingDoc []byte, newOAuth json.RawMessage) ([]byte, error) {
@@ -381,10 +500,77 @@ func setOAuthAccountInGlobalConfig(top map[string]json.RawMessage, newAccount js
 	return nil
 }
 
-// mergeGlobalConfigPayload replaces ONLY the "oauthAccount" key inside existingDoc,
-// preserving all other keys (projects, mcpServers, cachedFeatureFlags, tipsHistory,
-// groveConfigCache, etc.) unconditionally.
-func mergeGlobalConfigPayload(existingDoc []byte, newAccount json.RawMessage) ([]byte, error) {
+// setPrimaryAPIKeyInGlobalConfig updates or deletes top["primaryApiKey"].
+func setPrimaryAPIKeyInGlobalConfig(top map[string]json.RawMessage, primaryAPIKey string) error {
+	key := strings.TrimSpace(primaryAPIKey)
+	if key == "" {
+		delete(top, "primaryApiKey")
+		return nil
+	}
+	encoded, err := json.Marshal(key)
+	if err != nil {
+		return fmt.Errorf("encode primaryApiKey: %w", err)
+	}
+	top["primaryApiKey"] = encoded
+	return nil
+}
+
+// approvedAPIKeySuffix returns the last 20 characters of apiKey, matching
+// Claude Code's normalizeApiKeyForConfig used in customApiKeyResponses.approved.
+func approvedAPIKeySuffix(apiKey string) string {
+	key := strings.TrimSpace(apiKey)
+	if len(key) <= 20 {
+		return key
+	}
+	return key[len(key)-20:]
+}
+
+// ensureCustomAPIKeyApprovedInGlobalConfig records approvedAPIKeySuffix(apiKey)
+// in top["customApiKeyResponses"].approved while preserving all other fields.
+func ensureCustomAPIKeyApprovedInGlobalConfig(top map[string]json.RawMessage, apiKey string) error {
+	suffix := approvedAPIKeySuffix(apiKey)
+	if suffix == "" {
+		return nil
+	}
+	responses := make(map[string]any)
+	if raw, ok := top["customApiKeyResponses"]; ok && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+		if err := json.Unmarshal(raw, &responses); err != nil || responses == nil {
+			responses = make(map[string]any)
+		}
+	}
+	var approved []string
+	if rawList, ok := responses["approved"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				approved = append(approved, s)
+			}
+		}
+	}
+	if !slices.Contains(approved, suffix) {
+		approved = append(approved, suffix)
+	}
+	responses["approved"] = approved
+	if _, hasRejected := responses["rejected"]; !hasRejected {
+		responses["rejected"] = []string{}
+	}
+	encoded, err := json.Marshal(responses)
+	if err != nil {
+		return fmt.Errorf("encode customApiKeyResponses: %w", err)
+	}
+	top["customApiKeyResponses"] = encoded
+	return nil
+}
+
+// mergeGlobalConfigAuthPayload replaces ONLY "oauthAccount" and "primaryApiKey"
+// inside existingDoc (and when approvedAPIKey != "", ensures its 20-char suffix
+// is present in "customApiKeyResponses.approved"), preserving all other keys
+// (projects, mcpServers, cachedFeatureFlags, tipsHistory, groveConfigCache,
+// approvedAccountMoves, etc.).
+func mergeGlobalConfigAuthPayload(existingDoc []byte, newAccount json.RawMessage, primaryAPIKey string) ([]byte, error) {
+	return mergeGlobalConfigAuthPayloadWithApprovedAPIKey(existingDoc, newAccount, primaryAPIKey, primaryAPIKey)
+}
+
+func mergeGlobalConfigAuthPayloadWithApprovedAPIKey(existingDoc []byte, newAccount json.RawMessage, primaryAPIKey, approvedAPIKey string) ([]byte, error) {
 	top, err := parseGlobalConfigObject(existingDoc)
 	if err != nil {
 		return nil, err
@@ -392,11 +578,26 @@ func mergeGlobalConfigPayload(existingDoc []byte, newAccount json.RawMessage) ([
 	if err := setOAuthAccountInGlobalConfig(top, newAccount); err != nil {
 		return nil, err
 	}
+	if err := setPrimaryAPIKeyInGlobalConfig(top, primaryAPIKey); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(approvedAPIKey) != "" {
+		if err := ensureCustomAPIKeyApprovedInGlobalConfig(top, approvedAPIKey); err != nil {
+			return nil, err
+		}
+	}
 	encoded, err := json.MarshalIndent(top, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("encode global config: %w", err)
 	}
 	return append(encoded, '\n'), nil
+}
+
+// mergeGlobalConfigPayload replaces ONLY the "oauthAccount" key inside existingDoc,
+// preserving all other keys (projects, mcpServers, cachedFeatureFlags, tipsHistory,
+// groveConfigCache, etc.) unconditionally.
+func mergeGlobalConfigPayload(existingDoc []byte, newAccount json.RawMessage) ([]byte, error) {
+	return mergeGlobalConfigAuthPayload(existingDoc, newAccount, "")
 }
 
 // extractProfileFetchedAt reads the numeric profileFetchedAt field from raw
@@ -546,6 +747,33 @@ func collectOAuthSecrets(creds ...OAuthCredential) []string {
 		}
 		if s := strings.TrimSpace(c.RefreshToken); s != "" {
 			secrets = append(secrets, s)
+		}
+	}
+	return secrets
+}
+
+func collectSnapshotSecrets(snap *Snapshot) []string {
+	if snap == nil {
+		return nil
+	}
+	var secrets []string
+	if key := strings.TrimSpace(snap.PrimaryAPIKey); key != "" {
+		secrets = append(secrets, key)
+	}
+	if oauth, err := snap.ParseOAuth(); err == nil {
+		secrets = append(secrets, collectOAuthSecrets(oauth)...)
+	}
+	return secrets
+}
+
+func collectLiveSecrets(live *LiveCredentials) []string {
+	if live == nil {
+		return nil
+	}
+	secrets := collectOAuthSecrets(live.OAuth)
+	for _, k := range []string{live.APIKey, live.RawAPIKeyConfig, string(live.RawAPIKeyKeychain)} {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			secrets = append(secrets, trimmed)
 		}
 	}
 	return secrets

@@ -13,18 +13,24 @@ const (
 	// ProviderName is the canonical provider identifier for Claude Code.
 	ProviderName = "claude"
 
-	defaultKeychainService = "Claude Code-credentials"
+	defaultKeychainService       = "Claude Code-credentials"
+	defaultAPIKeyKeychainService = "Claude Code"
 )
 
 // ClaudePaths holds resolved filesystem and Keychain locations for Claude Code.
 type ClaudePaths struct {
-	Home            string
-	ConfigHome      string
-	SecureDir       string
-	CredentialsFile string
-	GlobalConfig    string
-	KeychainService string
-	KeychainAccount string
+	Home                  string
+	ConfigHome            string
+	SecureDir             string
+	CredentialsFile       string
+	GlobalConfig          string
+	SettingsFile          string
+	APIKeyHelperScript    string
+	APIKeyHelperKeyFile   string
+	KeychainService       string
+	APIKeyKeychainService string
+	KeychainAccount       string
+	CustomConfigDir       bool
 }
 
 // ResolveClaudePaths resolves Claude Code paths from home and envLookup.
@@ -90,13 +96,18 @@ func ResolveClaudePaths(home string, envLookup func(string) (string, bool)) Clau
 	}
 
 	return ClaudePaths{
-		Home:            home,
-		ConfigHome:      configHome,
-		SecureDir:       secureDir,
-		CredentialsFile: filepath.Join(secureDir, ".credentials.json"),
-		GlobalConfig:    globalConfig,
-		KeychainService: keychainService,
-		KeychainAccount: strings.TrimSpace(acctName),
+		Home:                  home,
+		ConfigHome:            configHome,
+		SecureDir:             secureDir,
+		CredentialsFile:       filepath.Join(secureDir, ".credentials.json"),
+		GlobalConfig:          globalConfig,
+		SettingsFile:          filepath.Join(configHome, "settings.json"),
+		APIKeyHelperScript:    filepath.Join(configHome, "subhop-api-key-helper.sh"),
+		APIKeyHelperKeyFile:   filepath.Join(configHome, ".subhop-api-key"),
+		KeychainService:       keychainService,
+		APIKeyKeychainService: defaultAPIKeyKeychainService,
+		KeychainAccount:       strings.TrimSpace(acctName),
+		CustomConfigDir:       (hasConfigDir && rawConfigDir != "") || (hasSecureDir && rawSecureDir != ""),
 	}
 }
 

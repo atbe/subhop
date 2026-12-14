@@ -274,6 +274,12 @@ func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 	if q.Source == "loading" && len(q.Buckets) == 0 {
 		return "loading live quota..."
 	}
+	if len(q.Buckets) == 0 && (strings.EqualFold(strings.TrimSpace(q.Plan), "api-key") || strings.EqualFold(strings.TrimSpace(q.Source), "api-key")) {
+		if strings.Contains(strings.ToLower(q.Error), "chatgpt") {
+			return "api-key (no chatgpt quota)"
+		}
+		return "api-key (pay-per-token)"
+	}
 	errReason := classifyQuotaError(q.Error, q.BackoffUntil, now)
 	if len(q.Buckets) > 0 && q.Stale {
 		base := "cached " + FormatAge(q.FetchedAt, now)

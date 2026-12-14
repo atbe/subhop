@@ -25,21 +25,23 @@ import (
 const autoTickLockTimeout = 100 * time.Millisecond
 
 type autoTickOptions struct {
-	Providers    []string
-	Strategy     rank.Strategy
-	Bucket       string
-	TriggerPct   float64
-	MinPct       float64
-	MinGainPct   float64
-	Cooldown     time.Duration
-	MaxPerHour   int
-	Reload       bool
-	MuxKind      string
-	Prompt       string
-	NoPrompt     bool
-	DryRun       bool
-	Daemon       bool
-	RespectCfgOn bool
+	Providers             []string
+	Strategy              rank.Strategy
+	Bucket                string
+	TriggerPct            float64
+	MinPct                float64
+	MinGainPct            float64
+	Cooldown              time.Duration
+	MaxPerHour            int
+	Reload                bool
+	IncludeAPIKey         bool
+	IncludeAPIKeyExplicit bool
+	MuxKind               string
+	Prompt                string
+	NoPrompt              bool
+	DryRun                bool
+	Daemon                bool
+	RespectCfgOn          bool
 }
 
 type autoProviderTickResult struct {
@@ -105,17 +107,18 @@ func (a *App) defaultAutoTickOptions(s config.Settings) autoTickOptions {
 		}
 	}
 	return autoTickOptions{
-		Providers:  provs,
-		Strategy:   a.autoStrategyFromSettings(s),
-		Bucket:     strings.TrimSpace(s.AutoBucket),
-		TriggerPct: float64(s.AutoTriggerPct),
-		MinPct:     float64(s.AutoMinPct),
-		MinGainPct: float64(s.AutoMinGainPct),
-		Cooldown:   time.Duration(s.AutoCooldownSec) * time.Second,
-		MaxPerHour: s.AutoMaxSwitchesPerHour,
-		Reload:     s.AutoFailoverReload,
-		MuxKind:    "auto",
-		Prompt:     mux.DefaultContinuationPrompt,
+		Providers:     provs,
+		Strategy:      a.autoStrategyFromSettings(s),
+		Bucket:        strings.TrimSpace(s.AutoBucket),
+		TriggerPct:    float64(s.AutoTriggerPct),
+		MinPct:        float64(s.AutoMinPct),
+		MinGainPct:    float64(s.AutoMinGainPct),
+		Cooldown:      time.Duration(s.AutoCooldownSec) * time.Second,
+		MaxPerHour:    s.AutoMaxSwitchesPerHour,
+		Reload:        s.AutoFailoverReload,
+		IncludeAPIKey: s.AutoIncludeAPIKey,
+		MuxKind:       "auto",
+		Prompt:        mux.DefaultContinuationPrompt,
 	}
 }
 
@@ -209,24 +212,25 @@ Examples:
 }
 
 type autoCommonFlags struct {
-	providers  stringSliceFlag
-	strategy   *string
-	bucket     *string
-	triggerPct *float64
-	minPct     *float64
-	minGainPct *float64
-	cooldown   *time.Duration
-	maxPerHour *int
-	reload     *bool
-	noReload   *bool
-	muxKind    *string
-	prompt     *string
-	noPrompt   *bool
-	dryRun     *bool
-	daemon     *bool
-	jsonOut    *bool
-	noColor    *bool
-	forceColor *bool
+	providers     stringSliceFlag
+	strategy      *string
+	bucket        *string
+	triggerPct    *float64
+	minPct        *float64
+	minGainPct    *float64
+	cooldown      *time.Duration
+	maxPerHour    *int
+	reload        *bool
+	noReload      *bool
+	includeAPIKey *bool
+	muxKind       *string
+	prompt        *string
+	noPrompt      *bool
+	dryRun        *bool
+	daemon        *bool
+	jsonOut       *bool
+	noColor       *bool
+	forceColor    *bool
 }
 
 func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickOptions, includeDaemon bool) (*autoCommonFlags, map[string]bool) {
@@ -241,6 +245,7 @@ func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickO
 	cf.maxPerHour = fs.Int("max-per-hour", defaults.MaxPerHour, "maximum automatic switches per provider in a rolling 1h window")
 	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex multiplexer panes after switching")
 	cf.noReload = fs.Bool("no-reload", false, "skip reloading multiplexer panes after switching")
+	cf.includeAPIKey = fs.Bool("include-api-key", defaults.IncludeAPIKey, "allow pay-per-token API-key fallback when no OAuth account is eligible (auto-returns to OAuth on recovery)")
 	cf.muxKind = fs.String("mux", defaults.MuxKind, "multiplexer backend for reload (auto|rex|tmux)")
 	cf.prompt = fs.String("prompt", defaults.Prompt, "continuation prompt sent after reload resume")
 	cf.noPrompt = fs.Bool("no-prompt", false, "skip sending continuation prompt after reload resume")
@@ -314,6 +319,10 @@ func (a *App) buildAutoTickOptions(fs *flag.FlagSet, cf *autoCommonFlags, base a
 		opts.Reload = false
 	} else if flagWasSet(fs, "reload") {
 		opts.Reload = *cf.reload
+	}
+	if flagWasSet(fs, "include-api-key") {
+		opts.IncludeAPIKey = *cf.includeAPIKey
+		opts.IncludeAPIKeyExplicit = true
 	}
 	opts.MuxKind = strings.TrimSpace(*cf.muxKind)
 	opts.Prompt = *cf.prompt
@@ -424,6 +433,11 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 	})
 	rep.Warnings = append(rep.Warnings, fetchWarnings...)
 
+	includeAPIKey := opts.IncludeAPIKey
+	if !opts.IncludeAPIKeyExplicit {
+		includeAPIKey = latestCfg.AutoIncludeAPIKey
+	}
+
 	pol := autofailover.Policy{
 		Enabled:              true,
 		Strategy:             opts.Strategy,
@@ -434,6 +448,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 		Cooldown:             opts.Cooldown,
 		RateWindow:           autofailover.DefaultRateWindow,
 		MaxSwitchesPerWindow: opts.MaxPerHour,
+		IncludeAPIKey:        includeAPIKey,
 	}
 
 	stateDirty := false
@@ -510,10 +525,17 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 		}
 
 		if dec.ShouldSwitch && !opts.DryRun {
-			swRes, serr := p.Switch(ctx, dec.TargetID, provider.SwitchOptions{
+			swOpts := provider.SwitchOptions{
 				Target:       a.defaultSwitchTarget(),
 				SkipDisabled: true,
-			})
+			}
+			if vaultActiveID != "" {
+				swOpts.ExpectVaultActiveID = vaultActiveID
+			}
+			if activeID != "" {
+				swOpts.ExpectLiveID = activeID
+			}
+			swRes, serr := p.Switch(ctx, dec.TargetID, swOpts)
 			if serr != nil {
 				out.Error = ScrubError(serr)
 				rep.OK = false
@@ -1308,6 +1330,7 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 					Cooldown:             opts.Cooldown,
 					RateWindow:           autofailover.DefaultRateWindow,
 					MaxSwitchesPerWindow: opts.MaxPerHour,
+					IncludeAPIKey:        opts.IncludeAPIKey,
 				}
 				for _, p := range ps {
 					accts := reg.AccountsForProvider(p.Name())
@@ -1351,6 +1374,7 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 				"max_switches_per_hr":  settings.AutoMaxSwitchesPerHour,
 				"interval_sec":         settings.AutoIntervalSec,
 				"auto_failover_reload": settings.AutoFailoverReload,
+				"auto_include_api_key": settings.AutoIncludeAPIKey,
 			},
 			"service":        svcStatus,
 			"providers":      previews,
@@ -1387,8 +1411,8 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 	_, _ = fmt.Fprintln(a.Stdout)
 	_, _ = fmt.Fprintf(a.Stdout, "  Thresholds: trigger<=%d%%, min>=%d%%, gain>=%d%%\n",
 		settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoMinGainPct)
-	_, _ = fmt.Fprintf(a.Stdout, "  Guards:     cooldown=%ds, max=%d/hr, interval=%ds, reload=%v\n",
-		settings.AutoCooldownSec, settings.AutoMaxSwitchesPerHour, settings.AutoIntervalSec, settings.AutoFailoverReload)
+	_, _ = fmt.Fprintf(a.Stdout, "  Guards:     cooldown=%ds, max=%d/hr, interval=%ds, reload=%v, include-api-key=%v\n",
+		settings.AutoCooldownSec, settings.AutoMaxSwitchesPerHour, settings.AutoIntervalSec, settings.AutoFailoverReload, settings.AutoIncludeAPIKey)
 
 	if len(previews) > 0 {
 		_, _ = fmt.Fprintln(a.Stdout)
@@ -1416,8 +1440,16 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 		_, _ = fmt.Fprintf(a.Stdout, "%sRECENT SWITCHES%s\n", pal.bold, pal.reset)
 		for i := len(recent) - 1; i >= 0; i-- {
 			ev := recent[i]
-			_, _ = fmt.Fprintf(a.Stdout, "  %s  %-6s %s (%.0f%%) -> %s (%.0f%%)",
-				ev.At.Local().Format("2006-01-02 15:04:05"), ev.Provider, ev.FromDesc, ev.FromPct, ev.ToDesc, ev.ToPct)
+			fromLabel := fmt.Sprintf("%.0f%%", ev.FromPct)
+			if ev.FromAPIKey {
+				fromLabel = "api-key"
+			}
+			toLabel := fmt.Sprintf("%.0f%%", ev.ToPct)
+			if ev.ToAPIKey {
+				toLabel = "api-key"
+			}
+			_, _ = fmt.Fprintf(a.Stdout, "  %s  %-6s %s (%s) -> %s (%s)",
+				ev.At.Local().Format("2006-01-02 15:04:05"), ev.Provider, ev.FromDesc, fromLabel, ev.ToDesc, toLabel)
 			if ev.Reloaded > 0 {
 				_, _ = fmt.Fprintf(a.Stdout, " [reloaded %d]", ev.Reloaded)
 			}
@@ -1565,6 +1597,9 @@ func (a *App) cmdAutoInstall(ctx context.Context, g GlobalFlags, args []string) 
 	if flagWasSet(fs, "reload") || *cf.noReload {
 		stored.AutoFailoverReload = opts.Reload
 	}
+	if flagWasSet(fs, "include-api-key") {
+		stored.AutoIncludeAPIKey = opts.IncludeAPIKey
+	}
 	stored.AutoIntervalSec = int(intervalFlag.Seconds())
 	serr := config.SaveSettings(a.Paths.ConfigFile, stored)
 	_ = h.Unlock()
@@ -1654,8 +1689,8 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 		case p.Error != "":
 			_, _ = fmt.Fprintf(a.Stderr, "%serror: %s: %s\n", prefix, p.Provider, p.Error)
 		case p.Switched:
-			_, _ = fmt.Fprintf(a.Stdout, "%s%sAuto-switched %s:%s %s (%.0f%%) -> %s (%.0f%%)\n",
-				prefix, pal.green, p.Provider, pal.reset, d.ActiveDesc, derefFloat(d.ActivePct), d.TargetDesc, derefFloat(d.TargetPct))
+			_, _ = fmt.Fprintf(a.Stdout, "%s%sAuto-switched %s:%s %s (%s) -> %s (%s)\n",
+				prefix, pal.green, p.Provider, pal.reset, d.ActiveDesc, formatAutoPct(d.ActivePct), d.TargetDesc, formatAutoPct(d.TargetPct))
 			if p.Reload != nil && p.Reload.Report != nil {
 				_, _ = fmt.Fprintf(a.Stdout, "  reloaded %d %s pane(s) (%d skipped, %d failed)\n",
 					p.Reload.Report.Summary.Reloaded, p.Provider, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
@@ -1678,8 +1713,8 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 			}
 			_, _ = fmt.Fprintln(a.Stdout)
 		case d.ShouldSwitch && rep.DryRun:
-			_, _ = fmt.Fprintf(a.Stdout, "%s%swould switch %s:%s %s (%.0f%%) -> %s (%.0f%%)\n",
-				prefix, pal.cyan, p.Provider, pal.reset, d.ActiveDesc, derefFloat(d.ActivePct), d.TargetDesc, derefFloat(d.TargetPct))
+			_, _ = fmt.Fprintf(a.Stdout, "%s%swould switch %s:%s %s (%s) -> %s (%s)\n",
+				prefix, pal.cyan, p.Provider, pal.reset, d.ActiveDesc, formatAutoPct(d.ActivePct), d.TargetDesc, formatAutoPct(d.TargetPct))
 		default:
 			_, _ = fmt.Fprintf(a.Stdout, "%s%s: %s (%s)\n", prefix, p.Provider, d.Action, d.Reason)
 		}
@@ -1699,11 +1734,11 @@ func copyStringBoolMap(in map[string]bool) map[string]bool {
 	return out
 }
 
-func derefFloat(p *float64) float64 {
+func formatAutoPct(p *float64) string {
 	if p == nil {
-		return 0
+		return "api-key"
 	}
-	return *p
+	return fmt.Sprintf("%.0f%%", *p)
 }
 
 func parseConfigIntRange(raw, name string, minVal, maxVal int) (int, error) {

@@ -14,15 +14,16 @@ import (
 )
 
 type bestCommandOptions struct {
-	Provider     string
-	AllProviders bool
-	Strategy     string
-	Bucket       string
-	MinPct       float64
-	HasMinPct    bool
-	DryRun       bool
-	SwitchOpts   provider.SwitchOptions
-	ReloadReq    *reloadRequest
+	Provider      string
+	AllProviders  bool
+	Strategy      string
+	Bucket        string
+	MinPct        float64
+	HasMinPct     bool
+	IncludeAPIKey bool
+	DryRun        bool
+	SwitchOpts    provider.SwitchOptions
+	ReloadReq     *reloadRequest
 }
 
 type bestProviderOutcome struct {
@@ -56,6 +57,7 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "skip accounts at or below this remaining %%")
+	includeAPIKey := fs.Bool("include-api-key", a.Settings.AutoIncludeAPIKey, "allow API-key accounts strictly as last-resort fallback when no OAuth account is eligible")
 	dryRun := fs.Bool("dry-run", false, "preview ranked best account without switching")
 	force := fs.Bool("force", false, "quarantine corrupt/foreign live credentials and (with --reload) interrupt busy panes")
 	syncDesktop := fs.Bool("sync-desktop", false, "sync Antigravity Desktop profile in addition to CLI")
@@ -153,15 +155,16 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	return a.executeBest(ctx, g, bestCommandOptions{
-		Provider:     provFilter,
-		AllProviders: allProviders,
-		Strategy:     *strategyFlag,
-		Bucket:       *bucketFlag,
-		MinPct:       *minPctFlag,
-		HasMinPct:    hasMin,
-		DryRun:       *dryRun,
-		SwitchOpts:   swOpts,
-		ReloadReq:    reloadReq,
+		Provider:      provFilter,
+		AllProviders:  allProviders,
+		Strategy:      *strategyFlag,
+		Bucket:        *bucketFlag,
+		MinPct:        *minPctFlag,
+		HasMinPct:     hasMin,
+		IncludeAPIKey: *includeAPIKey,
+		DryRun:        *dryRun,
+		SwitchOpts:    swOpts,
+		ReloadReq:     reloadReq,
 	})
 }
 
@@ -190,10 +193,11 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 	}
 
 	rankOpts := rank.Options{
-		Strategy: strategy,
-		Bucket:   strings.TrimSpace(opts.Bucket),
-		MinPct:   opts.MinPct,
-		HasMin:   opts.HasMinPct,
+		Strategy:      strategy,
+		Bucket:        strings.TrimSpace(opts.Bucket),
+		MinPct:        opts.MinPct,
+		HasMin:        opts.HasMinPct,
+		IncludeAPIKey: opts.IncludeAPIKey,
 	}
 
 	if opts.AllProviders {
@@ -455,9 +459,13 @@ func (a *App) switchBestCandidate(
 	}
 
 	if res.AlreadyBest {
-		if !g.JSON && !g.Quiet && res.Best.RemainingPct != nil {
+		if !g.JSON && !g.Quiet {
 			name := accountDisplayName(res.Best.Record.Alias, res.Best.Record.Email, res.Best.Record.ID)
-			_, _ = fmt.Fprintf(a.Stdout, "%s already on best account: %s (%.0f%% remaining)\n", res.Provider, name, *res.Best.RemainingPct)
+			if res.Best.APIKeyFallback {
+				_, _ = fmt.Fprintf(a.Stdout, "%s already on API-key fallback account: %s\n", res.Provider, name)
+			} else if res.Best.RemainingPct != nil {
+				_, _ = fmt.Fprintf(a.Stdout, "%s already on best account: %s (%.0f%% remaining)\n", res.Provider, name, *res.Best.RemainingPct)
+			}
 		}
 		return out, true
 	}
@@ -550,8 +558,12 @@ func (a *App) switchBestCandidate(
 	if !g.JSON {
 		if !printedSwitch {
 			a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, reloadOut != nil)
-			if !g.Quiet && res.Best.RemainingPct != nil {
-				_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
+			if !g.Quiet {
+				if res.Best.APIKeyFallback {
+					_, _ = fmt.Fprintln(a.Stdout, "Selected API-key fallback (no eligible OAuth accounts)")
+				} else if res.Best.RemainingPct != nil {
+					_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
+				}
 			}
 		}
 		if reloadOut != nil {
@@ -687,10 +699,14 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 		_, _ = fmt.Fprintln(a.Stdout, header)
 		if r.Found && r.Best != nil {
 			bestName := accountDisplayName(r.Best.Record.Alias, r.Best.Record.Email, r.Best.Record.ID)
+			bestDetail := "api-key fallback"
+			if r.Best.RemainingPct != nil {
+				bestDetail = fmt.Sprintf("%.0f%% remaining", *r.Best.RemainingPct)
+			}
 			if r.AlreadyBest {
-				_, _ = fmt.Fprintf(a.Stdout, "  %sbest (already active):%s %s (%.0f%% remaining)\n", pal.green, pal.reset, bestName, *r.Best.RemainingPct)
+				_, _ = fmt.Fprintf(a.Stdout, "  %sbest (already active):%s %s (%s)\n", pal.green, pal.reset, bestName, bestDetail)
 			} else {
-				_, _ = fmt.Fprintf(a.Stdout, "  %swould switch to:%s %s (%.0f%% remaining)\n", pal.cyan, pal.reset, bestName, *r.Best.RemainingPct)
+				_, _ = fmt.Fprintf(a.Stdout, "  %swould switch to:%s %s (%s)\n", pal.cyan, pal.reset, bestName, bestDetail)
 			}
 		} else {
 			_, _ = fmt.Fprintf(a.Stdout, "  %sno eligible account:%s %s\n", pal.amber, pal.reset, r.Reason)
@@ -705,6 +721,9 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 			if c.Active {
 				tags = append(tags, pal.cyan+"active"+pal.reset)
 			}
+			if c.APIKeyFallback {
+				tags = append(tags, pal.amber+"api-key-fallback"+pal.reset)
+			}
 			if c.Record.Priority > 0 {
 				tags = append(tags, fmt.Sprintf("%sp%d%s", pal.dim, c.Record.Priority, pal.reset))
 			}
@@ -714,7 +733,9 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 				tags = append(tags, pal.amber+"stale"+pal.reset)
 			}
 			remStr := "?"
-			if c.RemainingPct != nil {
+			if c.APIKeyFallback {
+				remStr = "api-key"
+			} else if c.RemainingPct != nil {
 				remStr = fmt.Sprintf("%.0f%%", *c.RemainingPct)
 			}
 			resetStr := ""

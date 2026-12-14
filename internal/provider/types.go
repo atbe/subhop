@@ -178,6 +178,12 @@ type AccountSyncProvider interface {
 	SyncLocalConfig(ctx context.Context) error
 }
 
+// APIKeyAdder is optionally implemented by providers that support storing
+// managed API-key accounts directly in the encrypted vault.
+type APIKeyAdder interface {
+	AddAPIKey(ctx context.Context, apiKey, alias string) (store.AccountRecord, error)
+}
+
 // Registry holds registered Provider implementations keyed by name.
 type Registry struct {
 	providers map[string]Provider

@@ -41,25 +41,35 @@ func ParseStrategy(s string) (Strategy, error) {
 
 // Options configures candidate filtering and ranking.
 type Options struct {
-	Strategy     Strategy
-	Bucket       string
-	MinPct       float64
-	HasMin       bool // distinguishes explicit MinPct == 0 from unset default
-	MinInclusive bool // when true, requires remaining >= MinPct (used by rotate --min-remaining)
+	Strategy      Strategy
+	Bucket        string
+	MinPct        float64
+	HasMin        bool // distinguishes explicit MinPct == 0 from unset default
+	MinInclusive  bool // when true, requires remaining >= MinPct (used by rotate --min-remaining)
+	IncludeAPIKey bool // when true, API-key accounts are eligible strictly as last-resort fallbacks
 }
 
 // Candidate captures the evaluation outcome for a single account.
 type Candidate struct {
-	Record        store.AccountRecord `json:"account"`
-	Active        bool                `json:"active"`
-	Eligible      bool                `json:"eligible"`
-	Healthy       bool                `json:"healthy"` // true when fresh/no-error; false when stale-with-cached-buckets or ineligible
-	RemainingPct  *float64            `json:"remaining_pct,omitempty"`
-	LimitingGroup string              `json:"limiting_group,omitempty"`
-	NextReset     *time.Time          `json:"next_reset,omitempty"`
-	FiveHReset    *time.Time          `json:"five_h_reset,omitempty"`
-	WeeklyReset   *time.Time          `json:"weekly_reset,omitempty"`
-	SkipReason    string              `json:"skip_reason,omitempty"`
+	Record         store.AccountRecord `json:"account"`
+	Active         bool                `json:"active"`
+	Eligible       bool                `json:"eligible"`
+	Healthy        bool                `json:"healthy"` // true when fresh/no-error; false when stale-with-cached-buckets or ineligible
+	APIKeyFallback bool                `json:"api_key_fallback,omitempty"`
+	RemainingPct   *float64            `json:"remaining_pct,omitempty"`
+	LimitingGroup  string              `json:"limiting_group,omitempty"`
+	NextReset      *time.Time          `json:"next_reset,omitempty"`
+	FiveHReset     *time.Time          `json:"five_h_reset,omitempty"`
+	WeeklyReset    *time.Time          `json:"weekly_reset,omitempty"`
+	SkipReason     string              `json:"skip_reason,omitempty"`
+}
+
+// IsAPIKeyAccount reports whether rec represents a pay-per-token API-key account
+// rather than a subscription/OAuth account with quota windows.
+func IsAPIKeyAccount(rec store.AccountRecord) bool {
+	auth := strings.ToLower(strings.TrimSpace(rec.AuthMethod))
+	plan := strings.ToLower(strings.TrimSpace(rec.Plan))
+	return auth == "api-key" || auth == "apikey" || plan == "api-key"
 }
 
 // Result is the deterministic output of SelectBest.
@@ -185,12 +195,13 @@ func SelectBest(
 
 	cands := make([]Candidate, 0, len(accounts))
 	for _, acct := range accounts {
-		c := evaluateCandidate(acct, quotas, activeID, bucketFilter, minPct, opts.MinInclusive)
+		c := evaluateCandidate(acct, quotas, activeID, bucketFilter, minPct, opts.MinInclusive, opts.IncludeAPIKey)
 		cands = append(cands, c)
 	}
 
-	// Sort deterministically: eligible before ineligible, healthy before stale-errored,
-	// then strategy comparator, then deterministic tie-breakers (headroom -> reset -> active -> email -> id).
+	// Sort deterministically: eligible before ineligible, OAuth before API-key fallback,
+	// healthy before stale-errored, then strategy comparator, then deterministic tie-breakers
+	// (headroom -> reset -> active -> email -> id).
 	sort.Slice(cands, func(i, j int) bool {
 		return candidateBefore(cands[i], cands[j], strategy)
 	})
@@ -205,10 +216,17 @@ func SelectBest(
 	res.Found = true
 	res.Best = &best
 	res.AlreadyBest = best.Active
-	if best.Active {
+	switch {
+	case best.APIKeyFallback && best.Active:
+		res.Reason = fmt.Sprintf("already on API-key fallback account (%s)", displayID(best.Record))
+	case best.APIKeyFallback:
+		res.Reason = fmt.Sprintf("selected API-key fallback %s (no eligible OAuth accounts)", displayID(best.Record))
+	case best.Active && best.RemainingPct != nil:
 		res.Reason = fmt.Sprintf("already on best account (%s, %.0f%% remaining)", displayID(best.Record), *best.RemainingPct)
-	} else {
+	case best.RemainingPct != nil:
 		res.Reason = fmt.Sprintf("selected %s (%.0f%% remaining via %s)", displayID(best.Record), *best.RemainingPct, strategy)
+	default:
+		res.Reason = fmt.Sprintf("selected %s", displayID(best.Record))
 	}
 	return res
 }
@@ -220,6 +238,7 @@ func evaluateCandidate(
 	bucketFilter string,
 	minPct float64,
 	minInclusive bool,
+	includeAPIKey bool,
 ) Candidate {
 	c := Candidate{
 		Record: acct,
@@ -232,6 +251,21 @@ func evaluateCandidate(
 	}
 	if acct.Quarantined {
 		c.SkipReason = "quarantined"
+		return c
+	}
+
+	if IsAPIKeyAccount(acct) {
+		if !includeAPIKey {
+			c.SkipReason = "api-key account (opt-in required)"
+			return c
+		}
+		if q, ok := quotas[acct.ID]; ok && isAuthError(q.Error) {
+			c.SkipReason = "unauthenticated"
+			return c
+		}
+		c.Eligible = true
+		c.Healthy = true
+		c.APIKeyFallback = true
 		return c
 	}
 
@@ -346,6 +380,19 @@ func candidateBefore(a, b Candidate, strategy Strategy) bool {
 		return a.Eligible
 	}
 	if a.Eligible {
+		// Subscription/OAuth accounts ALWAYS rank ahead of pay-per-token API-key fallbacks.
+		if a.APIKeyFallback != b.APIKeyFallback {
+			return !a.APIKeyFallback
+		}
+		if a.APIKeyFallback && b.APIKeyFallback {
+			if a.Record.Priority != b.Record.Priority {
+				return a.Record.Priority > b.Record.Priority
+			}
+			if a.Active != b.Active {
+				return a.Active
+			}
+			return compareIdentity(a.Record, b.Record)
+		}
 		// Healthy (fresh, no error) always beats stale/errored cached fallback.
 		if a.Healthy != b.Healthy {
 			return a.Healthy
@@ -487,7 +534,14 @@ func SelectRotation(
 	if activeID != "" {
 		for _, acct := range accounts {
 			if acct.ID == activeID {
-				activeCand := evaluateCandidate(acct, quotas, activeID, bucketFilter, 0, true)
+				if IsAPIKeyAccount(acct) {
+					if !force {
+						decision.Reason = "active account is API-key (pass --force to rotate away)"
+						return decision
+					}
+					break
+				}
+				activeCand := evaluateCandidate(acct, quotas, activeID, bucketFilter, 0, true, opts.IncludeAPIKey)
 				if activeCand.RemainingPct != nil && activeCand.Healthy {
 					decision.CurrentRem = *activeCand.RemainingPct
 					if !force && *activeCand.RemainingPct > float64(thresholdPct) {
@@ -514,7 +568,17 @@ func SelectRotation(
 	rankOpts.MinInclusive = true
 
 	bestRes := SelectBest(provName, others, quotas, "", rankOpts)
-	if !bestRes.Found || bestRes.Best == nil || bestRes.Best.RemainingPct == nil {
+	if !bestRes.Found || bestRes.Best == nil {
+		decision.Reason = fmt.Sprintf("no eligible backup account with >= %d%% remaining quota", minBackupPct)
+		return decision
+	}
+	if bestRes.Best.APIKeyFallback {
+		decision.ShouldSwitch = true
+		decision.TargetID = bestRes.Best.Record.ID
+		decision.Reason = fmt.Sprintf("selected %s (api-key fallback)", bestRes.Best.Record.ID)
+		return decision
+	}
+	if bestRes.Best.RemainingPct == nil {
 		decision.Reason = fmt.Sprintf("no eligible backup account with >= %d%% remaining quota", minBackupPct)
 		return decision
 	}

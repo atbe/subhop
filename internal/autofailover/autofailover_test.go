@@ -568,3 +568,180 @@ func TestShouldHealStaleTokenDrift(t *testing.T) {
 		t.Fatalf("unexpected ExhaustedAccountIDs: %+v", exhausted)
 	}
 }
+
+func TestEvaluateAPIKeyLastResortAndAutoReturnToOAuth(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	accts := []store.AccountRecord{
+		{ID: "oauth1", Provider: "claude", Alias: "work", Email: "work@example.com", AuthMethod: "claude.ai", Plan: "max"},
+		{ID: "oauth2", Provider: "claude", Alias: "personal", Email: "personal@example.com", AuthMethod: "claude.ai", Plan: "pro"},
+		{ID: "api1", Provider: "claude", Alias: "api-fallback", Email: "api-key:abcd1234", AuthMethod: "api-key", Plan: "api-key"},
+	}
+	basePolicy := Policy{
+		Enabled:       true,
+		Strategy:      rank.StrategyMostHeadroom,
+		TriggerPct:    1,
+		MinPct:        5,
+		MinGainPct:    5,
+		Cooldown:      5 * time.Minute,
+		IncludeAPIKey: true,
+	}
+
+	t.Run("api key ignored when IncludeAPIKey is false", func(t *testing.T) {
+		pol := basePolicy
+		pol.IncludeAPIKey = false
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 0, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, pol)
+		if dec.ShouldSwitch || dec.Action != ActionHoldNoCandidate {
+			t.Fatalf("expected ActionHoldNoCandidate when IncludeAPIKey=false, got %+v", dec)
+		}
+	})
+
+	t.Run("oauth preferred over api key when oauth backup has headroom", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 40, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, basePolicy)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "oauth2" {
+			t.Fatalf("expected switch to oauth2 before api1, got %+v", dec)
+		}
+	})
+
+	t.Run("fails over to api key as last resort when all oauth accounts are exhausted", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 2, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, basePolicy)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "api1" || dec.TargetPct != nil {
+			t.Fatalf("expected last-resort switch to api1, got %+v", dec)
+		}
+	})
+
+	t.Run("holds on api key while all oauth accounts remain below recovery floor", func(t *testing.T) {
+		// Default return floor = max(MinPct=5, TriggerPct+MinGainPct=6) = 6%.
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 5, ""), // below 6% return floor
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "api1", ProviderState{}, basePolicy)
+		if dec.ShouldSwitch || dec.Action != ActionHoldHealthy {
+			t.Fatalf("expected hold on api1 while oauth below return floor, got %+v", dec)
+		}
+	})
+
+	t.Run("holds on api key if oauth snapshot is stale", func(t *testing.T) {
+		stale := makeSnap("claude", "oauth2", 90, "429")
+		stale.Stale = true
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": stale,
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "api1", ProviderState{}, basePolicy)
+		if dec.ShouldSwitch || dec.Action != ActionHoldHealthy {
+			t.Fatalf("expected hold on api1 when oauth recovery reading is stale, got %+v", dec)
+		}
+	})
+
+	t.Run("respects cooldown before returning from api key to recovered oauth", func(t *testing.T) {
+		recent := now.Add(-2 * time.Minute)
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 100, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "api1", ProviderState{LastSwitchAt: &recent}, basePolicy)
+		if dec.ShouldSwitch || dec.Action != ActionHoldCooldown {
+			t.Fatalf("expected ActionHoldCooldown before returning to oauth2, got %+v", dec)
+		}
+	})
+
+	t.Run("automatically returns from api key to best recovered oauth once cooldown elapsed", func(t *testing.T) {
+		old := now.Add(-10 * time.Minute)
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 30, ""),
+			"oauth2": makeSnap("claude", "oauth2", 100, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "api1", ProviderState{LastSwitchAt: &old}, basePolicy)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "oauth2" || dec.TargetPct == nil || *dec.TargetPct != 100 {
+			t.Fatalf("expected automatic return to oauth2 (100%%), got %+v", dec)
+		}
+	})
+
+	t.Run("does not leave manually selected api key when IncludeAPIKey is false", func(t *testing.T) {
+		pol := basePolicy
+		pol.IncludeAPIKey = false
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 100, ""),
+			"oauth2": makeSnap("claude", "oauth2", 100, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "api1", ProviderState{}, pol)
+		if dec.ShouldSwitch || dec.Action != ActionHoldHealthy {
+			t.Fatalf("expected hold on manually active api1 when IncludeAPIKey=false, got %+v", dec)
+		}
+	})
+
+	t.Run("still returns from auto-selected api key even after IncludeAPIKey is turned off", func(t *testing.T) {
+		pol := basePolicy
+		pol.IncludeAPIKey = false
+		old := now.Add(-10 * time.Minute)
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			"oauth2": makeSnap("claude", "oauth2", 80, ""),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		pstate := ProviderState{LastSwitchAt: &old, LastToID: "api1"}
+		dec := Evaluate(now, "claude", accts, q, "api1", pstate, pol)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "oauth2" || !dec.ActiveIsAPIKey || dec.TargetIsAPIKey {
+			t.Fatalf("expected auto-selected api1 to return to recovered oauth2 even when IncludeAPIKey=false, got %+v", dec)
+		}
+		st := NewState()
+		RecordSwitch(&st, now, dec, 0)
+		if len(st.History) != 1 || !st.History[0].FromAPIKey || st.History[0].ToAPIKey {
+			t.Fatalf("expected Event.FromAPIKey=true ToAPIKey=false, got %+v", st.History)
+		}
+	})
+
+	t.Run("fails closed before paid api key when an enabled oauth backup has unknown quota", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 0, ""),
+			// oauth2 missing/errored -> unknown headroom
+			"oauth2": makeSnap("claude", "oauth2", 0, "HTTP 500"),
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, basePolicy)
+		if dec.ShouldSwitch || dec.Action != ActionHoldNoCandidate {
+			t.Fatalf("expected fail-closed hold when oauth2 quota is unknown, got %+v", dec)
+		}
+	})
+
+	t.Run("falls back to api key cleanly when effectiveFloor exceeds 100", func(t *testing.T) {
+		pol := basePolicy
+		pol.TriggerPct = 1
+		pol.MinGainPct = 100 // active=1% + 100% -> effectiveFloor=101%
+		q := map[string]provider.QuotaSnapshot{
+			"oauth1": makeSnap("claude", "oauth1", 1, ""),
+			"oauth2": makeSnap("claude", "oauth2", 100, ""), // cannot satisfy 101%
+			"api1":   {Provider: "claude", AccountID: "api1", Plan: "api-key", Source: "api-key"},
+		}
+		dec := Evaluate(now, "claude", accts, q, "oauth1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.Action != ActionSwitch || dec.TargetID != "api1" || !dec.TargetIsAPIKey {
+			t.Fatalf("expected api1 fallback when effectiveFloor=101%%, got %+v", dec)
+		}
+		st := NewState()
+		RecordSwitch(&st, now, dec, 0)
+		if len(st.History) != 1 || st.History[0].FromAPIKey || !st.History[0].ToAPIKey {
+			t.Fatalf("expected Event.FromAPIKey=false ToAPIKey=true, got %+v", st.History)
+		}
+	})
+}

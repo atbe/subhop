@@ -44,6 +44,7 @@ type Settings struct {
 	AutoMaxSwitchesPerHour int    `json:"auto_max_switches_per_hour"`
 	AutoIntervalSec        int    `json:"auto_interval_sec"`
 	AutoFailoverReload     bool   `json:"auto_failover_reload"`
+	AutoIncludeAPIKey      bool   `json:"auto_include_api_key,omitempty"`
 }
 
 // DefaultSettings returns safe baseline settings.
@@ -194,6 +195,9 @@ func (s Settings) Normalize() Settings {
 	}
 	if v, ok := envBool(os.Getenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES")); ok {
 		s.ClaudeAutoApproveMoves = v
+	}
+	if v, ok := envBool(os.Getenv("SUBHOP_AUTO_INCLUDE_API_KEY")); ok {
+		s.AutoIncludeAPIKey = v
 	}
 	if layout := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT"))); layout != "" {
 		switch layout {

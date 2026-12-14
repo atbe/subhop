@@ -178,11 +178,27 @@ func (c *UsageCache) Reserve(ctx context.Context, keys []string, freshnessFloor 
 
 	for _, key := range keys {
 		entry := doc.Entries[key]
+		// Compute effective freshness floor before deciding whether cached LastGood is expired.
+		effectiveFloor := freshnessFloor
+		if entry.PollIntervalSec > effectiveFloor.Seconds() {
+			effectiveFloor = time.Duration(entry.PollIntervalSec * float64(time.Second))
+		}
+		lastGoodExpired := entry.LastGood != nil && effectiveFloor > 0 && now.Sub(entry.LastGood.FetchedAt) >= effectiveFloor
+
+		active429 := is429BackoffActive(entry, now)
+		activeLease := !force && entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil)
+		activeBackoff := !force && entry.BackoffUntil != nil && now.Before(*entry.BackoffUntil)
+		stillFresh := !force && entry.LastGood != nil && now.Sub(entry.LastGood.FetchedAt) < effectiveFloor
+
 		if entry.LastGood != nil {
 			snap := *entry.LastGood
 			if entry.LastError != "" {
 				snap.Stale = true
 				snap.Error = entry.LastError
+			} else if lastGoodExpired && (active429 || activeLease || activeBackoff) {
+				// Expired sample returned without refreshing (another collector's lease or backoff):
+				// mark Stale so failover policies never act on an arbitrarily old reading as fresh.
+				snap.Stale = true
 			}
 			if entry.BackoffUntil != nil && now.Before(*entry.BackoffUntil) {
 				snap.BackoffUntil = entry.BackoffUntil
@@ -191,23 +207,19 @@ func (c *UsageCache) Reserve(ctx context.Context, keys []string, freshnessFloor 
 		}
 
 		// Active server HTTP 429 backoff: NEVER bypass, even on explicit force refresh.
-		if is429BackoffActive(entry, now) {
+		if active429 {
 			continue
 		}
 		// Active lease held by another collector: never double-fetch unless explicitly forced.
-		if !force && entry.ClaimUntil != nil && now.Before(*entry.ClaimUntil) {
+		if activeLease {
 			continue
 		}
 		// Active non-429 backoff window: honor backoff unless explicitly forced.
-		if !force && entry.BackoffUntil != nil && now.Before(*entry.BackoffUntil) {
+		if activeBackoff {
 			continue
 		}
 		// Freshness floor (and persisted AIMD interval if larger).
-		effectiveFloor := freshnessFloor
-		if entry.PollIntervalSec > effectiveFloor.Seconds() {
-			effectiveFloor = time.Duration(entry.PollIntervalSec * float64(time.Second))
-		}
-		if !force && entry.LastGood != nil && now.Sub(entry.LastGood.FetchedAt) < effectiveFloor {
+		if stillFresh {
 			continue
 		}
 
