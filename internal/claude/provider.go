@@ -1248,8 +1248,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		res.Warnings = append(res.Warnings, fmt.Sprintf("switch succeeded but clearing journal failed: %v", err))
 	}
 	if approveMoves && !isLockLost(triad) {
-		if serr := p.syncDisableAccountDialogLocked(cp, func() bool { return isLockLost(triad) }); serr != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude settings.json %s: %v", claudeDisableAccountDialogEnv, redactSecrets(serr, secrets...)))
+		if serr := p.syncSwitchDialogEnvLocked(cp, func() bool { return isLockLost(triad) }); serr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude settings.json switch-dialog env: %v", redactSecrets(serr, secrets...)))
 		}
 	}
 
@@ -1366,6 +1366,11 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 		mergedSettings, _, err := mergeSettingsAPIKeyHelper(freshSettings.RawBytes, plan.desiredHelperCmd)
 		if err != nil {
 			return fmt.Errorf("merge claude settings.json: %w", err)
+		}
+		if plan.approveMoves {
+			if withEnv, changed, envErr := mergeSettingsSwitchDialogEnvPayload(mergedSettings); envErr == nil && changed {
+				mergedSettings = withEnv
+			}
 		}
 		perm := freshSettings.Perm
 		if perm == 0 {
@@ -1538,6 +1543,11 @@ func (p *Provider) applyOAuthLiveWrites(ctx context.Context, plan liveWritePlan)
 			mergedSettings, _, err := mergeSettingsAPIKeyHelper(freshSettings.RawBytes, "")
 			if err != nil {
 				return fmt.Errorf("remove apiKeyHelper from claude settings.json: %w", err)
+			}
+			if plan.approveMoves {
+				if withEnv, changed, envErr := mergeSettingsSwitchDialogEnvPayload(mergedSettings); envErr == nil && changed {
+					mergedSettings = withEnv
+				}
 			}
 			perm := freshSettings.Perm
 			if perm == 0 {
@@ -2700,27 +2710,35 @@ func (p *Provider) checkClaudeAccountDialog(cp ClaudePaths, live *LiveCredential
 
 	if info, err := os.Lstat(cp.SettingsFile); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
+			var missing []string
 			if raw, rerr := readSettingsFileFollowReadOnly(cp.SettingsFile); rerr == nil {
-				if enabled, derr := settingsHasDisableAccountDialog(raw); derr == nil && enabled {
-					return provider.DoctorCheck{
-						Name:   "claude.account_dialog",
-						Status: "ok",
-						Detail: "settings.json (symlink) sets env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG to prevent account-mismatch prompts",
-					}, true
+				if m, derr := settingsMissingSwitchDialogEnvVars(raw); derr == nil {
+					if len(m) == 0 {
+						return provider.DoctorCheck{
+							Name:   "claude.account_dialog",
+							Status: "ok",
+							Detail: fmt.Sprintf("settings.json (symlink) sets %s to prevent switch-blocking prompts", strings.Join(claudeSwitchDialogEnvVars, ", ")),
+						}, true
+					}
+					missing = m
 				}
+			}
+			missingDesc := strings.Join(claudeSwitchDialogEnvVars, ", ")
+			if len(missing) > 0 {
+				missingDesc = strings.Join(missing, ", ")
 			}
 			return provider.DoctorCheck{
 				Name:        "claude.account_dialog",
 				Status:      "warn",
-				Detail:      "settings.json is a symlink without env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG enabled; subhop refuses to write through symlinks",
-				Remediation: "Use a regular file for ~/.claude/settings.json, or add \"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\": \"1\" under \"env\" in the symlink target and restart running Claude Code sessions",
+				Detail:      fmt.Sprintf("settings.json is a symlink without switch-dialog env var(s) enabled (%s); subhop refuses to write through symlinks", missingDesc),
+				Remediation: fmt.Sprintf("Use a regular file for ~/.claude/settings.json, or set %s to \"1\" under \"env\" in the symlink target", missingDesc),
 			}, true
 		}
 		if !info.Mode().IsRegular() {
 			return provider.DoctorCheck{
 				Name:        "claude.account_dialog",
 				Status:      "warn",
-				Detail:      "settings.json is not a regular file; subhop cannot set env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
+				Detail:      "settings.json is not a regular file; subhop cannot set Claude switch-dialog env vars",
 				Remediation: "Replace ~/.claude/settings.json with a regular JSON file, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
 			}, true
 		}
@@ -2728,7 +2746,7 @@ func (p *Provider) checkClaudeAccountDialog(cp ClaudePaths, live *LiveCredential
 		return provider.DoctorCheck{
 			Name:        "claude.account_dialog",
 			Status:      "warn",
-			Detail:      fmt.Sprintf("cannot inspect settings.json for %s: %v", claudeDisableAccountDialogEnv, redactSecrets(err)),
+			Detail:      fmt.Sprintf("cannot inspect settings.json for Claude switch-dialog env vars: %v", redactSecrets(err)),
 			Remediation: "Verify permissions on ~/.claude/settings.json, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
 		}, true
 	}
@@ -2738,31 +2756,31 @@ func (p *Provider) checkClaudeAccountDialog(cp ClaudePaths, live *LiveCredential
 		return provider.DoctorCheck{
 			Name:        "claude.account_dialog",
 			Status:      "warn",
-			Detail:      fmt.Sprintf("settings.json is unreadable; cannot verify %s: %v", claudeDisableAccountDialogEnv, redactSecrets(err)),
+			Detail:      fmt.Sprintf("settings.json is unreadable; cannot verify Claude switch-dialog env vars: %v", redactSecrets(err)),
 			Remediation: "Verify readability and size of ~/.claude/settings.json, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
 		}, true
 	}
-	enabled, err := settingsHasDisableAccountDialog(raw)
+	missing, err := settingsMissingSwitchDialogEnvVars(raw)
 	if err != nil {
 		return provider.DoctorCheck{
 			Name:        "claude.account_dialog",
 			Status:      "warn",
-			Detail:      fmt.Sprintf("settings.json is corrupt or has non-object env; cannot set %s", claudeDisableAccountDialogEnv),
+			Detail:      "settings.json is corrupt or has non-object env; cannot set Claude switch-dialog env vars",
 			Remediation: "Fix JSON syntax in ~/.claude/settings.json, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
 		}, true
 	}
-	if !enabled {
+	if len(missing) > 0 {
 		return provider.DoctorCheck{
 			Name:        "claude.account_dialog",
 			Status:      "warn",
-			Detail:      "settings.json does not set env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1; live OAuth <-> API-key switches can block Claude Code sessions with an account-mismatch prompt",
-			Remediation: "Run `subhop config set claude_auto_approve_moves true` (or `subhop use`) to sync settings.json, then restart already-running Claude Code sessions",
+			Detail:      fmt.Sprintf("settings.json does not enable switch-dialog suppression env var(s): %s; live switches or API-key failover can block Claude Code sessions with interactive prompts", strings.Join(missing, ", ")),
+			Remediation: "Run `subhop config set claude_auto_approve_moves true` (or `subhop use`) to sync unset vars in settings.json, or set explicitly disabled vars to \"1\" under \"env\"",
 		}, true
 	}
 	return provider.DoctorCheck{
 		Name:   "claude.account_dialog",
 		Status: "ok",
-		Detail: "settings.json sets env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG to prevent account-mismatch prompts",
+		Detail: fmt.Sprintf("settings.json sets %s to prevent switch-blocking prompts", strings.Join(claudeSwitchDialogEnvVars, ", ")),
 	}, true
 }
 

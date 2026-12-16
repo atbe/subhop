@@ -1163,8 +1163,10 @@ exit 0
 		t.Fatalf("expected host settings.json content copied into session dir, got %s", string(sessSettingsBytes))
 	}
 	sessEnv, _ := sessSettingsDoc["env"].(map[string]any)
-	if sessEnv["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] != "1" {
-		t.Fatalf("expected mirrored host CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 in session dir, got %s", string(sessSettingsBytes))
+	for _, k := range claudeSwitchDialogEnvVars {
+		if sessEnv[k] != "1" {
+			t.Fatalf("expected mirrored/synced %s=1 in session dir, got %s", k, string(sessSettingsBytes))
+		}
 	}
 	sessCfg := te.readJSONMap(t, filepath.Join(sessDir, ".claude.json"))
 	if _, ok := sessCfg["mcpServers"]; !ok {

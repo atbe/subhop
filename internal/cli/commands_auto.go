@@ -746,7 +746,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 
 	if !opts.DryRun {
 		// Proactively sync local provider config (e.g. Claude approvedAccountMoves
-		// and settings.json env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG) after failover
+		// and settings.json switch-dialog suppression env vars) after failover
 		// decisions so upgrades converge on the first tick without delaying switches.
 		for _, p := range ps {
 			if sp, ok := p.(provider.AccountSyncProvider); ok {

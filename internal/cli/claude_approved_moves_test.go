@@ -371,8 +371,11 @@ func TestCLIConfigToggleAndEnvOverrideForClaudeAutoApproveMoves(t *testing.T) {
 		reEnabledMoves["login:uuid-d2:org-d2>login:uuid-d1:org-d1"] != true {
 		t.Fatalf("expected immediate sync on `config set claude_auto_approve_moves true`, got %v", reEnabledMoves)
 	}
-	if got := readCLISettingsEnv(t, home)["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]; got != "1" {
-		t.Fatalf("expected settings.json env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 on re-enable, got %q", got)
+	envAfterReEnable := readCLISettingsEnv(t, home)
+	for _, k := range []string{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "DISABLE_COST_WARNINGS"} {
+		if got := envAfterReEnable[k]; got != "1" {
+			t.Fatalf("expected settings.json env.%s=1 on re-enable, got %q", k, got)
+		}
 	}
 }
 
@@ -410,7 +413,7 @@ func TestCLIAutoTickSyncsClaudeAccountDialogSetting(t *testing.T) {
 		t.Fatalf("add at1 rc=%d err=%s", rc, errBuf.String())
 	}
 
-	// Verify `subhop add --provider claude --api-key` proactively sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG.
+	// Verify `subhop add --provider claude --api-key` proactively sets all switch-dialog suppression env vars.
 	settingsPath := filepath.Join(home, ".claude", "settings.json")
 	if err := os.Remove(settingsPath); err != nil && !os.IsNotExist(err) {
 		t.Fatalf("remove settings.json: %v", err)
@@ -421,11 +424,14 @@ func TestCLIAutoTickSyncsClaudeAccountDialogSetting(t *testing.T) {
 	if rc := Run(ctx, app, []string{"add", "--provider", "claude", "--api-key", "--alias", "at-api"}); rc != 0 {
 		t.Fatalf("add --api-key rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
 	}
-	if got := readCLISettingsEnv(t, home)["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]; got != "1" {
-		t.Fatalf("expected add --api-key to sync CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, got %q", got)
+	envAfterAdd := readCLISettingsEnv(t, home)
+	for _, k := range []string{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "DISABLE_COST_WARNINGS"} {
+		if got := envAfterAdd[k]; got != "1" {
+			t.Fatalf("expected add --api-key to sync %s=1, got %q", k, got)
+		}
 	}
 
-	// Simulate an existing host upgrading subhop before settings.json has the env flag.
+	// Simulate an existing host upgrading subhop before settings.json has the env flags.
 	if err := os.Remove(settingsPath); err != nil && !os.IsNotExist(err) {
 		t.Fatalf("remove settings.json: %v", err)
 	}
@@ -440,13 +446,16 @@ func TestCLIAutoTickSyncsClaudeAccountDialogSetting(t *testing.T) {
 		t.Fatalf("expected auto tick --dry-run not to create settings.json, stat err=%v", err)
 	}
 
-	// Live tick proactively syncs settings.json env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1".
+	// Live tick proactively syncs all switch-dialog suppression env vars in settings.json.
 	out.Reset()
 	errBuf.Reset()
 	if rc := Run(ctx, app, []string{"auto", "tick", "--provider", "claude", "--json"}); rc != 0 {
 		t.Fatalf("auto tick rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
 	}
-	if got := readCLISettingsEnv(t, home)["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]; got != "1" {
-		t.Fatalf("expected auto tick to sync CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, got %q", got)
+	envAfterTick := readCLISettingsEnv(t, home)
+	for _, k := range []string{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "DISABLE_COST_WARNINGS"} {
+		if got := envAfterTick[k]; got != "1" {
+			t.Fatalf("expected auto tick to sync %s=1, got %q", k, got)
+		}
 	}
 }
