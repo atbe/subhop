@@ -174,6 +174,12 @@ func compactWhoamiQuota(q *provider.QuotaSnapshot, now time.Time) string {
 	if q == nil {
 		return ""
 	}
+	if isPayGoQuota(q) {
+		if q.Error != "" {
+			return "(" + classifyQuotaError(q.Error, q.BackoffUntil, now) + ")"
+		}
+		return "(pay-as-you-go)"
+	}
 	if q.Error != "" && len(q.Buckets) == 0 {
 		return "(" + classifyQuotaError(q.Error, q.BackoffUntil, now) + ")"
 	}

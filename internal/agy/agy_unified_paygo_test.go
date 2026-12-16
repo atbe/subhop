@@ -959,3 +959,166 @@ func TestSameAccountUnifiedMigrationPreservesVaultAndBackupRetentionRollback(t *
 		t.Fatalf("expected BackupRetention=1 rollback to restore both token files cleanly: leg=(%q,%v) uni=(%q,%v)", gotLeg, errLeg, gotUni, errUni)
 	}
 }
+
+func TestFetchQuotaPayGoSanitizesLegacyPoisonedCacheOnHitErrorAndUpgrade(t *testing.T) {
+	ctx := context.Background()
+	p, _ := newTestProvider(t, &mockKeyring{available: true})
+
+	now := time.Now().UTC()
+	p.SetClock(func() time.Time { return now })
+
+	var lcaHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "loadCodeAssist"):
+			lcaHits.Add(1)
+			_, _ = w.Write([]byte(`{"allowedTiers":[{"id":"standard-tier","isDefault":true}]}`))
+		case strings.Contains(r.URL.Path, "token"):
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	p.quota.dailyBase = srv.URL + "/v1internal"
+	p.quota.prodBase = srv.URL + "/v1internal"
+	p.quota.tokenURL = srv.URL + "/token"
+	p.quota.baseClient = srv.Client()
+
+	pct100 := 100.0
+	poisonedBuckets := []provider.Bucket{
+		{ID: "gemini-3-pro", Group: "Gemini Models", RemainingPct: 100},
+		{ID: "claude-sonnet", Group: "All Models", RemainingPct: 100},
+	}
+
+	// Case A: fresh cache hit for an already-classified PayGo account strips poisoned legacy buckets.
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paygoTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.paygo-hit", RefreshToken: "1//paygo-hit", Expiry: now.Add(time.Hour).Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		ProjectID:    "gcp-paygo-proj",
+		Region:       "global",
+		IDTokenEmail: "paygo-hit@example.com",
+	}
+	recPayGo, err := p.storeTokenLocked(reg, paygoTF, "paygo-hit", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recPayGo.Plan = PlanPayGo
+	reg.UpsertAccount(recPayGo)
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	keyA := provider.CacheKey("agy", recPayGo.ID)
+	if err := p.cache.RecordSuccess(ctx, keyA, "", provider.QuotaSnapshot{
+		Provider:      "agy",
+		AccountID:     recPayGo.ID,
+		Plan:          PlanPayGo,
+		Source:        "api",
+		FetchedAt:     now,
+		Buckets:       poisonedBuckets,
+		BindingRemPct: &pct100,
+		LimitingGroup: "Gemini Models",
+	}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	snapA, err := p.FetchQuotaWithForce(ctx, recPayGo, false, false)
+	if err != nil {
+		t.Fatalf("cache-hit FetchQuotaWithForce: %v", err)
+	}
+	if snapA.Plan != PlanPayGo || snapA.Source != PlanPayGo || len(snapA.Buckets) != 0 || snapA.BindingRemPct != nil {
+		t.Fatalf("expected sanitized PayGo cache hit, got %+v", snapA)
+	}
+
+	// Case B: forced refresh failure on a PayGo account with poisoned stale cache strips buckets on error fallback.
+	badPayGoTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.expired", RefreshToken: "", Expiry: now.Add(-time.Hour).Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		ProjectID:    "gcp-paygo-err",
+		Region:       "global",
+		IDTokenEmail: "paygo-err@example.com",
+	}
+	recErr, err := p.storeTokenLocked(reg, badPayGoTF, "paygo-err", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recErr.Plan = PlanPayGo
+	reg.UpsertAccount(recErr)
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		t.Fatal(err)
+	}
+	keyB := provider.CacheKey("agy", recErr.ID)
+	if err := p.cache.RecordSuccess(ctx, keyB, "", provider.QuotaSnapshot{
+		Provider:      "agy",
+		AccountID:     recErr.ID,
+		Plan:          PlanPayGo,
+		Source:        "api",
+		FetchedAt:     now.Add(-2 * time.Hour),
+		Buckets:       poisonedBuckets,
+		BindingRemPct: &pct100,
+		LimitingGroup: "Gemini Models",
+	}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	snapB, errB := p.FetchQuotaWithForce(ctx, recErr, false, true)
+	if errB == nil {
+		t.Fatalf("expected error for expired PayGo token without refresh_token")
+	}
+	if !snapB.Stale || snapB.Plan != PlanPayGo || len(snapB.Buckets) != 0 || snapB.BindingRemPct != nil || snapB.Error == "" {
+		t.Fatalf("expected sanitized stale error PayGo snapshot, got %+v", snapB)
+	}
+
+	// Case C: legacy upgrade where accounts.json has AuthMethod="gcp", Plan="" and usage-cache.json
+	// has a fresh unclassified entry (Plan="") with synthetic 100% buckets: non-forced FetchQuota
+	// immediately classifies via loadCodeAssist, persists Plan="paygo", and overwrites the cache.
+	upgradeTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.upgrade", RefreshToken: "1//upgrade", Expiry: now.Add(time.Hour).Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		ProjectID:    "gcp-upgrade-proj",
+		Region:       "global",
+		IDTokenEmail: "paygo-upgrade@example.com",
+	}
+	recUpgrade, err := p.storeTokenLocked(reg, upgradeTF, "paygo-upgrade", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recUpgrade.Plan = ""
+	reg.UpsertAccount(recUpgrade)
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		t.Fatal(err)
+	}
+	keyC := provider.CacheKey("agy", recUpgrade.ID)
+	if err := p.cache.RecordSuccess(ctx, keyC, "", provider.QuotaSnapshot{
+		Provider:      "agy",
+		AccountID:     recUpgrade.ID,
+		Plan:          "",
+		Source:        "api",
+		FetchedAt:     now,
+		Buckets:       poisonedBuckets,
+		BindingRemPct: &pct100,
+		LimitingGroup: "Gemini Models",
+	}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	snapC, err := p.FetchQuotaWithForce(ctx, recUpgrade, false, false)
+	if err != nil {
+		t.Fatalf("upgrade FetchQuotaWithForce: %v", err)
+	}
+	if lcaHits.Load() != 1 || snapC.Plan != PlanPayGo || snapC.Source != PlanPayGo || len(snapC.Buckets) != 0 || snapC.BindingRemPct != nil {
+		t.Fatalf("expected upgrade path to classify PayGo immediately: lcaHits=%d snap=%+v", lcaHits.Load(), snapC)
+	}
+	regAfter, err := p.vault.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, ok := regAfter.FindAccount("agy", recUpgrade.ID)
+	if !ok || persisted.Plan != PlanPayGo {
+		t.Fatalf("expected persisted Plan=%q after upgrade classification, got %+v", PlanPayGo, persisted)
+	}
+}

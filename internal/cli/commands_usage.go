@@ -113,7 +113,9 @@ func (a *App) loadQuotas(
 		if a.Cache != nil {
 			for _, t := range tasks {
 				if snap, ok, err := a.Cache.Get(ctx, t.key); err == nil && ok && snap != nil {
-					quotas[t.key] = *snap
+					snapCopy := *snap
+					sanitizePayGoQuota(t.acct, &snapCopy)
+					quotas[t.key] = snapCopy
 				} else if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok && entry.LastError != "" {
 					quotas[t.key] = provider.QuotaSnapshot{
 						Provider:     t.acct.Provider,
@@ -222,8 +224,10 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 				snap.Error = msg
 			}
 			snap.Stale = true
+			sanitizePayGoQuota(t.acct, &snap)
 			return &snap, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
 		}
+		sanitizePayGoQuota(t.acct, &snap)
 		if snap.BindingRemPct == nil && len(snap.Buckets) > 0 {
 			rem, grp := provider.ComputeBinding(snap.Buckets)
 			snap.BindingRemPct = rem
@@ -262,6 +266,7 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 	if len(toFetch) == 0 {
 		if snap, ok := cached[t.key]; ok {
 			snap.Source = "cache"
+			sanitizePayGoQuota(t.acct, &snap)
 			return &snap, ""
 		}
 		if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok {
@@ -291,6 +296,7 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 			prev.Stale = true
 			prev.Error = msg
 			prev.BackoffUntil = backoff
+			sanitizePayGoQuota(t.acct, &prev)
 			return &prev, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
 		}
 		return &provider.QuotaSnapshot{
@@ -304,6 +310,7 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 			FetchedAt:    a.now(),
 		}, fmt.Sprintf("%s/%s: %s", t.acct.Provider, t.acct.ID, msg)
 	}
+	sanitizePayGoQuota(t.acct, &snap)
 	if snap.BindingRemPct == nil && len(snap.Buckets) > 0 {
 		rem, grp := provider.ComputeBinding(snap.Buckets)
 		snap.BindingRemPct = rem
@@ -372,10 +379,11 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 			var qPtr *provider.QuotaSnapshot
 			if q, ok := quotas[k]; ok {
 				qCopy := q
-				qPtr = &qCopy
-				if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(q.Plan) != "" {
-					acct.Plan = strings.TrimSpace(q.Plan)
+				if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(qCopy.Plan) != "" {
+					acct.Plan = strings.TrimSpace(qCopy.Plan)
 				}
+				sanitizePayGoQuota(acct, &qCopy)
+				qPtr = &qCopy
 			}
 			rows = append(rows, usageRow{
 				Provider: p.Name(),

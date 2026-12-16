@@ -15,6 +15,7 @@ import (
 
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/rank"
+	"github.com/atbe/subhop/internal/store"
 )
 
 type palette struct {
@@ -266,6 +267,34 @@ func FormatAge(t time.Time, now time.Time) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours())/24)
 }
 
+func isPayGoQuota(q *provider.QuotaSnapshot) bool {
+	if q == nil {
+		return false
+	}
+	plan := strings.ToLower(strings.TrimSpace(q.Plan))
+	src := strings.ToLower(strings.TrimSpace(q.Source))
+	return plan == "paygo" || plan == "gcp-paygo" || src == "paygo"
+}
+
+// sanitizePayGoQuota clears any synthetic per-model buckets left in
+// usage-cache.json by older binaries for GCP Pay-As-You-Go accounts so UI
+// and ranking layers treat them as pay-per-token across all models.
+func sanitizePayGoQuota(acct store.AccountRecord, q *provider.QuotaSnapshot) {
+	if q == nil {
+		return
+	}
+	if !rank.IsPayGoAccount(acct) && !isPayGoQuota(q) {
+		return
+	}
+	q.Plan = "paygo"
+	q.Buckets = nil
+	q.BindingRemPct = nil
+	q.LimitingGroup = ""
+	if strings.TrimSpace(q.Error) == "" {
+		q.Source = "paygo"
+	}
+}
+
 // FormatQuotaReason turns a missing, loading, stale, or failed QuotaSnapshot into a short actionable reason.
 func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 	if q == nil {
@@ -280,11 +309,11 @@ func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 		}
 		return "api-key (pay-per-token)"
 	}
-	if len(q.Buckets) == 0 && (strings.EqualFold(strings.TrimSpace(q.Plan), "paygo") || strings.EqualFold(strings.TrimSpace(q.Source), "paygo")) {
+	if isPayGoQuota(q) {
 		if errReason := classifyQuotaError(q.Error, q.BackoffUntil, now); errReason != "" {
 			return errReason
 		}
-		return "gcp pay-as-you-go (pay-per-token)"
+		return "all models (pay-as-you-go)"
 	}
 	errReason := classifyQuotaError(q.Error, q.BackoffUntil, now)
 	if len(q.Buckets) > 0 && q.Stale {
@@ -409,7 +438,7 @@ func sanitizeSingleLine(s string) string {
 // RenderCompactSlotSummary renders a concise inline quota badge (e.g. "████░░ 76% 6d")
 // for single-line collapsed account rows on short terminals.
 func RenderCompactSlotSummary(q *provider.QuotaSnapshot, p palette, now time.Time) string {
-	if q == nil || len(q.Buckets) == 0 {
+	if q == nil || len(q.Buckets) == 0 || isPayGoQuota(q) {
 		reason := FormatQuotaReason(q, now)
 		col := p.amber
 		if q == nil || q.Source == "loading" {
@@ -867,7 +896,7 @@ func RenderQuotaLinesForWidth(prov string, q *provider.QuotaSnapshot, p palette,
 		}
 	}
 
-	if q == nil || len(q.Buckets) == 0 {
+	if q == nil || len(q.Buckets) == 0 || isPayGoQuota(q) {
 		reason := FormatQuotaReason(q, now)
 		if compact {
 			maxReason := termWidth - visibleWidth(effIndent)

@@ -515,7 +515,7 @@ func fuzzyMatchSlot(s provider.Slot, query string) bool {
 }
 
 func slotRemainingPct(s provider.Slot) (float64, bool) {
-	if s.Quota == nil {
+	if s.Quota == nil || isPayGoQuota(s.Quota) {
 		return 0, false
 	}
 	if s.Quota.BindingRemPct != nil {
@@ -530,7 +530,7 @@ func slotRemainingPct(s provider.Slot) (float64, bool) {
 }
 
 func slotEarliestReset(s provider.Slot) (time.Time, bool) {
-	if s.Quota == nil || len(s.Quota.Buckets) == 0 {
+	if s.Quota == nil || len(s.Quota.Buckets) == 0 || isPayGoQuota(s.Quota) {
 		return time.Time{}, false
 	}
 	var earliest time.Time

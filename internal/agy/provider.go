@@ -168,6 +168,20 @@ func isPayGoPlan(plan string) bool {
 	return p == PlanPayGo || p == "gcp-paygo"
 }
 
+// sanitizePayGoSnapshot strips any legacy synthetic per-model quota buckets
+// (e.g. written to usage-cache.json by an older subhop binary) from a GCP
+// Pay-As-You-Go snapshot.
+func sanitizePayGoSnapshot(snap provider.QuotaSnapshot) provider.QuotaSnapshot {
+	snap.Plan = PlanPayGo
+	snap.Buckets = nil
+	snap.BindingRemPct = nil
+	snap.LimitingGroup = ""
+	if strings.TrimSpace(snap.Error) == "" {
+		snap.Source = PlanPayGo
+	}
+	return snap
+}
+
 func pathExistsNoFollow(path string) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
@@ -1241,13 +1255,27 @@ func (p *Provider) freshnessFloor() time.Duration {
 func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (provider.QuotaSnapshot, error) {
 	key := provider.CacheKey("agy", acct.ID)
 	floor := p.freshnessFloor()
-	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, floor, force)
+	reserveForce := force
+	if !reserveForce && acct.AuthMethod == AuthMethodGCP && strings.TrimSpace(acct.Plan) == "" {
+		// Upgrade path: a legacy cache entry written before PayGo tier discovery
+		// has an empty Plan and synthetic 100% per-model buckets. Force one
+		// tier-classification fetch unless backoff is currently active.
+		if entry, ok, peekErr := p.cache.Peek(ctx, key); peekErr == nil && ok &&
+			entry.LastGood != nil && strings.TrimSpace(entry.LastGood.Plan) == "" &&
+			(entry.BackoffUntil == nil || !p.clock().Before(*entry.BackoffUntil)) {
+			reserveForce = true
+		}
+	}
+	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, floor, reserveForce)
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
 	if len(toFetch) == 0 {
 		if snap, ok := cached[key]; ok {
 			snap.Source = "cache"
+			if isPayGoPlan(acct.Plan) || isPayGoPlan(snap.Plan) {
+				snap = sanitizePayGoSnapshot(snap)
+			}
 			return snap, nil
 		}
 		errMsg := "quota fetch deferred by cache lease or rate-limit backoff"
@@ -1317,9 +1345,12 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		if prev, ok := cached[key]; ok {
 			prev.Stale = true
 			prev.Error = fetchErr.Error()
+			if isPayGoPlan(acct.Plan) || isPayGoPlan(prev.Plan) {
+				prev = sanitizePayGoSnapshot(prev)
+			}
 			return prev, fetchErr
 		}
-		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
+		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Plan: acct.Plan, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
 	}
 
 	_ = p.cache.RecordSuccess(ctx, key, lease, snap, floor)

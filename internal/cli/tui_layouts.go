@@ -298,7 +298,7 @@ func windowShortCode(win string) string {
 
 func computeSlotBindingInfo(s provider.Slot, now time.Time) slotBindingInfo {
 	q := s.Quota
-	if q == nil || len(q.Buckets) == 0 {
+	if q == nil || len(q.Buckets) == 0 || isPayGoQuota(q) {
 		return slotBindingInfo{
 			hasQuota:   false,
 			reasonText: FormatQuotaReason(q, now),
@@ -584,7 +584,7 @@ func formatMatrixQuotaLines(s provider.Slot, selected bool, p palette, now time.
 	}
 
 	q := s.Quota
-	if q == nil || len(q.Buckets) == 0 {
+	if q == nil || len(q.Buckets) == 0 || isPayGoQuota(q) {
 		reason := FormatQuotaReason(q, now)
 		col := qPal.amber
 		if q == nil || q.Source == "loading" {
@@ -1354,7 +1354,7 @@ func buildInspectorCard(s provider.Slot, boxW int, maxInnerLines int, p palette,
 	}
 
 	// Detailed quota lines inside inspector
-	if s.Quota != nil && len(s.Quota.Buckets) > 0 {
+	if s.Quota != nil && len(s.Quota.Buckets) > 0 && !isPayGoQuota(s.Quota) {
 		inner = append(inner, "__BOX_DIVIDER__")
 		groups := groupQuotaBuckets(s.Record.Provider, s.Quota.Buckets)
 		for _, g := range groups {
@@ -1651,7 +1651,7 @@ func buildBentoCard(idx int, s provider.Slot, selected bool, cardW int, p palett
 
 	var inner []string
 	q := s.Quota
-	if q == nil || len(q.Buckets) == 0 {
+	if q == nil || len(q.Buckets) == 0 || isPayGoQuota(q) {
 		col := qPal.amber
 		if q == nil || q.Source == "loading" {
 			col = qPal.dim

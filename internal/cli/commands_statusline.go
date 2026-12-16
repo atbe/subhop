@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 const (
@@ -165,11 +166,13 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 			Provider: p.Name(),
 			LoggedIn: loggedIn,
 		}
+		var activeRec store.AccountRecord
 		if loggedIn {
 			entry.AccountID = strings.TrimSpace(live.MatchedID)
 			entry.Email = strings.TrimSpace(live.Email)
 			if entry.AccountID != "" {
 				if rec, ok := reg.FindAccount(p.Name(), entry.AccountID); ok {
+					activeRec = rec
 					entry.Alias = strings.TrimSpace(rec.Alias)
 					if entry.Email == "" {
 						entry.Email = strings.TrimSpace(rec.Email)
@@ -188,6 +191,7 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 				}
 				if ce.LastGood != nil {
 					snap := *ce.LastGood
+					sanitizePayGoQuota(activeRec, &snap)
 					entry.Cached = true
 					if !snap.FetchedAt.IsZero() {
 						ft := snap.FetchedAt.UTC()

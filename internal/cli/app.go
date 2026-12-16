@@ -690,10 +690,11 @@ func (a *App) buildSlotsWithOptions(
 			if includeUsage && quotas != nil {
 				if snap, ok := quotas[provider.CacheKey(acct.Provider, acct.ID)]; ok {
 					snapCopy := snap
-					q = &snapCopy
-					if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(snap.Plan) != "" {
-						acct.Plan = strings.TrimSpace(snap.Plan)
+					if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(snapCopy.Plan) != "" {
+						acct.Plan = strings.TrimSpace(snapCopy.Plan)
 					}
+					sanitizePayGoQuota(acct, &snapCopy)
+					q = &snapCopy
 				}
 			}
 			slots = append(slots, provider.Slot{
