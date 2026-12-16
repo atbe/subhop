@@ -4,6 +4,12 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.10.1
+
+- Render Antigravity (`agy`) GCP Pay-As-You-Go accounts as a single `all models (pay-as-you-go)` line across all CLI and TUI views and sanitize legacy poisoned `usage-cache.json` snapshots (#18):
+  - Stripped synthetic per-model 100% buckets from PayGo snapshots on cache-hit, stale-error fallback, cache-only, `fetchSingleQuota`, `usage`, `statusline`, and slot-building reads, plus added defense-in-depth guards across `render.go`, `tui_layouts.go`, `whoami --quota`, and TUI headroom/reset sorting.
+  - Triggered one immediate `loadCodeAssist` tier classification on upgrade when an `AuthMethod="gcp"` account with `Plan=""` encounters a fresh unclassified legacy cache entry (respecting active backoff), persisting `Plan="paygo"` and replacing the poisoned cache entry without waiting for TTL expiry.
+
 ## v0.10.0
 
 - Support Claude API-key accounts (`claude`) and opt-in last-resort failover with automatic OAuth return (#15):
