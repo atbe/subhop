@@ -4,6 +4,20 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.10.0
+
+- Support Claude API-key accounts (`claude`) and opt-in last-resort failover with automatic OAuth return (#15):
+  - Added `subhop add claude --api-key` (and stdin/env capture) plus `subhop use`, `subhop status`, `subhop doctor`, and TUI support for API-key-backed Claude accounts alongside OAuth subscriptions.
+  - Wired `settings.json` `apiKeyHelper` hot-swap so running Claude Code sessions pick up API-key switches cleanly, with atomic rollback, isolated `subhop run` config support, and `approvedAccountMoves` exclusion for API-key accounts.
+  - Added opt-in last-resort failover (`--allow-api-key` / `auto_failover.allow_api_key`) that falls back to an API-key account only when every OAuth account is exhausted and returns automatically to OAuth once an OAuth account recovers above the return floor (never bypassing return checks or stranding sessions on pay-per-token billing).
+  - Added formal TLA+ protocol spec `specs/APIKeyFailover.tla` and extended `specs/BestSelection.tla` with buggy counterexamples verified in CI via `everystate`.
+- Support Antigravity CLI (`agy`) unified sign-in storage and GCP Pay-As-You-Go last-resort failover (#17):
+  - Added read/write/switch/rollback support for `agy`'s unified token file (`antigravity-oauth-token-unified`) and session marker (`antigravity-unified-session`), gated on marker presence with symlink/FIFO-safe reads, `Doctor` orphan detection, and `settings.json` GCP project/region fallback.
+  - Classified GCP Pay-As-You-Go accounts via `loadCodeAssist` (failing closed on discovery errors instead of fabricating synthetic 100% buckets), ranked PayGo strictly as opt-in last-resort fallback (`allow_api_key`) behind OAuth subscriptions, and blocked stale-drift auto-heal from restoring PayGo when a healthy OAuth account is available or PayGo has refresh/quota errors.
+  - Treated healthy active PayGo and API-key accounts as healthy for deferred busy-pane and stalled-pane catch-up reloads in `subhop auto tick`.
+- Fixed `subhop reload` and `subhop auto` false double-Escape triggers on Antigravity CLI (`agy`) task drawers (#16):
+  - Prevented task drawer substrings and generic TUI footer hints (`esc cancel`, `esc dismiss`, `↑/↓ navigate`) from misclassifying panes as open agy modals without agy chrome, and tightened Step 2 double-Escape retry to `afterEsc.ModalOpen && !promptActive` so lingering toasts beside an active composer and ticking task timer never trigger the Rewind modal.
+
 ## v0.9.4
 
 - Self-heal stale background Antigravity CLI (`agy`) OAuth token clobbers during auto-failover and pane reloads (`internal/provider/types.go`, `internal/agy/provider.go`, `internal/autofailover/policy.go`, `internal/cli/commands_auto.go`, `internal/cli/commands_reload.go`, `internal/cli/commands_account.go`, `internal/cli/commands_best.go`, `specs/AutoFailover.tla`):
