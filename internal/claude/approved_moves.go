@@ -413,10 +413,19 @@ func hasExplicitSettingsEnvString(raw json.RawMessage) bool {
 	return strings.TrimSpace(val) != ""
 }
 
-// readSettingsFileFollowReadOnly reads a symlinked settings.json target for
-// read-only inspection (bounded by maxCredFileBytes and restricted to regular
-// target files). It is never used for writes.
+// readSettingsFileFollowReadOnly reads a settings.json path (following
+// symlinks) for read-only inspection, bounded by maxCredFileBytes and
+// restricted to regular target files. Checking os.Stat before os.Open avoids
+// blocking indefinitely if a symlink points at a FIFO. It is never used for
+// writes.
 func readSettingsFileFollowReadOnly(path string) ([]byte, error) {
+	statInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, errors.New("settings.json target is not a regular file")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -427,7 +436,7 @@ func readSettingsFileFollowReadOnly(path string) ([]byte, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("symlink target is not a regular file")
+		return nil, errors.New("settings.json target is not a regular file")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxCredFileBytes+1))
 	if err != nil {

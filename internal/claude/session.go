@@ -586,7 +586,7 @@ func syncSessionSettings(hostSettingsPath, hostHelperScriptPath, sessSettingsPat
 		}
 	}
 
-	raw, err := os.ReadFile(hostSettingsPath)
+	raw, err := readSettingsFileFollowReadOnly(hostSettingsPath)
 	hostMissing := false
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
