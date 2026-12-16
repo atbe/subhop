@@ -163,6 +163,29 @@ func (p *Provider) useKeyring() bool {
 	return true
 }
 
+func isPayGoPlan(plan string) bool {
+	p := strings.ToLower(strings.TrimSpace(plan))
+	return p == PlanPayGo || p == "gcp-paygo"
+}
+
+func pathExistsNoFollow(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+func (p *Provider) liveSurfaceMatchesUnified(wantUnified bool) bool {
+	hasLegacy := pathExistsNoFollow(p.agyPaths.CLITokenFile)
+	hasUnified := pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile)
+	hasSession := pathExistsNoFollow(p.agyPaths.UnifiedSessionFile)
+	if wantUnified {
+		return hasSession && hasUnified && !hasLegacy
+	}
+	return !hasSession && !hasUnified
+}
+
 func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string, drift bool, found bool, err error) {
 	var krTF, fileTF TokenFile
 	var krOK, fileOK bool
@@ -175,15 +198,53 @@ func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string
 			}
 		}
 	}
-	if raw, ferr := store.ReadFileNoFollow(p.agyPaths.CLITokenFile, 1<<20); ferr == nil {
-		if parsed, perr := ParseTokenFile(raw); perr == nil {
-			fileTF = parsed
-			fileOK = true
-		} else {
-			return TokenFile{}, "", false, false, perr
+
+	unifiedActive := false
+	if p.agyPaths.UnifiedSessionFile != "" {
+		if err := store.CheckRegularOrAbsent(p.agyPaths.UnifiedSessionFile); err != nil {
+			return TokenFile{}, "", false, false, err
 		}
-	} else if !errors.Is(ferr, os.ErrNotExist) {
-		return TokenFile{}, "", false, false, ferr
+		if _, serr := os.Lstat(p.agyPaths.UnifiedSessionFile); serr == nil {
+			unifiedActive = true
+		}
+	}
+
+	if unifiedActive {
+		if raw, ferr := store.ReadFileNoFollow(p.agyPaths.UnifiedCLITokenFile, 1<<20); ferr == nil {
+			if parsed, perr := ParseTokenFile(raw); perr == nil {
+				parsed.Unified = true
+				fileTF = parsed
+				fileOK = true
+			} else {
+				return TokenFile{}, "", false, false, perr
+			}
+		} else if !errors.Is(ferr, os.ErrNotExist) {
+			return TokenFile{}, "", false, false, ferr
+		}
+	} else {
+		if raw, ferr := store.ReadFileNoFollow(p.agyPaths.CLITokenFile, 1<<20); ferr == nil {
+			if parsed, perr := ParseTokenFile(raw); perr == nil {
+				fileTF = parsed
+				fileOK = true
+			} else {
+				return TokenFile{}, "", false, false, perr
+			}
+		} else if !errors.Is(ferr, os.ErrNotExist) {
+			return TokenFile{}, "", false, false, ferr
+		}
+	}
+
+	if krOK && unifiedActive {
+		// Mirror the on-disk unified session marker onto the keyring copy so
+		// keyring writers that omit "unified": true do not trigger false drift
+		// or lose the unified flag during live capture.
+		krTF.Unified = true
+	}
+	if fileOK {
+		populateGCPFromSettings(p.agyPaths.SettingsFile, &fileTF)
+	}
+	if krOK {
+		populateGCPFromSettings(p.agyPaths.SettingsFile, &krTF)
 	}
 
 	switch {
@@ -293,6 +354,7 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 	if !found || tf.IsWiped() {
 		return store.AccountRecord{}, errors.New("no active Antigravity login found to capture")
 	}
+	populateGCPFromSettings(p.agyPaths.SettingsFile, &tf)
 
 	reg, err := p.vault.LoadRegistry()
 	if err != nil {
@@ -349,6 +411,11 @@ func (p *Provider) storeTokenLocked(reg *store.Registry, tf TokenFile, alias str
 		return store.AccountRecord{}, err
 	}
 
+	plan := normalizeTier(tf.UserTier, tf.TierDisplayName)
+	if plan == "" && hadExisting && existing.Plan != "" {
+		plan = existing.Plan
+	}
+
 	rec := store.AccountRecord{
 		ID:          slotID,
 		Provider:    "agy",
@@ -358,7 +425,7 @@ func (p *Provider) storeTokenLocked(reg *store.Registry, tf TokenFile, alias str
 		AuthMethod:  tf.CanonicalAuthMethod(),
 		ProjectID:   strings.TrimSpace(tf.ProjectID),
 		Region:      strings.TrimSpace(tf.Region),
-		Plan:        normalizeTier(tf.UserTier, tf.TierDisplayName),
+		Plan:        plan,
 		Fingerprint: tf.Fingerprint(),
 		Generation:  gen,
 		AddedAt:     now,
@@ -367,9 +434,6 @@ func (p *Provider) storeTokenLocked(reg *store.Registry, tf TokenFile, alias str
 	if hadExisting {
 		if rec.Alias == "" {
 			rec.Alias = existing.Alias
-		}
-		if rec.Plan == "" {
-			rec.Plan = existing.Plan
 		}
 		rec.Priority = existing.Priority
 		rec.Disabled = existing.Disabled
@@ -401,7 +465,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if pending, jerr := p.vault.PendingJournalFor("agy"); jerr != nil {
 		return provider.SwitchResult{}, jerr
 	} else if pending != nil {
-		if rerr := p.recoverJournalLocked(ctx, *pending); rerr != nil {
+		if rerr := p.recoverJournalLocked(ctx, *pending, true); rerr != nil {
 			return provider.SwitchResult{}, fmt.Errorf("recover pending agy journal: %w", rerr)
 		}
 	}
@@ -479,7 +543,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			}, nil
 		}
 	}
-	if outgoingID == targetID && !drift && !opts.Force && liveFound && !liveTF.IsWiped() {
+	if outgoingID == targetID && !drift && !opts.Force && liveFound && !liveTF.IsWiped() &&
+		liveTF.Unified == targetTF.Unified && p.liveSurfaceMatchesUnified(targetTF.Unified) {
 		// Benign idempotent no-op.
 		reg.SetActive("agy", targetID)
 		_ = p.vault.SaveRegistry(reg)
@@ -495,7 +560,17 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	}
 
 	// Pre-flight symlink check on every live file surface before touching anything.
-	for _, path := range append([]string{p.agyPaths.CLITokenFile, p.agyPaths.InstallIDFile, p.agyPaths.SettingsFile}, p.agyPaths.ExistingMirrorFiles()...) {
+	preflightPaths := []string{
+		p.agyPaths.CLITokenFile,
+		p.agyPaths.UnifiedCLITokenFile,
+		p.agyPaths.UnifiedSessionFile,
+		p.agyPaths.InstallIDFile,
+		p.agyPaths.SettingsFile,
+	}
+	for _, path := range append(preflightPaths, p.agyPaths.ExistingMirrorFiles()...) {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
 		if err := store.CheckRegularOrAbsent(path); err != nil {
 			return provider.SwitchResult{}, err
 		}
@@ -539,7 +614,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		switch {
 		case liveTF.IsWiped():
 			res.Warnings = append(res.Warnings, "outgoing live agy token was wiped; preserved existing slot backup")
-		case outgoingID != "":
+		case outgoingID != "" && outgoingID != targetID:
 			if outRec, ok := reg.FindAccount("agy", outgoingID); ok {
 				backupGen = outRec.Generation
 				journalGen = outRec.Generation
@@ -552,6 +627,12 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 					}
 				}
 			}
+		case outgoingID == targetID:
+			// Same-account drift repair or legacy<->unified migration: keep the
+			// authoritative vault snapshot intact instead of overwriting it with
+			// the drifted live credential.
+			backupGen = targetRec.Generation
+			journalGen = targetRec.Generation
 		default:
 			if liveBytes, merr := MarshalTokenFile(liveTF); merr == nil {
 				_, _ = p.vault.SaveBackup("foreign", "agy", liveBytes)
@@ -565,11 +646,16 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	mirrors := p.agyPaths.ExistingMirrorFiles()
 	var surfaces []store.SurfaceJournal
 
-	recordFileSurface := func(surfaceName, path string, expectedAfter []byte) error {
+	activeBackupSurface := "agy_file"
+	if liveErr == nil && liveFound && liveTF.Unified {
+		activeBackupSurface = "agy_unified_file"
+	}
+
+	recordFileSurface := func(surfaceName, path string, hasExpected bool, expectedAfter []byte) error {
 		raw, rerr := store.ReadFileNoFollow(path, 1<<20)
 		if rerr == nil {
 			kind := "journal"
-			if surfaceName == "agy_file" {
+			if surfaceName == activeBackupSurface {
 				kind = "active"
 			}
 			bak, berr := p.vault.SaveBackup(kind, "agy", raw)
@@ -583,7 +669,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 				BackupPath:        bak,
 				BeforeFingerprint: store.SHA256Hex(raw),
 			}
-			if len(expectedAfter) > 0 {
+			if hasExpected {
 				sj.ExpectedAfterFingerprint = store.SHA256Hex(expectedAfter)
 			}
 			surfaces = append(surfaces, sj)
@@ -597,15 +683,37 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			Path:    path,
 			Existed: false,
 		}
-		if len(expectedAfter) > 0 {
+		if hasExpected {
 			sj.ExpectedAfterFingerprint = store.SHA256Hex(expectedAfter)
 		}
 		surfaces = append(surfaces, sj)
 		return nil
 	}
 
-	if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, fullBytes); err != nil {
-		return provider.SwitchResult{}, err
+	if targetTF.Unified {
+		if err := recordFileSurface("agy_unified_file", p.agyPaths.UnifiedCLITokenFile, true, fullBytes); err != nil {
+			return provider.SwitchResult{}, err
+		}
+		if err := recordFileSurface("agy_unified_session", p.agyPaths.UnifiedSessionFile, true, []byte{}); err != nil {
+			return provider.SwitchResult{}, err
+		}
+		if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, false, nil); err != nil {
+			return provider.SwitchResult{}, err
+		}
+	} else {
+		if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, true, fullBytes); err != nil {
+			return provider.SwitchResult{}, err
+		}
+		if p.agyPaths.UnifiedCLITokenFile != "" {
+			if err := recordFileSurface("agy_unified_file", p.agyPaths.UnifiedCLITokenFile, false, nil); err != nil {
+				return provider.SwitchResult{}, err
+			}
+		}
+		if p.agyPaths.UnifiedSessionFile != "" {
+			if err := recordFileSurface("agy_unified_session", p.agyPaths.UnifiedSessionFile, false, nil); err != nil {
+				return provider.SwitchResult{}, err
+			}
+		}
 	}
 	krPreExisted := false
 	if writeKeyring {
@@ -639,14 +747,14 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		}
 	}
 	for _, mirror := range mirrors {
-		if err := recordFileSurface("agy_mirror", mirror, fullBytes); err != nil {
+		if err := recordFileSurface("agy_mirror", mirror, true, fullBytes); err != nil {
 			return provider.SwitchResult{}, err
 		}
 	}
-	if err := recordFileSurface("agy_install_id", p.agyPaths.InstallIDFile, nil); err != nil {
+	if err := recordFileSurface("agy_install_id", p.agyPaths.InstallIDFile, false, nil); err != nil {
 		return provider.SwitchResult{}, err
 	}
-	if err := recordFileSurface("agy_settings", p.agyPaths.SettingsFile, nil); err != nil {
+	if err := recordFileSurface("agy_settings", p.agyPaths.SettingsFile, false, nil); err != nil {
 		return provider.SwitchResult{}, err
 	}
 
@@ -667,7 +775,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	// Unified rollback shares the exact same path as crash recovery and clears
 	// the journal ONLY when every surface restores cleanly.
 	rollback := func(cause error) error {
-		if rerr := p.recoverJournalLocked(ctx, journal); rerr != nil {
+		if rerr := p.recoverJournalLocked(ctx, journal, false); rerr != nil {
 			return provider.RedactError(fmt.Errorf("%w (rollback incomplete, journal retained: %w)", cause, rerr), targetTF.Secrets()...)
 		}
 		return provider.RedactError(cause, targetTF.Secrets()...)
@@ -695,9 +803,32 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		}
 	}
 
-	// 2. Atomically write primary CLI token file + existing mirrors (never generic gemini-cli files).
-	if err := store.WriteFileAtomic(p.agyPaths.CLITokenFile, fullBytes, 0o600); err != nil {
-		return provider.SwitchResult{}, rollback(fmt.Errorf("write agy token file: %w", err))
+	// 2. Atomically write primary CLI token surface + existing mirrors (never generic gemini-cli files).
+	// Write target files before removing opposite surface so agy never sees a missing token mid-cutover.
+	if targetTF.Unified {
+		if err := store.WriteFileAtomic(p.agyPaths.UnifiedCLITokenFile, fullBytes, 0o600); err != nil {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy unified token file: %w", err))
+		}
+		if err := store.WriteFileAtomic(p.agyPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy unified session marker: %w", err))
+		}
+		if err := os.Remove(p.agyPaths.CLITokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("remove legacy agy token file: %w", err))
+		}
+	} else {
+		if err := store.WriteFileAtomic(p.agyPaths.CLITokenFile, fullBytes, 0o600); err != nil {
+			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy token file: %w", err))
+		}
+		if p.agyPaths.UnifiedSessionFile != "" {
+			if err := os.Remove(p.agyPaths.UnifiedSessionFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return provider.SwitchResult{}, rollback(fmt.Errorf("remove agy unified session marker: %w", err))
+			}
+		}
+		if p.agyPaths.UnifiedCLITokenFile != "" {
+			if err := os.Remove(p.agyPaths.UnifiedCLITokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return provider.SwitchResult{}, rollback(fmt.Errorf("remove agy unified token file: %w", err))
+			}
+		}
 	}
 	for _, mirror := range mirrors {
 		if err := store.WriteFileAtomic(mirror, fullBytes, 0o600); err != nil {
@@ -753,10 +884,10 @@ func (p *Provider) RecoverJournal(ctx context.Context, entry store.JournalEntry)
 		return nil
 	}
 	_ = entry
-	return p.recoverJournalLocked(ctx, *livePending)
+	return p.recoverJournalLocked(ctx, *livePending, true)
 }
 
-func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.JournalEntry) error {
+func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.JournalEntry, allowRollForward bool) error {
 	if entry.Provider != "agy" {
 		return nil
 	}
@@ -765,7 +896,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 	// If SaveRegistry already committed TargetID and live surfaces match the
 	// expected post-switch fingerprints, the switch succeeded and only journal
 	// cleanup failed: roll forward instead of reverting live back to OutgoingID.
-	if reg != nil && entry.TargetID != "" && reg.Providers["agy"].ActiveID == entry.TargetID {
+	if allowRollForward && reg != nil && entry.TargetID != "" && reg.Providers["agy"].ActiveID == entry.TargetID {
 		if p.liveMatchesJournalTarget(ctx, entry) {
 			return p.vault.CommitJournalFor("agy")
 		}
@@ -773,6 +904,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 
 	// Check if outgoing account's vault generation advanced past entry.JournalGen.
 	var reconciledFull, reconciledKR []byte
+	var reconciledUnified bool
 	if entry.OutgoingID != "" && reg != nil {
 		if outRec, ok := reg.FindAccount("agy", entry.OutgoingID); ok {
 			bestGen := store.ReconcileGeneration(outRec.Generation, entry.JournalGen)
@@ -781,6 +913,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 					if env, err := ParseSnapshot(rawSnap); err == nil {
 						if mb, err := MarshalTokenFile(env.Credential); err == nil {
 							reconciledFull = mb
+							reconciledUnified = env.Credential.Unified
 							if p.keyring != nil && p.keyring.IsCompact() {
 								if cb, cerr := CompactForWinCred(env.Credential); cerr == nil {
 									reconciledKR = cb
@@ -803,6 +936,10 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 		switch surface {
 		case "agy_file":
 			return clean == filepath.Clean(p.agyPaths.CLITokenFile)
+		case "agy_unified_file":
+			return p.agyPaths.UnifiedCLITokenFile != "" && clean == filepath.Clean(p.agyPaths.UnifiedCLITokenFile)
+		case "agy_unified_session":
+			return p.agyPaths.UnifiedSessionFile != "" && clean == filepath.Clean(p.agyPaths.UnifiedSessionFile)
 		case "agy_mirror":
 			return (p.agyPaths.IDETokenFile != "" && clean == filepath.Clean(p.agyPaths.IDETokenFile)) ||
 				(p.agyPaths.JetskiTokenFile != "" && clean == filepath.Clean(p.agyPaths.JetskiTokenFile))
@@ -821,7 +958,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 			restoreErrs = append(restoreErrs, fmt.Errorf("refuse journal recovery for unexpected %s path %q", surf.Surface, surf.Path))
 			return
 		}
-		if len(reconciled) > 0 {
+		if len(reconciled) > 0 && surf.Existed {
 			if err := store.WriteFileAtomic(surf.Path, reconciled, 0o600); err != nil {
 				restoreErrs = append(restoreErrs, fmt.Errorf("restore %s (%s): %w", surf.Surface, surf.Path, err))
 			}
@@ -845,9 +982,21 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 
 	for _, surf := range entry.Surfaces {
 		switch surf.Surface {
-		case "agy_file", "agy_mirror":
+		case "agy_file":
+			if !reconciledUnified {
+				restoreFileSurface(surf, reconciledFull)
+			} else {
+				restoreFileSurface(surf, nil)
+			}
+		case "agy_unified_file":
+			if reconciledUnified {
+				restoreFileSurface(surf, reconciledFull)
+			} else {
+				restoreFileSurface(surf, nil)
+			}
+		case "agy_mirror":
 			restoreFileSurface(surf, reconciledFull)
-		case "agy_install_id", "agy_settings":
+		case "agy_unified_session", "agy_install_id", "agy_settings":
 			restoreFileSurface(surf, nil)
 		case "agy_keyring":
 			if !p.useKeyring() {
@@ -892,10 +1041,39 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 
 func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.JournalEntry) bool {
 	matchedAny := false
+	var (
+		targetLoaded bool
+		targetTF     TokenFile
+		targetOK     bool
+	)
+	loadTarget := func() (TokenFile, bool) {
+		if targetLoaded {
+			return targetTF, targetOK
+		}
+		targetLoaded = true
+		if entry.TargetID == "" {
+			return TokenFile{}, false
+		}
+		rawSnap, err := p.vault.ReadSnapshot("agy", entry.TargetID)
+		if err != nil {
+			return TokenFile{}, false
+		}
+		env, err := ParseSnapshot(rawSnap)
+		if err != nil {
+			return TokenFile{}, false
+		}
+		targetTF = env.Credential
+		targetOK = true
+		return targetTF, true
+	}
+
 	for _, surf := range entry.Surfaces {
 		switch surf.Surface {
-		case "agy_file":
+		case "agy_file", "agy_unified_file", "agy_unified_session":
 			if surf.ExpectedAfterFingerprint == "" {
+				if _, err := os.Lstat(surf.Path); !errors.Is(err, os.ErrNotExist) {
+					return false
+				}
 				continue
 			}
 			raw, err := store.ReadFileNoFollow(surf.Path, 1<<20)
@@ -918,6 +1096,24 @@ func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.Jou
 				return false
 			}
 			matchedAny = true
+		case "agy_settings":
+			if tf, ok := loadTarget(); ok {
+				if consistent, _ := CheckSettingsGCPConsistency(surf.Path, tf); !consistent {
+					return false
+				}
+			}
+		case "agy_install_id":
+			if entry.TargetID != "" {
+				if wantRaw, err := p.vault.ReadSidecar("agy", entry.TargetID, "installation_id"); err == nil {
+					wantID := strings.TrimSpace(string(wantRaw))
+					if wantID != "" {
+						gotID, rerr := ReadInstallID(surf.Path)
+						if rerr != nil || strings.TrimSpace(gotID) != wantID {
+							return false
+						}
+					}
+				}
+			}
 		}
 	}
 	return matchedAny
@@ -1083,7 +1279,9 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		p.reconcileLiveForActive(ctx, acct.ID)
 	}
 
-	if isActive && p.agyBin != "" {
+	if isPayGoPlan(acct.Plan) {
+		snap, fetchErr = p.fetchPayGoHealthWithRefresh(ctx, acct.ID, now)
+	} else if isActive && p.agyBin != "" && (acct.AuthMethod != AuthMethodGCP || strings.TrimSpace(acct.Plan) != "") {
 		snap, fetchErr = FetchActiveUsageCLI(ctx, p.agyBin, acct.ID, now)
 		if fetchErr != nil {
 			// Fall back to remote API with silent access_token refresh (e.g. older agy CLI lacking `usage`).
@@ -1102,6 +1300,9 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 	}
 	if fetchErr == nil && snap.Plan == "" {
 		snap.Plan = acct.Plan
+	}
+	if fetchErr == nil && snap.Plan != "" && !strings.EqualFold(strings.TrimSpace(acct.Plan), strings.TrimSpace(snap.Plan)) {
+		p.persistAccountPlan(ctx, acct.ID, snap.Plan)
 	}
 
 	if fetchErr != nil {
@@ -1125,6 +1326,54 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 	return snap, nil
 }
 
+func (p *Provider) refreshAndPersistToken(ctx context.Context, accountID string, env SnapshotEnvelope, cur TokenFile) (TokenFile, error) {
+	if strings.TrimSpace(cur.Token.RefreshToken) == "" {
+		return TokenFile{}, errors.New("missing refresh_token (re-auth needed)")
+	}
+	oc, derr := DiscoverOAuthClientForToken(p.agyBin, cur)
+	if derr != nil {
+		return TokenFile{}, derr
+	}
+	client, cleanup := p.quota.newIsolatedClient()
+	refreshed, rfErr := RefreshAccessToken(ctx, client, p.quota.tokenURL, cur, oc)
+	cleanup()
+	if rfErr != nil {
+		return TokenFile{}, rfErr
+	}
+	p.persistRefreshedSnapshot(ctx, accountID, env, refreshed)
+	return refreshed, nil
+}
+
+// fetchPayGoHealthWithRefresh validates (and proactively refreshes if expired) a GCP
+// Pay-As-You-Go account without calling retrieveUserQuotaSummary, whose synthetic 100%
+// buckets would otherwise misclassify paid PayGo capacity as free subscription quota.
+func (p *Provider) fetchPayGoHealthWithRefresh(ctx context.Context, accountID string, now time.Time) (provider.QuotaSnapshot, error) {
+	raw, err := p.vault.ReadSnapshot("agy", accountID)
+	if err != nil {
+		return provider.QuotaSnapshot{}, err
+	}
+	env, err := ParseSnapshot(raw)
+	if err != nil {
+		return provider.QuotaSnapshot{}, err
+	}
+	tf := env.Credential
+	if tf.IsWiped() {
+		return provider.QuotaSnapshot{}, errors.New("no access token (re-auth needed)")
+	}
+	if strings.TrimSpace(tf.Token.AccessToken) == "" || tf.IsExpired(now.Add(60*time.Second)) {
+		if _, rerr := p.refreshAndPersistToken(ctx, accountID, env, tf); rerr != nil {
+			return provider.QuotaSnapshot{}, rerr
+		}
+	}
+	return provider.QuotaSnapshot{
+		Provider:  "agy",
+		AccountID: accountID,
+		Plan:      PlanPayGo,
+		Source:    PlanPayGo,
+		FetchedAt: now.UTC(),
+	}, nil
+}
+
 func (p *Provider) fetchRemoteQuotaWithRefresh(ctx context.Context, accountID string, now time.Time) (provider.QuotaSnapshot, error) {
 	raw, err := p.vault.ReadSnapshot("agy", accountID)
 	if err != nil {
@@ -1136,28 +1385,10 @@ func (p *Provider) fetchRemoteQuotaWithRefresh(ctx context.Context, accountID st
 	}
 	tf := env.Credential
 
-	refreshAndPersist := func(cur TokenFile) (TokenFile, error) {
-		if strings.TrimSpace(cur.Token.RefreshToken) == "" {
-			return TokenFile{}, errors.New("missing refresh_token (re-auth needed)")
-		}
-		oc, derr := DiscoverOAuthClient(p.agyBin, cur.CanonicalAuthMethod())
-		if derr != nil {
-			return TokenFile{}, derr
-		}
-		client, cleanup := p.quota.newIsolatedClient()
-		refreshed, rfErr := RefreshAccessToken(ctx, client, p.quota.tokenURL, cur, oc)
-		cleanup()
-		if rfErr != nil {
-			return TokenFile{}, rfErr
-		}
-		p.persistRefreshedSnapshot(ctx, accountID, env, refreshed)
-		return refreshed, nil
-	}
-
 	refreshedAlready := false
 	// IsExpired already applies a 60s skew buffer; adding 60s refreshes proactively within 2m of expiry.
 	if strings.TrimSpace(tf.Token.AccessToken) == "" || tf.IsExpired(now.Add(60*time.Second)) {
-		refreshed, rerr := refreshAndPersist(tf)
+		refreshed, rerr := p.refreshAndPersistToken(ctx, accountID, env, tf)
 		if rerr != nil {
 			return provider.QuotaSnapshot{}, rerr
 		}
@@ -1169,7 +1400,7 @@ func (p *Provider) fetchRemoteQuotaWithRefresh(ctx context.Context, accountID st
 	if err != nil && !refreshedAlready {
 		var httpErr *quotaHTTPError
 		if errors.As(err, &httpErr) && httpErr.Status == http.StatusUnauthorized {
-			refreshed, rerr := refreshAndPersist(tf)
+			refreshed, rerr := p.refreshAndPersistToken(ctx, accountID, env, tf)
 			if rerr != nil {
 				return provider.QuotaSnapshot{}, rerr
 			}
@@ -1205,6 +1436,33 @@ func (p *Provider) persistRefreshedSnapshot(ctx context.Context, slotID string, 
 		return
 	}
 	_ = p.vault.WriteSnapshot("agy", slotID, rawSnap)
+}
+
+// persistAccountPlan saves an authoritatively discovered plan (e.g. "paygo" or
+// "standard" from loadCodeAssist) onto the registry record without touching live
+// credentials.
+func (p *Provider) persistAccountPlan(ctx context.Context, slotID, plan string) {
+	plan = strings.TrimSpace(plan)
+	if plan == "" {
+		return
+	}
+	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer func() { _ = toolLock.Unlock() }()
+
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		return
+	}
+	rec, ok := reg.FindAccount("agy", slotID)
+	if !ok || strings.EqualFold(strings.TrimSpace(rec.Plan), plan) {
+		return
+	}
+	rec.Plan = plan
+	reg.UpsertAccount(rec)
+	_ = p.vault.SaveRegistry(reg)
 }
 
 // RebuildAccountFromSnapshot reconstructs an AccountRecord from an authoritative snapshot.
@@ -1245,11 +1503,18 @@ func (p *Provider) RebuildAccountFromSnapshot(id string, plaintext []byte) (stor
 	}, nil
 }
 
-// DoctorPermissionTargets exposes Antigravity local token file for `doctor --fix`.
+// DoctorPermissionTargets exposes Antigravity local token files for `doctor --fix`.
 func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
-	return []provider.DoctorPermissionTarget{
+	targets := []provider.DoctorPermissionTarget{
 		{Path: p.agyPaths.CLITokenFile, Mode: 0o600},
 	}
+	if p.agyPaths.UnifiedCLITokenFile != "" {
+		targets = append(targets, provider.DoctorPermissionTarget{Path: p.agyPaths.UnifiedCLITokenFile, Mode: 0o600})
+	}
+	if p.agyPaths.UnifiedSessionFile != "" {
+		targets = append(targets, provider.DoctorPermissionTarget{Path: p.agyPaths.UnifiedSessionFile, Mode: 0o600})
+	}
+	return targets
 }
 
 // DoctorLockTargets exposes Antigravity local locks for `doctor --fix`.
@@ -1322,43 +1587,87 @@ func (p *Provider) ReconcileQuarantinedLive(ctx context.Context, accountID strin
 func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.DoctorCheck {
 	var checks []provider.DoctorCheck
 
-	// 1. Token file permissions & symlink safety.
-	if info, err := os.Lstat(p.agyPaths.CLITokenFile); err == nil {
-		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			checks = append(checks, provider.DoctorCheck{
-				Name:        "agy.token_file",
-				Status:      "fail",
-				Detail:      "antigravity-oauth-token is a symlink",
-				Remediation: "replace symlink with a regular 0600 file",
-			})
-		case runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0:
+	// 1. Token file permissions & symlink safety (handles both unified v1.5.31+ and legacy layouts).
+	tokenPath := p.agyPaths.CLITokenFile
+	tokenLabel := "antigravity-oauth-token"
+	unifiedSessionFail := false
+	if p.agyPaths.UnifiedSessionFile != "" {
+		if sinfo, serr := os.Lstat(p.agyPaths.UnifiedSessionFile); serr == nil {
+			if sinfo.Mode()&os.ModeSymlink != 0 {
+				checks = append(checks, provider.DoctorCheck{
+					Name:        "agy.token_file",
+					Status:      "fail",
+					Detail:      "antigravity-oauth-token-unified-session is a symlink",
+					Remediation: "replace symlink with a regular 0600 file or re-switch with `subhop use --provider agy <account>`",
+				})
+				unifiedSessionFail = true
+			} else {
+				tokenPath = p.agyPaths.UnifiedCLITokenFile
+				tokenLabel = "antigravity-oauth-token-unified"
+			}
+		}
+	}
+	if !unifiedSessionFail {
+		if info, err := os.Lstat(tokenPath); err == nil {
+			switch {
+			case info.Mode()&os.ModeSymlink != 0:
+				checks = append(checks, provider.DoctorCheck{
+					Name:        "agy.token_file",
+					Status:      "fail",
+					Detail:      tokenLabel + " is a symlink",
+					Remediation: "replace symlink with a regular 0600 file",
+				})
+			case runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0:
+				checks = append(checks, provider.DoctorCheck{
+					Name:        "agy.token_file",
+					Status:      "warn",
+					Detail:      fmt.Sprintf("%s permissions %04o are too permissive", tokenLabel, info.Mode().Perm()),
+					Remediation: fmt.Sprintf("chmod 600 %s", tokenPath),
+				})
+			default:
+				checks = append(checks, provider.DoctorCheck{
+					Name:   "agy.token_file",
+					Status: "ok",
+					Detail: fmt.Sprintf("%s regular file (%04o)", tokenLabel, info.Mode().Perm()),
+				})
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
+			detail := tokenLabel + " not present"
+			if tokenPath == p.agyPaths.UnifiedCLITokenFile {
+				detail = "orphaned antigravity-oauth-token-unified-session marker without antigravity-oauth-token-unified"
+			}
 			checks = append(checks, provider.DoctorCheck{
 				Name:        "agy.token_file",
 				Status:      "warn",
-				Detail:      fmt.Sprintf("antigravity-oauth-token permissions %04o are too permissive", info.Mode().Perm()),
-				Remediation: fmt.Sprintf("chmod 600 %s", p.agyPaths.CLITokenFile),
+				Detail:      detail,
+				Remediation: "run `agy` to login or `subhop use --provider agy <account>`",
 			})
-		default:
+		} else {
 			checks = append(checks, provider.DoctorCheck{
 				Name:   "agy.token_file",
-				Status: "ok",
-				Detail: fmt.Sprintf("regular file (%04o)", info.Mode().Perm()),
+				Status: "fail",
+				Detail: err.Error(),
 			})
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		checks = append(checks, provider.DoctorCheck{
-			Name:        "agy.token_file",
-			Status:      "warn",
-			Detail:      "antigravity-oauth-token not present",
-			Remediation: "run `agy` to login or `subhop use --provider agy <account>`",
-		})
-	} else {
-		checks = append(checks, provider.DoctorCheck{
-			Name:   "agy.token_file",
-			Status: "fail",
-			Detail: err.Error(),
-		})
+		if tokenPath == p.agyPaths.CLITokenFile && p.agyPaths.UnifiedCLITokenFile != "" {
+			if uinfo, uerr := os.Lstat(p.agyPaths.UnifiedCLITokenFile); uerr == nil {
+				if uinfo.Mode()&os.ModeSymlink != 0 {
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.unified_token_file",
+						Status:      "fail",
+						Detail:      "antigravity-oauth-token-unified is a symlink",
+						Remediation: "remove symlink and re-switch with `subhop use --provider agy <account>`",
+					})
+				} else {
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.unified_token_file",
+						Status:      "warn",
+						Detail:      "orphaned antigravity-oauth-token-unified present without antigravity-oauth-token-unified-session marker",
+						Remediation: "re-switch with `subhop use --provider agy <account>` to clean up stale token surfaces",
+					})
+				}
+			}
+		}
 	}
 
 	// 2. Live credential + keyring/file split-brain + expiry + settings.json GCP sync.

@@ -64,12 +64,33 @@ type Candidate struct {
 	SkipReason     string              `json:"skip_reason,omitempty"`
 }
 
-// IsAPIKeyAccount reports whether rec represents a pay-per-token API-key account
+// IsAPIKeyAccount reports whether rec represents a pay-per-token account
+// (such as a Claude/Codex API key or an Antigravity GCP Pay-As-You-Go profile)
 // rather than a subscription/OAuth account with quota windows.
 func IsAPIKeyAccount(rec store.AccountRecord) bool {
 	auth := strings.ToLower(strings.TrimSpace(rec.AuthMethod))
 	plan := strings.ToLower(strings.TrimSpace(rec.Plan))
-	return auth == "api-key" || auth == "apikey" || plan == "api-key"
+	return auth == "api-key" || auth == "apikey" || plan == "api-key" || plan == "paygo" || plan == "gcp-paygo"
+}
+
+// IsPayGoAccount reports whether rec is a GCP Pay-As-You-Go pay-per-token profile.
+func IsPayGoAccount(rec store.AccountRecord) bool {
+	plan := strings.ToLower(strings.TrimSpace(rec.Plan))
+	return plan == "paygo" || plan == "gcp-paygo"
+}
+
+func payPerTokenKind(rec store.AccountRecord) string {
+	if IsPayGoAccount(rec) {
+		return "pay-as-you-go"
+	}
+	return "api-key"
+}
+
+func payPerTokenTitle(rec store.AccountRecord) string {
+	if IsPayGoAccount(rec) {
+		return "pay-as-you-go"
+	}
+	return "API-key"
 }
 
 // Result is the deterministic output of SelectBest.
@@ -124,9 +145,9 @@ func bucketMatches(b provider.Bucket, q string) bool {
 	}
 }
 
-// isAuthError reports whether a quota error string indicates broken/expired authentication
+// IsAuthError reports whether a quota error string indicates broken/expired authentication
 // rather than transient rate limiting or network flakiness.
-func isAuthError(raw string) bool {
+func IsAuthError(raw string) bool {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
 		return false
@@ -218,9 +239,9 @@ func SelectBest(
 	res.AlreadyBest = best.Active
 	switch {
 	case best.APIKeyFallback && best.Active:
-		res.Reason = fmt.Sprintf("already on API-key fallback account (%s)", displayID(best.Record))
+		res.Reason = fmt.Sprintf("already on %s fallback account (%s)", payPerTokenTitle(best.Record), displayID(best.Record))
 	case best.APIKeyFallback:
-		res.Reason = fmt.Sprintf("selected API-key fallback %s (no eligible OAuth accounts)", displayID(best.Record))
+		res.Reason = fmt.Sprintf("selected %s fallback %s (no eligible OAuth accounts)", payPerTokenTitle(best.Record), displayID(best.Record))
 	case best.Active && best.RemainingPct != nil:
 		res.Reason = fmt.Sprintf("already on best account (%s, %.0f%% remaining)", displayID(best.Record), *best.RemainingPct)
 	case best.RemainingPct != nil:
@@ -256,12 +277,18 @@ func evaluateCandidate(
 
 	if IsAPIKeyAccount(acct) {
 		if !includeAPIKey {
-			c.SkipReason = "api-key account (opt-in required)"
+			c.SkipReason = fmt.Sprintf("%s account (opt-in required)", payPerTokenKind(acct))
 			return c
 		}
-		if q, ok := quotas[acct.ID]; ok && isAuthError(q.Error) {
-			c.SkipReason = "unauthenticated"
-			return c
+		if q, ok := quotas[acct.ID]; ok {
+			if IsAuthError(q.Error) {
+				c.SkipReason = "unauthenticated"
+				return c
+			}
+			if IsPayGoAccount(acct) && strings.TrimSpace(q.Error) != "" {
+				c.SkipReason = "quota error"
+				return c
+			}
 		}
 		c.Eligible = true
 		c.Healthy = true
@@ -274,7 +301,7 @@ func evaluateCandidate(
 		c.SkipReason = "no quota data"
 		return c
 	}
-	if isAuthError(q.Error) {
+	if IsAuthError(q.Error) {
 		c.SkipReason = "unauthenticated"
 		return c
 	}
@@ -536,7 +563,7 @@ func SelectRotation(
 			if acct.ID == activeID {
 				if IsAPIKeyAccount(acct) {
 					if !force {
-						decision.Reason = "active account is API-key (pass --force to rotate away)"
+						decision.Reason = fmt.Sprintf("active account is %s (pass --force to rotate away)", payPerTokenTitle(acct))
 						return decision
 					}
 					break
@@ -575,7 +602,7 @@ func SelectRotation(
 	if bestRes.Best.APIKeyFallback {
 		decision.ShouldSwitch = true
 		decision.TargetID = bestRes.Best.Record.ID
-		decision.Reason = fmt.Sprintf("selected %s (api-key fallback)", bestRes.Best.Record.ID)
+		decision.Reason = fmt.Sprintf("selected %s (%s fallback)", bestRes.Best.Record.ID, payPerTokenKind(bestRes.Best.Record))
 		return decision
 	}
 	if bestRes.Best.RemainingPct == nil {

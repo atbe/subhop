@@ -17,6 +17,7 @@ import (
 const (
 	AuthMethodConsumer = "consumer"
 	AuthMethodGCP      = "gcp"
+	PlanPayGo          = "paygo"
 
 	KeyringBase64Prefix = "go-keyring-base64:"
 	WinCredMaxBytes     = 2560
@@ -40,6 +41,7 @@ type OAuthToken struct {
 type TokenFile struct {
 	Token            OAuthToken `json:"token"`
 	AuthMethod       string     `json:"auth_method,omitempty"`
+	Unified          bool       `json:"unified,omitempty"`
 	IDToken          string     `json:"id_token,omitempty"`
 	IDTokenEmail     string     `json:"id_token_email,omitempty"`
 	ProjectID        string     `json:"project_id,omitempty"`
@@ -147,6 +149,7 @@ func MatchesCompact(a, b TokenFile) bool {
 	return a.Token.AccessToken == b.Token.AccessToken &&
 		a.Token.RefreshToken == b.Token.RefreshToken &&
 		a.CanonicalAuthMethod() == b.CanonicalAuthMethod() &&
+		a.Unified == b.Unified &&
 		strings.EqualFold(a.Email(), b.Email()) &&
 		strings.TrimSpace(a.ProjectID) == strings.TrimSpace(b.ProjectID) &&
 		strings.TrimSpace(a.Region) == strings.TrimSpace(b.Region)
@@ -193,6 +196,12 @@ func (t TokenFile) CanonicalAuthMethod() string {
 		return AuthMethodGCP
 	}
 	return AuthMethodConsumer
+}
+
+// UsesUnifiedOAuthClient reports whether token refresh should use Antigravity's
+// GCP/unified OAuth client (used by both GCP auth_method and agy v1.5.31+ unified sign-in).
+func (t TokenFile) UsesUnifiedOAuthClient() bool {
+	return t.Unified || t.CanonicalAuthMethod() == AuthMethodGCP
 }
 
 // IsWiped returns true when neither access_token nor refresh_token is populated.

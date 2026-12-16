@@ -82,7 +82,7 @@ Flags:
 - `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy when `--best` is set
 - `--bucket <name>`: optional quota bucket filter when `--best` is set (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: minimum remaining % threshold when `--best` is set (default `5`)
-- `--include-api-key`: with `--best`, allow saved pay-per-token API-key accounts strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
+- `--include-api-key`: with `--best`, allow saved pay-per-token accounts (Claude/Codex API keys and Antigravity GCP Pay-As-You-Go profiles) strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
 - `--dry-run`: preview without mutating live credentials (also previews `--reload` without sending terminal input)
 - `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy panes)
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
@@ -122,7 +122,7 @@ Flags:
 - `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy (default from `config.json` `default_strategy`, or `most-headroom`)
 - `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
 - `--min-pct <pct>`: skip accounts at or below this remaining % (default `5`)
-- `--include-api-key`: allow saved pay-per-token API-key accounts strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
+- `--include-api-key`: allow saved pay-per-token accounts (Claude/Codex API keys and Antigravity GCP Pay-As-You-Go profiles) strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
 - `--dry-run`: print ranked candidates per provider without switching
 - `--reload` (plus `--mux`, `--session`, `--pane`, `--block`, `--include-idle`, `--all`, `--force`, `--include-self`, `--prompt`, `--no-prompt`, `--timeout`): reload active multiplexer panes after switching
 - `--json`, `--no-color`, `--color`
@@ -156,7 +156,7 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
 - **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
 - **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
-- **Opt-in last-resort API-key fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved API-key account only when every OAuth account is exhausted. Once active on an API-key account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
+- **Opt-in last-resort pay-per-token fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved pay-per-token account (Claude/Codex API key or Antigravity GCP Pay-As-You-Go) only when every OAuth account is exhausted. Once active on a pay-per-token account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
 - **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
 
 ```sh

@@ -462,7 +462,11 @@ func (a *App) switchBestCandidate(
 		if !g.JSON && !g.Quiet {
 			name := accountDisplayName(res.Best.Record.Alias, res.Best.Record.Email, res.Best.Record.ID)
 			if res.Best.APIKeyFallback {
-				_, _ = fmt.Fprintf(a.Stdout, "%s already on API-key fallback account: %s\n", res.Provider, name)
+				label := "API-key"
+				if rank.IsPayGoAccount(res.Best.Record) {
+					label = "pay-as-you-go"
+				}
+				_, _ = fmt.Fprintf(a.Stdout, "%s already on %s fallback account: %s\n", res.Provider, label, name)
 			} else if res.Best.RemainingPct != nil {
 				_, _ = fmt.Fprintf(a.Stdout, "%s already on best account: %s (%.0f%% remaining)\n", res.Provider, name, *res.Best.RemainingPct)
 			}
@@ -560,7 +564,11 @@ func (a *App) switchBestCandidate(
 			a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, reloadOut != nil)
 			if !g.Quiet {
 				if res.Best.APIKeyFallback {
-					_, _ = fmt.Fprintln(a.Stdout, "Selected API-key fallback (no eligible OAuth accounts)")
+					label := "API-key"
+					if rank.IsPayGoAccount(res.Best.Record) {
+						label = "pay-as-you-go"
+					}
+					_, _ = fmt.Fprintf(a.Stdout, "Selected %s fallback (no eligible OAuth accounts)\n", label)
 				} else if res.Best.RemainingPct != nil {
 					_, _ = fmt.Fprintf(a.Stdout, "Selected via %s (%.0f%% remaining)\n", res.Strategy, *res.Best.RemainingPct)
 				}
@@ -644,19 +652,13 @@ func (a *App) rankProviderSlots(
 	liveByProv map[string]provider.LiveIdentity,
 	opts rank.Options,
 ) rank.Result {
-	accts := reg.AccountsForProvider(provName)
+	accts, quotasByID := providerAccountsAndQuotas(provName, reg, slots)
 	// Require a clean, verified live credential match for AlreadyBest so native logouts,
 	// wiped credentials, unmanaged logins, or keyring/file drift are never skipped as no-ops.
 	live := liveByProv[provName]
 	activeID := ""
 	if live.Found && !live.Wiped && !live.KeyringFileDrift && live.MatchedID != "" {
 		activeID = live.MatchedID
-	}
-	quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
-	for _, s := range slots {
-		if s.Record.Provider == provName && s.Quota != nil {
-			quotasByID[s.Record.ID] = *s.Quota
-		}
 	}
 	return rank.SelectBest(provName, accts, quotasByID, activeID, opts)
 }
@@ -722,7 +724,11 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 				tags = append(tags, pal.cyan+"active"+pal.reset)
 			}
 			if c.APIKeyFallback {
-				tags = append(tags, pal.amber+"api-key-fallback"+pal.reset)
+				tag := "api-key-fallback"
+				if rank.IsPayGoAccount(c.Record) {
+					tag = "paygo-fallback"
+				}
+				tags = append(tags, pal.amber+tag+pal.reset)
 			}
 			if c.Record.Priority > 0 {
 				tags = append(tags, fmt.Sprintf("%sp%d%s", pal.dim, c.Record.Priority, pal.reset))
@@ -735,6 +741,9 @@ func (a *App) outputBestDryRun(g GlobalFlags, opts rank.Options, results []rank.
 			remStr := "?"
 			if c.APIKeyFallback {
 				remStr = "api-key"
+				if rank.IsPayGoAccount(c.Record) {
+					remStr = "paygo"
+				}
 			} else if c.RemainingPct != nil {
 				remStr = fmt.Sprintf("%.0f%%", *c.RemainingPct)
 			}

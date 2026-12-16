@@ -745,3 +745,86 @@ func TestEvaluateAPIKeyLastResortAndAutoReturnToOAuth(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluateAgyGCPPayGoFailoverAndDriftHeal(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	accts := []store.AccountRecord{
+		{ID: "agy1", Provider: "agy", Email: "one@example.com", AuthMethod: "consumer", Plan: "Ultra"},
+		{ID: "agy2", Provider: "agy", Email: "two@example.com", AuthMethod: "consumer", Plan: "Ultra"},
+		{ID: "paygo", Provider: "agy", Email: "work@example.com", Alias: "paygo", AuthMethod: "gcp", Plan: "paygo", ProjectID: "prod-proj"},
+	}
+	pol := Policy{
+		Enabled:              true,
+		Strategy:             rank.StrategyMostHeadroom,
+		TriggerPct:           4,
+		MinPct:               5,
+		MinGainPct:           5,
+		Cooldown:             5 * time.Minute,
+		RateWindow:           time.Hour,
+		MaxSwitchesPerWindow: 6,
+		IncludeAPIKey:        true,
+	}
+
+	// 1. Fails over to GCP PayGo only when all consumer accounts are exhausted.
+	exhausted := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 0, ""),
+		"agy2":  makeSnap("agy", "agy2", 2, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+	}
+	dec := Evaluate(now, "agy", accts, exhausted, "agy1", ProviderState{}, pol)
+	if !dec.ShouldSwitch || dec.TargetID != "paygo" || !dec.TargetIsAPIKey {
+		t.Fatalf("expected failover to agy paygo, got %+v", dec)
+	}
+
+	// 2. Automatically returns to recovered consumer account after cooldown.
+	old := now.Add(-10 * time.Minute)
+	recovered := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 80, ""),
+		"agy2":  makeSnap("agy", "agy2", 0, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+	}
+	decBack := Evaluate(now, "agy", accts, recovered, "paygo", ProviderState{LastSwitchAt: &old, LastToID: "paygo"}, pol)
+	if !decBack.ShouldSwitch || decBack.TargetID != "agy1" || !decBack.ActiveIsAPIKey || decBack.TargetIsAPIKey {
+		t.Fatalf("expected auto-return from paygo to agy1, got %+v", decBack)
+	}
+
+	// 3. Stale token drift heal recovers when an exhausted consumer clobbers an active PayGo vault slot.
+	heal, reason := ShouldHealStaleTokenDrift(accts, exhausted, "agy1", "paygo", pol)
+	if !heal || !strings.Contains(reason, "pay-as-you-go") {
+		t.Fatalf("expected stale drift heal back to paygo, got heal=%v reason=%q", heal, reason)
+	}
+	// Never heal back to an unauthenticated PayGo slot.
+	deadPayGo := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 0, ""),
+		"agy2":  makeSnap("agy", "agy2", 0, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Error: "invalid_grant"},
+	}
+	if healDead, _ := ShouldHealStaleTokenDrift(accts, deadPayGo, "agy1", "paygo", pol); healDead {
+		t.Fatalf("expected no stale drift heal to unauthenticated paygo slot")
+	}
+	// Never heal back to a PayGo slot with a non-auth refresh/discovery error.
+	erroredPayGo := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 0, ""),
+		"agy2":  makeSnap("agy", "agy2", 0, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Error: "agy OAuth client discovery failed"},
+	}
+	if healErr, _ := ShouldHealStaleTokenDrift(accts, erroredPayGo, "agy1", "paygo", pol); healErr {
+		t.Fatalf("expected no stale drift heal to refresh-errored paygo slot")
+	}
+	if healKR, _ := ShouldHealKeyringFileDrift(accts, erroredPayGo, "paygo", pol); healKR {
+		t.Fatalf("expected no keyring drift heal to refresh-errored paygo slot")
+	}
+	// Never heal back to paid PayGo when another OAuth account is healthy and eligible.
+	oauthAvailable := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 0, ""),
+		"agy2":  makeSnap("agy", "agy2", 80, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+	}
+	if healPaid, reason := ShouldHealStaleTokenDrift(accts, oauthAvailable, "agy1", "paygo", pol); healPaid {
+		t.Fatalf("expected no stale drift heal back to paygo when OAuth agy2 is healthy, got reason=%q", reason)
+	}
+	// Never overwrite a live PayGo account with a consumer slot.
+	if healLivePayGo, _ := ShouldHealStaleTokenDrift(accts, recovered, "paygo", "agy1", pol); healLivePayGo {
+		t.Fatalf("expected no stale drift heal overwriting live paygo")
+	}
+}

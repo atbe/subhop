@@ -453,17 +453,11 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 
 	stateDirty := false
 	for _, p := range ps {
-		accts := reg.AccountsForProvider(p.Name())
+		accts, quotasByID := providerAccountsAndQuotas(p.Name(), reg, slots)
 		live := liveByProv[p.Name()]
 		activeID := ""
 		if live.Found && !live.Wiped && !live.KeyringFileDrift && live.MatchedID != "" {
 			activeID = live.MatchedID
-		}
-		quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
-		for _, s := range slots {
-			if s.Record.Provider == p.Name() && s.Quota != nil {
-				quotasByID[s.Record.ID] = *s.Quota
-			}
 		}
 
 		// Self-heal stale background agy OAuth token clobbers (e.g. an old running agy process
@@ -605,7 +599,21 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 				stateDirty = true
 			}
 
-			activeHealthy := dec.Action == autofailover.ActionHoldHealthy && activeID != "" && dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct
+			activePayPerTokenHealthy := false
+			if dec.ActiveIsAPIKey && activeID != "" {
+				q, hasQ := quotasByID[activeID]
+				if !hasQ || !rank.IsAuthError(q.Error) {
+					activePayPerTokenHealthy = true
+					for _, acct := range accts {
+						if acct.ID == activeID && rank.IsPayGoAccount(acct) && hasQ && strings.TrimSpace(q.Error) != "" {
+							activePayPerTokenHealthy = false
+							break
+						}
+					}
+				}
+			}
+			activeHealthy := dec.Action == autofailover.ActionHoldHealthy && activeID != "" &&
+				((dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct) || activePayPerTokenHealthy)
 			var drainedAttemptedIDs map[string]bool
 			prevPending := st.Providers[p.Name()].PendingReloads
 			if len(prevPending) > 0 {
@@ -1333,17 +1341,11 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 					IncludeAPIKey:        opts.IncludeAPIKey,
 				}
 				for _, p := range ps {
-					accts := reg.AccountsForProvider(p.Name())
+					accts, quotasByID := providerAccountsAndQuotas(p.Name(), reg, slots)
 					live := liveByProv[p.Name()]
 					activeID := ""
 					if live.Found && !live.Wiped && !live.KeyringFileDrift && live.MatchedID != "" {
 						activeID = live.MatchedID
-					}
-					quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
-					for _, s := range slots {
-						if s.Record.Provider == p.Name() && s.Quota != nil {
-							quotasByID[s.Record.ID] = *s.Quota
-						}
 					}
 					previews = append(previews, autofailover.Evaluate(now, p.Name(), accts, quotasByID, activeID, st.Providers[p.Name()], pol))
 				}
@@ -1421,6 +1423,11 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 			pctStr := "?"
 			if d.ActivePct != nil {
 				pctStr = fmt.Sprintf("%.0f%%", *d.ActivePct)
+			} else if d.ActiveIsAPIKey {
+				pctStr = "api-key"
+				if d.Provider == "agy" {
+					pctStr = "paygo"
+				}
 			}
 			activeStr := d.ActiveDesc
 			if activeStr == "" {
@@ -1443,10 +1450,16 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 			fromLabel := fmt.Sprintf("%.0f%%", ev.FromPct)
 			if ev.FromAPIKey {
 				fromLabel = "api-key"
+				if ev.Provider == "agy" {
+					fromLabel = "paygo"
+				}
 			}
 			toLabel := fmt.Sprintf("%.0f%%", ev.ToPct)
 			if ev.ToAPIKey {
 				toLabel = "api-key"
+				if ev.Provider == "agy" {
+					toLabel = "paygo"
+				}
 			}
 			_, _ = fmt.Fprintf(a.Stdout, "  %s  %-6s %s (%s) -> %s (%s)",
 				ev.At.Local().Format("2006-01-02 15:04:05"), ev.Provider, ev.FromDesc, fromLabel, ev.ToDesc, toLabel)

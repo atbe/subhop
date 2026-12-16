@@ -237,6 +237,15 @@ func (q *quotaHTTPClient) FetchRemoteQuota(ctx context.Context, accountID string
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
+	if strings.EqualFold(plan, PlanPayGo) {
+		return provider.QuotaSnapshot{
+			Provider:  "agy",
+			AccountID: accountID,
+			Plan:      PlanPayGo,
+			Source:    PlanPayGo,
+			FetchedAt: now.UTC(),
+		}, nil
+	}
 
 	body := map[string]any{"project": project}
 	summaryRaw, err := q.postCloud(ctx, client, authMethod, "retrieveUserQuotaSummary", access, ua, body, now)
@@ -274,8 +283,16 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 		"metadata": map[string]any{"ideType": "ANTIGRAVITY"},
 	}, now)
 	if err != nil {
-		if strings.TrimSpace(tf.ProjectID) != "" {
-			return strings.TrimSpace(tf.ProjectID), normalizeTier(tf.UserTier, tf.TierDisplayName), nil
+		var httpErr *quotaHTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusUnauthorized {
+			return "", "", err
+		}
+		knownTier := normalizeTier(tf.UserTier, tf.TierDisplayName)
+		// Never fall through to retrieveUserQuotaSummary for a tierless GCP account
+		// when loadCodeAssist fails: PayGo returns synthetic 100% buckets that would
+		// otherwise be cached as free subscription quota without billing opt-in.
+		if strings.TrimSpace(tf.ProjectID) != "" && (tf.CanonicalAuthMethod() != AuthMethodGCP || knownTier != "") {
+			return strings.TrimSpace(tf.ProjectID), knownTier, nil
 		}
 		return "", "", err
 	}
@@ -309,6 +326,9 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 		plan = normalizeTier(info.CurrentTier.ID, info.CurrentTier.Name)
 	default:
 		plan = normalizeTier(tf.UserTier, tf.TierDisplayName)
+		if plan == "" && tf.CanonicalAuthMethod() == AuthMethodGCP {
+			plan = PlanPayGo
+		}
 	}
 
 	q.mu.Lock()

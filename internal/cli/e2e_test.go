@@ -393,22 +393,17 @@ exit 0
 			},
 			"agy:" + ids["agy:paygo"]: map[string]any{
 				"last_good": map[string]any{
-					"provider": "agy", "account_id": ids["agy:paygo"], "source": "cli", "fetched_at": nowUTC,
-					"binding_remaining_pct": 8.0,
-					"buckets": []map[string]any{
-						{"id": "gemini-5h", "group": "Gemini Models", "window": "5h", "remaining_pct": 8.0},
-						{"id": "3p-5h", "group": "Claude and GPT models", "window": "5h", "remaining_pct": 85.0},
-					},
+					"provider": "agy", "account_id": ids["agy:paygo"], "plan": "paygo", "source": "paygo", "fetched_at": nowUTC,
 				},
 				"updated_at": nowUTC,
 			},
 			"agy:" + ids["agy:consumer"]: map[string]any{
 				"last_good": map[string]any{
 					"provider": "agy", "account_id": ids["agy:consumer"], "source": "api", "fetched_at": nowUTC,
-					"binding_remaining_pct": 88.0,
+					"binding_remaining_pct": 2.0,
 					"buckets": []map[string]any{
 						{"id": "gemini-5h", "group": "Gemini Models", "window": "5h", "remaining_pct": 88.0},
-						{"id": "3p-5h", "group": "Claude and GPT models", "window": "5h", "remaining_pct": 10.0},
+						{"id": "3p-5h", "group": "Claude and GPT models", "window": "5h", "remaining_pct": 2.0},
 					},
 				},
 				"updated_at": nowUTC,
@@ -424,13 +419,27 @@ exit 0
 	if code != 0 || !strings.Contains(out, `"switched": true`) || !strings.Contains(out, ids["claude:work"]) {
 		t.Fatalf("rotate claude failed: %d out=%s err=%s", code, out, errOut)
 	}
-	code, out, _ = runBin(t, bin, env, "rotate", "--provider", "agy", "--family", "3p", "--json")
-	if code != 0 || !strings.Contains(out, `"switched": false`) {
-		t.Fatalf("expected agy 3p healthy (no rotate): %d out=%s", code, out)
+	// Active agy:paygo holds on rotate without --force, and rotates back to consumer with --force.
+	code, out, _ = runBin(t, bin, env, "rotate", "--provider", "agy", "--family", "gemini", "--json")
+	if code != 0 || !strings.Contains(out, `"switched": false`) || !strings.Contains(out, "pay-as-you-go") {
+		t.Fatalf("expected active agy paygo to hold without --force: %d out=%s", code, out)
 	}
-	code, out, errOut = runBin(t, bin, env, "rotate", "--provider", "agy", "--family", "gemini", "--json")
+	code, out, errOut = runBin(t, bin, env, "rotate", "--provider", "agy", "--family", "gemini", "--force", "--json")
 	if code != 0 || !strings.Contains(out, `"switched": true`) || !strings.Contains(out, ids["agy:consumer"]) {
-		t.Fatalf("rotate agy gemini failed: %d out=%s err=%s", code, out, errOut)
+		t.Fatalf("rotate agy gemini --force failed: %d out=%s err=%s", code, out, errOut)
+	}
+	// Active agy:consumer is healthy on gemini (88%), exhausted on 3p (2%); best --bucket 3p only falls back to paygo with --include-api-key.
+	code, out, _ = runBin(t, bin, env, "rotate", "--provider", "agy", "--family", "gemini", "--json")
+	if code != 0 || !strings.Contains(out, `"switched": false`) {
+		t.Fatalf("expected agy consumer gemini healthy (no rotate): %d out=%s", code, out)
+	}
+	code, out, errOut = runBin(t, bin, env, "best", "--provider", "agy", "--bucket", "3p", "--json")
+	if code == 0 || !strings.Contains(out, `"ok": false`) || !strings.Contains(out, "no eligible account") {
+		t.Fatalf("expected best agy 3p to exclude paygo by default: %d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = runBin(t, bin, env, "best", "--provider", "agy", "--bucket", "3p", "--include-api-key", "--json")
+	if code != 0 || !strings.Contains(out, `"ok": true`) || !strings.Contains(out, `"switched": true`) || !strings.Contains(out, ids["agy:paygo"]) || !strings.Contains(out, `"api_key_fallback": true`) {
+		t.Fatalf("expected best agy 3p --include-api-key to fall back to paygo: %d out=%s err=%s", code, out, errOut)
 	}
 
 	// 9. Simulated crash journal -> doctor detects -> rebuild --recover-journal clears it cleanly.
