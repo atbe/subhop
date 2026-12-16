@@ -113,7 +113,9 @@ func (a *App) loadQuotas(
 		if a.Cache != nil {
 			for _, t := range tasks {
 				if snap, ok, err := a.Cache.Get(ctx, t.key); err == nil && ok && snap != nil {
-					quotas[t.key] = *snap
+					snapCopy := *snap
+					sanitizePayGoQuota(t.acct, &snapCopy)
+					quotas[t.key] = snapCopy
 				} else if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok && entry.LastError != "" {
 					quotas[t.key] = provider.QuotaSnapshot{
 						Provider:     t.acct.Provider,

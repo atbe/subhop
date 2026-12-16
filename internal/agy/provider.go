@@ -168,6 +168,20 @@ func isPayGoPlan(plan string) bool {
 	return p == PlanPayGo || p == "gcp-paygo"
 }
 
+// sanitizePayGoSnapshot strips any legacy synthetic per-model quota buckets
+// (e.g. written to usage-cache.json by an older subhop binary) from a GCP
+// Pay-As-You-Go snapshot.
+func sanitizePayGoSnapshot(snap provider.QuotaSnapshot) provider.QuotaSnapshot {
+	snap.Plan = PlanPayGo
+	snap.Buckets = nil
+	snap.BindingRemPct = nil
+	snap.LimitingGroup = ""
+	if strings.TrimSpace(snap.Error) == "" {
+		snap.Source = PlanPayGo
+	}
+	return snap
+}
+
 func pathExistsNoFollow(path string) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
@@ -1248,6 +1262,9 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 	if len(toFetch) == 0 {
 		if snap, ok := cached[key]; ok {
 			snap.Source = "cache"
+			if isPayGoPlan(acct.Plan) || isPayGoPlan(snap.Plan) {
+				snap = sanitizePayGoSnapshot(snap)
+			}
 			return snap, nil
 		}
 		errMsg := "quota fetch deferred by cache lease or rate-limit backoff"
