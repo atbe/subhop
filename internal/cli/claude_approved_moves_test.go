@@ -371,4 +371,82 @@ func TestCLIConfigToggleAndEnvOverrideForClaudeAutoApproveMoves(t *testing.T) {
 		reEnabledMoves["login:uuid-d2:org-d2>login:uuid-d1:org-d1"] != true {
 		t.Fatalf("expected immediate sync on `config set claude_auto_approve_moves true`, got %v", reEnabledMoves)
 	}
+	if got := readCLISettingsEnv(t, home)["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]; got != "1" {
+		t.Fatalf("expected settings.json env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 on re-enable, got %q", got)
+	}
+}
+
+func readCLISettingsEnv(t *testing.T, home string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if err != nil {
+		t.Fatalf("read settings.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal settings.json: %v", err)
+	}
+	envMap, _ := doc["env"].(map[string]any)
+	return envMap
+}
+
+func TestCLIAutoTickSyncsClaudeAccountDialogSetting(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
+	t.Setenv("SUBHOP_CLAUDE_AUTO_APPROVE_MOVES", "")
+
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dataDir := filepath.Join(root, "subhop")
+	app := newClaudeCLIApp(t, home, dataDir)
+
+	var out, errBuf strings.Builder
+	app.Stdout = &out
+	app.Stderr = &errBuf
+
+	seedClaudeLiveFiles(t, home, "uuid-at1", "org-at1", "at1@example.com", "sk-ant-oat01-AT1", "sk-ant-ort01-AT1")
+	if rc := Run(ctx, app, []string{"add", "--provider", "claude", "--alias", "at1"}); rc != 0 {
+		t.Fatalf("add at1 rc=%d err=%s", rc, errBuf.String())
+	}
+
+	// Verify `subhop add --provider claude --api-key` proactively sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG.
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	if err := os.Remove(settingsPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove settings.json: %v", err)
+	}
+	app.Stdin = strings.NewReader("sk-ant-api03-autoticksync1111111111111111\n")
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"add", "--provider", "claude", "--api-key", "--alias", "at-api"}); rc != 0 {
+		t.Fatalf("add --api-key rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if got := readCLISettingsEnv(t, home)["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]; got != "1" {
+		t.Fatalf("expected add --api-key to sync CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, got %q", got)
+	}
+
+	// Simulate an existing host upgrading subhop before settings.json has the env flag.
+	if err := os.Remove(settingsPath); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove settings.json: %v", err)
+	}
+
+	// Dry-run tick must NOT create or mutate settings.json.
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"auto", "tick", "--provider", "claude", "--dry-run", "--json"}); rc != 0 {
+		t.Fatalf("auto tick --dry-run rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if _, err := os.Stat(settingsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected auto tick --dry-run not to create settings.json, stat err=%v", err)
+	}
+
+	// Live tick proactively syncs settings.json env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1".
+	out.Reset()
+	errBuf.Reset()
+	if rc := Run(ctx, app, []string{"auto", "tick", "--provider", "claude", "--json"}); rc != 0 {
+		t.Fatalf("auto tick rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	if got := readCLISettingsEnv(t, home)["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"]; got != "1" {
+		t.Fatalf("expected auto tick to sync CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, got %q", got)
+	}
 }

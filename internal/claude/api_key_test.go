@@ -913,6 +913,8 @@ func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
 		t.Fatalf("AddAPIKey: %v", err)
 	}
 
+	// Case 1: With default claude_auto_approve_moves=true, CaptureLive/AddAPIKey proactively
+	// created settings.json with env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1".
 	// Fault-inject failure when writing ~/.claude.json (after settings.json, script, and key file were written).
 	te.prov.SetWriteFileAtomic(func(path string, data []byte, perm os.FileMode) error {
 		if path == cp.GlobalConfig {
@@ -924,9 +926,17 @@ func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
 		t.Fatalf("expected Switch to fail on injected global config write error")
 	}
 
-	// Rollback must remove newly created settings.json, script, and key file, and restore OAuth.
-	if _, err := os.Stat(cp.SettingsFile); !os.IsNotExist(err) {
-		t.Fatalf("expected newly created settings.json removed on rollback, stat err=%v", err)
+	// Rollback must strip apiKeyHelper while preserving pre-existing settings.json keys,
+	// remove script and key file, and restore OAuth.
+	settingsAfter, err := os.ReadFile(cp.SettingsFile)
+	if err != nil {
+		t.Fatalf("expected pre-existing settings.json preserved on rollback, err=%v", err)
+	}
+	if _, hasHelper, _ := extractSettingsAPIKeyHelper(settingsAfter); hasHelper {
+		t.Fatalf("expected apiKeyHelper stripped on rollback, got %s", string(settingsAfter))
+	}
+	if enabled, derr := settingsHasDisableAccountDialog(settingsAfter); derr != nil || !enabled {
+		t.Fatalf("expected CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG preserved on rollback, enabled=%v err=%v body=%s", enabled, derr, string(settingsAfter))
 	}
 	if _, err := os.Stat(cp.APIKeyHelperScript); !os.IsNotExist(err) {
 		t.Fatalf("expected helper script removed on rollback, stat err=%v", err)
@@ -938,5 +948,24 @@ func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
 	oauthAfter, _, _ := extractClaudeAiOAuth(credAfter)
 	if oauthAfter.AccessToken != "sk-ant-oat01-rbh-access-1234567890" {
 		t.Fatalf("rollback failed to restore claudeAiOauth: %+v", oauthAfter)
+	}
+
+	// Case 2: When settings.json did not exist prior to Switch (e.g. claude_auto_approve_moves=false),
+	// rollback must remove the newly created settings.json completely.
+	if err := os.Remove(cp.SettingsFile); err != nil {
+		t.Fatalf("remove settings.json: %v", err)
+	}
+	te.prov.settings.ClaudeAutoApproveMoves = false
+	if _, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{}); err == nil {
+		t.Fatalf("expected Switch to fail on injected global config write error (absent settings.json)")
+	}
+	if _, err := os.Stat(cp.SettingsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created settings.json removed on rollback, stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperScript); !os.IsNotExist(err) {
+		t.Fatalf("expected helper script removed on rollback (case 2), stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperKeyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected helper key file removed on rollback (case 2), stat err=%v", err)
 	}
 }
