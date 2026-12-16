@@ -280,6 +280,12 @@ func FormatQuotaReason(q *provider.QuotaSnapshot, now time.Time) string {
 		}
 		return "api-key (pay-per-token)"
 	}
+	if len(q.Buckets) == 0 && (strings.EqualFold(strings.TrimSpace(q.Plan), "paygo") || strings.EqualFold(strings.TrimSpace(q.Source), "paygo")) {
+		if errReason := classifyQuotaError(q.Error, q.BackoffUntil, now); errReason != "" {
+			return errReason
+		}
+		return "gcp pay-as-you-go (pay-per-token)"
+	}
 	errReason := classifyQuotaError(q.Error, q.BackoffUntil, now)
 	if len(q.Buckets) > 0 && q.Stale {
 		base := "cached " + FormatAge(q.FetchedAt, now)

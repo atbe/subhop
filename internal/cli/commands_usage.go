@@ -373,6 +373,9 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 			if q, ok := quotas[k]; ok {
 				qCopy := q
 				qPtr = &qCopy
+				if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(q.Plan) != "" {
+					acct.Plan = strings.TrimSpace(q.Plan)
+				}
 			}
 			rows = append(rows, usageRow{
 				Provider: p.Name(),
@@ -494,10 +497,13 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 		ShowProgress: !g.JSON && !g.Quiet,
 	})
 	byAccountID := make(map[string]provider.QuotaSnapshot, len(accts))
-	for _, acct := range accts {
+	for i, acct := range accts {
 		k := provider.CacheKey(p.Name(), acct.ID)
 		if q, ok := rawQuotas[k]; ok {
 			byAccountID[acct.ID] = q
+			if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(q.Plan) != "" {
+				accts[i].Plan = strings.TrimSpace(q.Plan)
+			}
 		}
 	}
 

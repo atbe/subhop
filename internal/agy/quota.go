@@ -237,6 +237,15 @@ func (q *quotaHTTPClient) FetchRemoteQuota(ctx context.Context, accountID string
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
+	if strings.EqualFold(plan, PlanPayGo) {
+		return provider.QuotaSnapshot{
+			Provider:  "agy",
+			AccountID: accountID,
+			Plan:      PlanPayGo,
+			Source:    PlanPayGo,
+			FetchedAt: now.UTC(),
+		}, nil
+	}
 
 	body := map[string]any{"project": project}
 	summaryRaw, err := q.postCloud(ctx, client, authMethod, "retrieveUserQuotaSummary", access, ua, body, now)
@@ -274,6 +283,10 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 		"metadata": map[string]any{"ideType": "ANTIGRAVITY"},
 	}, now)
 	if err != nil {
+		var httpErr *quotaHTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusUnauthorized {
+			return "", "", err
+		}
 		if strings.TrimSpace(tf.ProjectID) != "" {
 			return strings.TrimSpace(tf.ProjectID), normalizeTier(tf.UserTier, tf.TierDisplayName), nil
 		}
@@ -309,6 +322,9 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 		plan = normalizeTier(info.CurrentTier.ID, info.CurrentTier.Name)
 	default:
 		plan = normalizeTier(tf.UserTier, tf.TierDisplayName)
+		if plan == "" && tf.CanonicalAuthMethod() == AuthMethodGCP {
+			plan = PlanPayGo
+		}
 	}
 
 	q.mu.Lock()

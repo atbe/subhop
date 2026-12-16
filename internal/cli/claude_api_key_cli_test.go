@@ -349,3 +349,18 @@ func TestCLIAutoFailoverToClaudeAPIKeyAndAutoReturnToOAuth(t *testing.T) {
 		t.Fatalf("expected dynamic config reload to enable API-key failover, got %+v", repReload)
 	}
 }
+
+func TestRenderAgyGCPPayGoQuotaAndPlanBadge(t *testing.T) {
+	pal := makePalette(false)
+	now := time.Now().UTC()
+
+	if got := FormatQuotaReason(&provider.QuotaSnapshot{Provider: "agy", Plan: "paygo", Source: "paygo"}, now); got != "gcp pay-as-you-go (pay-per-token)" {
+		t.Fatalf("healthy paygo reason = %q, want %q", got, "gcp pay-as-you-go (pay-per-token)")
+	}
+	if got := FormatQuotaReason(&provider.QuotaSnapshot{Provider: "agy", Plan: "paygo", Error: "token refresh failed (HTTP 400): invalid_grant"}, now); got != "re-auth needed" {
+		t.Fatalf("auth-errored paygo reason = %q, want %q", got, "re-auth needed")
+	}
+	if got := RenderPlanBadge("paygo", "gcp", pal); got != "[paygo]" {
+		t.Fatalf("paygo plan badge = %q, want %q", got, "[paygo]")
+	}
+}

@@ -195,7 +195,7 @@ func (p *Provider) runSingleIsolatedTurn(
 
 	// Always sync back refreshed tokens strictly to acct's own vault slot,
 	// never mutating the shared native token file or any other account's slot.
-	_ = p.syncBackSessionToken(ctx, acct, profPaths.CLITokenFile, beforeFP)
+	_ = p.syncBackSessionToken(ctx, acct, profPaths, beforeFP)
 
 	return exitCode, capturedConvID, runErr
 }
@@ -219,8 +219,20 @@ func (p *Provider) seedIsolatedProfile(acct store.AccountRecord, tf TokenFile, p
 	if err != nil {
 		return fmt.Errorf("marshal isolated agy token: %w", err)
 	}
-	if err := store.WriteFileAtomic(profPaths.CLITokenFile, tokenBytes, 0o600); err != nil {
-		return fmt.Errorf("write isolated agy token: %w", err)
+	if tf.Unified {
+		if err := store.WriteFileAtomic(profPaths.UnifiedCLITokenFile, tokenBytes, 0o600); err != nil {
+			return fmt.Errorf("write isolated agy unified token: %w", err)
+		}
+		if err := store.WriteFileAtomic(profPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
+			return fmt.Errorf("write isolated agy unified session marker: %w", err)
+		}
+		_ = os.Remove(profPaths.CLITokenFile)
+	} else {
+		if err := store.WriteFileAtomic(profPaths.CLITokenFile, tokenBytes, 0o600); err != nil {
+			return fmt.Errorf("write isolated agy token: %w", err)
+		}
+		_ = os.Remove(profPaths.UnifiedSessionFile)
+		_ = os.Remove(profPaths.UnifiedCLITokenFile)
 	}
 
 	reg, _ := p.vault.LoadRegistry()
@@ -262,14 +274,27 @@ func (p *Provider) seedIsolatedProfile(acct store.AccountRecord, tf TokenFile, p
 // syncBackSessionToken persists a refreshed token from an isolated profile back
 // ONLY into acct's own vault slot, never touching the native token file or the
 // registry's ActiveID / ActivationGen pointers.
-func (p *Provider) syncBackSessionToken(ctx context.Context, acct store.AccountRecord, tokenFilePath, beforeFP string) error {
-	raw, err := store.ReadFileNoFollow(tokenFilePath, 1<<20)
+func (p *Provider) syncBackSessionToken(ctx context.Context, acct store.AccountRecord, profPaths AgyPaths, beforeFP string) error {
+	var (
+		raw       []byte
+		isUnified bool
+		err       error
+	)
+	if info, serr := os.Lstat(profPaths.UnifiedSessionFile); serr == nil && info.Mode().IsRegular() {
+		raw, err = store.ReadFileNoFollow(profPaths.UnifiedCLITokenFile, 1<<20)
+		isUnified = true
+	} else {
+		raw, err = store.ReadFileNoFollow(profPaths.CLITokenFile, 1<<20)
+	}
 	if err != nil {
 		return err
 	}
 	tf, err := ParseTokenFile(raw)
 	if err != nil || tf.IsWiped() {
 		return err
+	}
+	if isUnified {
+		tf.Unified = true
 	}
 	newFP := tf.Fingerprint()
 	if newFP == "" || newFP == beforeFP {
@@ -408,16 +433,19 @@ func (p *Provider) writeStderrf(format string, args ...any) {
 func resolveIsolatedProfilePaths(profileHome, dataDir string) AgyPaths {
 	profileHome = filepath.Clean(profileHome)
 	cliDir := filepath.Join(profileHome, ".gemini", "antigravity-cli")
+	tokenFile := filepath.Join(cliDir, "antigravity-oauth-token")
 	return AgyPaths{
-		Home:               profileHome,
-		CLIDir:             cliDir,
-		CLITokenFile:       filepath.Join(cliDir, "antigravity-oauth-token"),
-		SettingsFile:       filepath.Join(cliDir, "settings.json"),
-		InstallIDFile:      filepath.Join(cliDir, "installation_id"),
-		IDETokenFile:       filepath.Join(profileHome, ".gemini", "antigravity", "antigravity-oauth-token"),
-		JetskiTokenFile:    filepath.Join(profileHome, ".gemini", "jetski-standalone-oauth-token"),
-		DefaultProjectFile: filepath.Join(cliDir, "cache", "default_project_id.txt"),
-		SessionLockFile:    filepath.Join(dataDir, ".agy-session.lock"),
+		Home:                profileHome,
+		CLIDir:              cliDir,
+		CLITokenFile:        tokenFile,
+		UnifiedCLITokenFile: tokenFile + "-unified",
+		UnifiedSessionFile:  tokenFile + "-unified-session",
+		SettingsFile:        filepath.Join(cliDir, "settings.json"),
+		InstallIDFile:       filepath.Join(cliDir, "installation_id"),
+		IDETokenFile:        filepath.Join(profileHome, ".gemini", "antigravity", "antigravity-oauth-token"),
+		JetskiTokenFile:     filepath.Join(profileHome, ".gemini", "jetski-standalone-oauth-token"),
+		DefaultProjectFile:  filepath.Join(cliDir, "cache", "default_project_id.txt"),
+		SessionLockFile:     filepath.Join(dataDir, ".agy-session.lock"),
 		BypassMarkers: []string{
 			filepath.Join(profileHome, ".gemini", "cache", "antigravity-keyring-unavailable"),
 			filepath.Join(cliDir, "cache", "antigravity-keyring-unavailable"),

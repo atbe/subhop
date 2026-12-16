@@ -11,17 +11,19 @@ import (
 // Generic Gemini CLI files (~/.gemini/oauth_creds.json, google_accounts.json)
 // are intentionally excluded and never touched.
 type AgyPaths struct {
-	Home               string
-	CLIDir             string
-	CLITokenFile       string
-	SettingsFile       string
-	InstallIDFile      string
-	IDETokenFile       string
-	JetskiTokenFile    string
-	DefaultProjectFile string
-	SessionLockFile    string
-	BypassMarkers      []string
-	DesktopDataDir     string
+	Home                string
+	CLIDir              string
+	CLITokenFile        string
+	UnifiedCLITokenFile string
+	UnifiedSessionFile  string
+	SettingsFile        string
+	InstallIDFile       string
+	IDETokenFile        string
+	JetskiTokenFile     string
+	DefaultProjectFile  string
+	SessionLockFile     string
+	BypassMarkers       []string
+	DesktopDataDir      string
 }
 
 // ResolveAgyPaths constructs Antigravity paths rooted at home (with optional
@@ -35,15 +37,17 @@ func ResolveAgyPaths(home, dataDir string) AgyPaths {
 		cliDir = filepath.Dir(tokenFile)
 	}
 	return AgyPaths{
-		Home:               home,
-		CLIDir:             cliDir,
-		CLITokenFile:       tokenFile,
-		SettingsFile:       filepath.Join(cliDir, "settings.json"),
-		InstallIDFile:      filepath.Join(cliDir, "installation_id"),
-		IDETokenFile:       filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
-		JetskiTokenFile:    filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
-		DefaultProjectFile: filepath.Join(cliDir, "cache", "default_project_id.txt"),
-		SessionLockFile:    filepath.Join(dataDir, ".agy-session.lock"),
+		Home:                home,
+		CLIDir:              cliDir,
+		CLITokenFile:        tokenFile,
+		UnifiedCLITokenFile: tokenFile + "-unified",
+		UnifiedSessionFile:  tokenFile + "-unified-session",
+		SettingsFile:        filepath.Join(cliDir, "settings.json"),
+		InstallIDFile:       filepath.Join(cliDir, "installation_id"),
+		IDETokenFile:        filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
+		JetskiTokenFile:     filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+		DefaultProjectFile:  filepath.Join(cliDir, "cache", "default_project_id.txt"),
+		SessionLockFile:     filepath.Join(dataDir, ".agy-session.lock"),
 		BypassMarkers: []string{
 			filepath.Join(home, ".gemini", "cache", "antigravity-keyring-unavailable"),
 			filepath.Join(cliDir, "cache", "antigravity-keyring-unavailable"),

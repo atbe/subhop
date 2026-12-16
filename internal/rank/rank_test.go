@@ -491,3 +491,64 @@ func TestSelectRotationAPIKeyBehavior(t *testing.T) {
 		t.Fatalf("expected forced rotation from api2 back to oauth1, got %+v", rotBack)
 	}
 }
+
+func TestSelectBestAndRotateGCPPayGoLastResort(t *testing.T) {
+	accts := []store.AccountRecord{
+		{ID: "agy1", Provider: "agy", Email: "one@example.com", AuthMethod: "consumer", Plan: "Ultra"},
+		{ID: "agy2", Provider: "agy", Email: "two@example.com", AuthMethod: "consumer", Plan: "Pro"},
+		{ID: "paygo", Provider: "agy", Email: "work@example.com", Alias: "paygo", AuthMethod: "gcp", Plan: "paygo", ProjectID: "prod-proj"},
+	}
+
+	exhausted := map[string]provider.QuotaSnapshot{
+		"agy1":  {Provider: "agy", AccountID: "agy1", Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 0}}},
+		"agy2":  {Provider: "agy", AccountID: "agy2", Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 2}}},
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+	}
+
+	// 1. PayGo excluded when IncludeAPIKey=false.
+	resOff := SelectBest("agy", accts, exhausted, "agy1", Options{IncludeAPIKey: false})
+	if resOff.Found {
+		t.Fatalf("expected PayGo excluded when IncludeAPIKey=false, got %+v", resOff)
+	}
+
+	// 2. PayGo selected strictly last when all consumer accounts are exhausted and IncludeAPIKey=true.
+	resFallback := SelectBest("agy", accts, exhausted, "agy1", Options{IncludeAPIKey: true})
+	if !resFallback.Found || resFallback.Best == nil || resFallback.Best.Record.ID != "paygo" || !resFallback.Best.APIKeyFallback {
+		t.Fatalf("expected paygo last-resort fallback, got %+v", resFallback)
+	}
+	if !strings.Contains(resFallback.Reason, "pay-as-you-go") {
+		t.Fatalf("expected pay-as-you-go reason, got %q", resFallback.Reason)
+	}
+
+	// 3. Consumer account with headroom always outranks PayGo.
+	healthy := map[string]provider.QuotaSnapshot{
+		"agy1":  {Provider: "agy", AccountID: "agy1", Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 0}}},
+		"agy2":  {Provider: "agy", AccountID: "agy2", Buckets: []provider.Bucket{{ID: "gemini-weekly", Group: "Gemini Models", Window: "weekly", RemainingPct: 12}}},
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+	}
+	resConsumer := SelectBest("agy", accts, healthy, "agy1", Options{IncludeAPIKey: true})
+	if !resConsumer.Found || resConsumer.Best == nil || resConsumer.Best.Record.ID != "agy2" || resConsumer.Best.APIKeyFallback {
+		t.Fatalf("expected consumer agy2 to outrank paygo, got %+v", resConsumer)
+	}
+
+	// 4. Unauthenticated PayGo (revoked OAuth refresh token) is skipped.
+	deadPayGo := map[string]provider.QuotaSnapshot{
+		"agy1":  exhausted["agy1"],
+		"agy2":  exhausted["agy2"],
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Error: "oauth refresh rejected: invalid_grant (HTTP 400)"},
+	}
+	resDead := SelectBest("agy", accts, deadPayGo, "agy1", Options{IncludeAPIKey: true})
+	if resDead.Found {
+		t.Fatalf("expected unauthenticated paygo to be skipped, got %+v", resDead)
+	}
+
+	// 5. SelectRotation rotates exhausted consumer to PayGo and holds on PayGo without --force.
+	rotToPayGo := SelectRotation("agy", accts, exhausted, "agy1", 10, 25, false, Options{IncludeAPIKey: true})
+	if !rotToPayGo.ShouldSwitch || rotToPayGo.TargetID != "paygo" || !strings.Contains(rotToPayGo.Reason, "pay-as-you-go") {
+		t.Fatalf("expected rotation to paygo, got %+v", rotToPayGo)
+	}
+	rotHold := SelectRotation("agy", accts, healthy, "paygo", 10, 10, false, Options{IncludeAPIKey: true})
+	if rotHold.ShouldSwitch {
+		t.Fatalf("expected hold on active paygo without --force, got %+v", rotHold)
+	}
+}

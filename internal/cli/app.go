@@ -691,6 +691,9 @@ func (a *App) buildSlotsWithOptions(
 				if snap, ok := quotas[provider.CacheKey(acct.Provider, acct.ID)]; ok {
 					snapCopy := snap
 					q = &snapCopy
+					if strings.TrimSpace(acct.Plan) == "" && strings.TrimSpace(snap.Plan) != "" {
+						acct.Plan = strings.TrimSpace(snap.Plan)
+					}
 				}
 			}
 			slots = append(slots, provider.Slot{
@@ -702,4 +705,26 @@ func (a *App) buildSlotsWithOptions(
 		}
 	}
 	return slots, liveByProv, warnings
+}
+
+// providerAccountsAndQuotas returns provider accounts enriched with any plan
+// discovered in the current quota fetch/cache snapshot when the registry record
+// still has an empty Plan (e.g. first tick after adding or upgrading a GCP PayGo
+// account), alongside the per-account quota map.
+func providerAccountsAndQuotas(provName string, reg *store.Registry, slots []provider.Slot) ([]store.AccountRecord, map[string]provider.QuotaSnapshot) {
+	accts := reg.AccountsForProvider(provName)
+	quotasByID := make(map[string]provider.QuotaSnapshot, len(accts))
+	for _, s := range slots {
+		if s.Record.Provider == provName && s.Quota != nil {
+			quotasByID[s.Record.ID] = *s.Quota
+		}
+	}
+	for i := range accts {
+		if strings.TrimSpace(accts[i].Plan) == "" {
+			if q, ok := quotasByID[accts[i].ID]; ok && strings.TrimSpace(q.Plan) != "" {
+				accts[i].Plan = strings.TrimSpace(q.Plan)
+			}
+		}
+	}
+	return accts, quotasByID
 }

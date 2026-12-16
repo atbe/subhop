@@ -60,6 +60,15 @@ type OAuthClient struct {
 	ClientSecret string
 }
 
+// DiscoverOAuthClientForToken resolves OAuth client credentials for tf.
+// Antigravity v1.5.31+ unified sign-in tokens use the GCP/unified OAuth client.
+func DiscoverOAuthClientForToken(agyBin string, tf TokenFile) (OAuthClient, error) {
+	if tf.UsesUnifiedOAuthClient() {
+		return DiscoverOAuthClient(agyBin, AuthMethodGCP)
+	}
+	return DiscoverOAuthClient(agyBin, tf.CanonicalAuthMethod())
+}
+
 // DiscoverOAuthClient resolves OAuth client credentials for authMethod via env
 // overrides first, then by scanning the installed `agy` binary against known
 // SHA-256 fingerprints.
@@ -462,26 +471,79 @@ func IsolatedNativeLogin(ctx context.Context, agyBin string, stdin io.Reader, st
 	cmd.Env = filteredIsolatedEnv(os.Environ(), tmpHome)
 	if err := cmd.Run(); err != nil {
 		// Check whether agy wrote a token before exiting non-zero (e.g., user quit after login).
-		if raw, rerr := os.ReadFile(tmpPaths.CLITokenFile); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
-			if tf, perr := ParseTokenFile(raw); perr == nil && !tf.IsWiped() {
-				return tf, nil
-			}
+		if tf, rerr := readIsolatedCapturedToken(tmpPaths); rerr == nil {
+			return tf, nil
 		}
 		return TokenFile{}, fmt.Errorf("isolated agy login failed: %w", err)
 	}
 
-	raw, err := os.ReadFile(tmpPaths.CLITokenFile)
+	tf, err := readIsolatedCapturedToken(tmpPaths)
 	if err != nil {
-		return TokenFile{}, fmt.Errorf("no agy credential captured during login: %w", err)
+		return TokenFile{}, err
+	}
+	return tf, nil
+}
+
+func readIsolatedCapturedToken(paths AgyPaths) (TokenFile, error) {
+	var (
+		raw       []byte
+		isUnified bool
+		err       error
+	)
+	if paths.UnifiedCLITokenFile != "" {
+		if uRaw, uErr := os.ReadFile(paths.UnifiedCLITokenFile); uErr == nil && len(bytes.TrimSpace(uRaw)) > 0 {
+			raw = uRaw
+			isUnified = true
+		}
+	}
+	if len(raw) == 0 {
+		raw, err = os.ReadFile(paths.CLITokenFile)
+		if err != nil {
+			return TokenFile{}, fmt.Errorf("no agy credential captured during login: %w", err)
+		}
 	}
 	tf, err := ParseTokenFile(raw)
 	if err != nil {
 		return TokenFile{}, err
 	}
+	if isUnified {
+		tf.Unified = true
+	}
 	if tf.IsWiped() {
 		return TokenFile{}, errors.New("captured agy credential has empty tokens")
 	}
+	populateGCPFromSettings(paths.SettingsFile, &tf)
 	return tf, nil
+}
+
+// populateGCPFromSettings fills missing ProjectID/Region from settings.json's gcp block
+// when a GCP token file omits them.
+func populateGCPFromSettings(settingsPath string, tf *TokenFile) {
+	if tf == nil || tf.CanonicalAuthMethod() != AuthMethodGCP {
+		return
+	}
+	if strings.TrimSpace(tf.ProjectID) != "" && strings.TrimSpace(tf.Region) != "" {
+		return
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var doc struct {
+		GCP struct {
+			Project  string `json:"project"`
+			Location string `json:"location"`
+		} `json:"gcp"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return
+	}
+	if strings.TrimSpace(tf.ProjectID) == "" && strings.TrimSpace(doc.GCP.Project) != "" {
+		tf.ProjectID = strings.TrimSpace(doc.GCP.Project)
+	}
+	if strings.TrimSpace(tf.Region) == "" && strings.TrimSpace(doc.GCP.Location) != "" {
+		tf.Region = strings.TrimSpace(doc.GCP.Location)
+	}
 }
 
 func filteredIsolatedEnv(base []string, tmpHome string) []string {

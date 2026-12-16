@@ -273,9 +273,10 @@ func Evaluate(
 	//   subject to cooldown and rate cap guards.
 	if rank.IsAPIKeyAccount(activeRec) {
 		dec.ActiveIsAPIKey = true
+		kindLabel := payPerTokenLabel(activeRec)
 		if !pol.IncludeAPIKey && strings.TrimSpace(pstate.LastToID) != dec.ActiveID {
 			dec.Action = ActionHoldHealthy
-			dec.Reason = "active account is API-key (auto_include_api_key is disabled)"
+			dec.Reason = fmt.Sprintf("active account is %s (auto_include_api_key is disabled)", kindLabel)
 			return dec
 		}
 		returnFloor := math.Max(pol.MinPct, pol.TriggerPct+pol.MinGainPct)
@@ -301,7 +302,7 @@ func Evaluate(
 		})
 		if !bestOAuth.Found || bestOAuth.Best == nil || bestOAuth.Best.RemainingPct == nil || !bestOAuth.Best.Healthy {
 			dec.Action = ActionHoldHealthy
-			dec.Reason = fmt.Sprintf("on API-key fallback %s; waiting for OAuth recovery (>= %.0f%% remaining)", dec.ActiveDesc, returnFloor)
+			dec.Reason = fmt.Sprintf("on %s fallback %s; waiting for OAuth recovery (>= %.0f%% remaining)", kindLabel, dec.ActiveDesc, returnFloor)
 			return dec
 		}
 
@@ -332,8 +333,8 @@ func Evaluate(
 		dec.TargetID = target.Record.ID
 		dec.TargetDesc = displayAccount(target.Record)
 		dec.TargetPct = &targetPct
-		dec.Reason = fmt.Sprintf("OAuth account %s recovered (%.0f%% >= %.0f%%); returning from API-key %s",
-			dec.TargetDesc, targetPct, returnFloor, dec.ActiveDesc)
+		dec.Reason = fmt.Sprintf("OAuth account %s recovered (%.0f%% >= %.0f%%); returning from %s %s",
+			dec.TargetDesc, targetPct, returnFloor, kindLabel, dec.ActiveDesc)
 		return dec
 	}
 
@@ -424,11 +425,12 @@ func Evaluate(
 		return dec
 	}
 	if target.APIKeyFallback {
+		targetLabel := payPerTokenLabel(target.Record)
 		// Fail closed before starting pay-per-token billing if any enabled,
 		// non-quarantined OAuth backup has unknown/errored/stale quota.
 		if unknownDesc, hasUnknown := findUnknownOAuthBackup(others, quotas, pol.Bucket); hasUnknown {
 			dec.Action = ActionHoldNoCandidate
-			dec.Reason = fmt.Sprintf("holding before paid API-key fallback: OAuth backup %s quota is unavailable or stale", unknownDesc)
+			dec.Reason = fmt.Sprintf("holding before paid %s fallback: OAuth backup %s quota is unavailable or stale", targetLabel, unknownDesc)
 			return dec
 		}
 		dec.Action = ActionSwitch
@@ -436,8 +438,8 @@ func Evaluate(
 		dec.TargetID = target.Record.ID
 		dec.TargetDesc = displayAccount(target.Record)
 		dec.TargetIsAPIKey = true
-		dec.Reason = fmt.Sprintf("active %s hit limit (%.0f%% <= %.0f%%) and no eligible OAuth backup; failing over to API-key %s",
-			dec.ActiveDesc, activePct, pol.TriggerPct, dec.TargetDesc)
+		dec.Reason = fmt.Sprintf("active %s hit limit (%.0f%% <= %.0f%%) and no eligible OAuth backup; failing over to %s %s",
+			dec.ActiveDesc, activePct, pol.TriggerPct, targetLabel, dec.TargetDesc)
 		return dec
 	}
 	if target.RemainingPct == nil || effectiveFloor > 100 {
@@ -511,6 +513,16 @@ func ShouldHealStaleTokenDrift(
 	if !liveAvail || livePct > pol.TriggerPct {
 		return false, ""
 	}
+	if rank.IsAPIKeyAccount(vaultRec) {
+		if !pol.IncludeAPIKey {
+			return false, ""
+		}
+		if q, ok := quotas[vaultRec.ID]; ok && rank.IsAuthError(q.Error) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("live %s (%.0f%% <= %.0f%%) clobbered active vault %s account %s",
+			displayAccount(liveRec), livePct, pol.TriggerPct, payPerTokenLabel(vaultRec), displayAccount(vaultRec))
+	}
 	vaultPct, _, vaultAvail, _ := activeEffectiveRemaining(vaultRec, quotas, pol.Bucket)
 	if !vaultAvail || vaultPct <= pol.TriggerPct {
 		return false, ""
@@ -543,6 +555,16 @@ func ShouldHealKeyringFileDrift(
 		}
 		if acct.Disabled || acct.Quarantined {
 			return false, ""
+		}
+		if rank.IsAPIKeyAccount(acct) {
+			if !pol.IncludeAPIKey {
+				return false, ""
+			}
+			if q, ok := quotas[acct.ID]; ok && rank.IsAuthError(q.Error) {
+				return false, ""
+			}
+			return true, fmt.Sprintf("token file drifted from keyring for active vault %s account %s",
+				payPerTokenLabel(acct), displayAccount(acct))
 		}
 		vaultPct, _, vaultAvail, _ := activeEffectiveRemaining(acct, quotas, pol.Bucket)
 		if !vaultAvail || vaultPct <= pol.TriggerPct {
@@ -969,4 +991,11 @@ func displayAccount(rec store.AccountRecord) string {
 		return e
 	}
 	return rec.ID
+}
+
+func payPerTokenLabel(rec store.AccountRecord) string {
+	if rank.IsPayGoAccount(rec) {
+		return "pay-as-you-go"
+	}
+	return "API-key"
 }
