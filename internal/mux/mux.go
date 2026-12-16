@@ -352,10 +352,12 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 		}
 	}
 
-	hasShortcuts := containsAnyFold(last3, "? for shortcuts")
-	hasCancel := containsAnyFold(last3, "esc to cancel")
-	hasModalClose := containsAnyFold(last3, "esc close", "esc to close", "esc back")
-	hasModel := hasModelIndicator(last3)
+	footerLines := filterAgyFooterLines(last3)
+	hasShortcuts := containsAnyFold(footerLines, "? for shortcuts")
+	hasCancel := containsAnyFold(footerLines, "esc to cancel")
+	hasStrictModalClose := hasAgyStrictModalFooter(footerLines)
+	hasModalClose := hasAgyModalFooter(footerLines)
+	hasModel := hasModelIndicator(footerLines)
 	box, hasInputBox := findAgyInputBox(lines)
 
 	var spinnerWindow []string
@@ -367,11 +369,14 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 		if overlayStart < 0 {
 			overlayStart = 0
 		}
-		overlayWindow = lines[overlayStart:]
 		drawerLines = lines[box.botRule+1:]
+		drawerFooter := filterAgyFooterLines(drawerLines)
+		overlayWindow = make([]string, 0, (box.topRule-overlayStart)+len(drawerFooter))
+		overlayWindow = append(overlayWindow, lines[overlayStart:box.topRule]...)
+		overlayWindow = append(overlayWindow, drawerFooter...)
 	} else {
 		spinnerWindow = tailSlice(bottom, 10)
-		overlayWindow = bottom
+		overlayWindow = filterAgyFooterLines(bottom)
 	}
 
 	hasToastDismiss := containsAnyFold(overlayWindow, "esc to dismiss")
@@ -390,11 +395,11 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	hasHardQuotaStall := isHardQuotaStalled(quotaWindow)
 
 	// Reject Claude Code panes that share "? for shortcuts" / horizontal rules without agy chrome.
-	if isClaudeCodeScreen(bottom) && !hasAgyHeader(tail) && !hasAgyModelIndicator(last3) {
+	if isClaudeCodeScreen(bottom) && !hasAgyHeader(tail) && !hasAgyModelIndicator(footerLines) {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "claude code pane (not agy)"}
 	}
 
-	isAgy := hasShortcuts || hasCancel || hasModalClose || (hasInputBox && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss || containsAnyFold(last3, "navigate", "esc")))
+	isAgy := hasShortcuts || hasCancel || hasStrictModalClose || ((hasModalClose || hasInputBox) && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss))
 
 	if !isAgy {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "not an agy pane"}
@@ -424,7 +429,7 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	case quotaStalledReloadable:
 		screenState = StateStalled
 		reason = "agy quota-stalled (reloadable)"
-		if hasCancel || hasModalClose || hasToastDismiss || containsAnyFold(last3, "navigate", "esc") {
+		if hasCancel || hasModalClose || hasToastDismiss {
 			modalOpen = true
 		}
 	case hasCancel || hasSpinner:
@@ -465,6 +470,47 @@ func tailSlice(lines []string, n int) []string {
 		return lines
 	}
 	return lines[len(lines)-n:]
+}
+
+func filterAgyFooterLines(lines []string) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if isAgyDrawerItemLine(line) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func isAgyDrawerItemLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	for _, prefix := range []string{"●", "○", "✓", "✗", "▸", "▾", "└", "├", "│", "↳", "↻"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAgyStrictModalFooter(lines []string) bool {
+	return containsAnyFold(
+		lines,
+		"esc close",
+		"esc to close",
+		"esc back",
+		"esc to go back",
+		"esc to step back",
+	)
+}
+
+func hasAgyModalFooter(lines []string) bool {
+	return hasAgyStrictModalFooter(lines) || containsAnyFold(
+		lines,
+		"esc cancel",
+		"esc dismiss",
+		"↑/↓ navigate",
+	)
 }
 
 func containsAnyFold(lines []string, substrs ...string) bool {
@@ -554,8 +600,8 @@ func findAgyInputBox(lines []string) (agyInputBox, bool) {
 		return agyInputBox{}, false
 	}
 
-	last3 := tailSlice(lines, 3)
-	hasFooter := containsAnyFold(last3, "? for shortcuts", "esc to cancel", "esc close", "esc to close", "esc back") || hasModelIndicator(last3)
+	footerLines := filterAgyFooterLines(tailSlice(lines, 3))
+	hasFooter := containsAnyFold(footerLines, "? for shortcuts", "esc to cancel") || hasAgyModalFooter(footerLines) || hasModelIndicator(footerLines)
 
 	for r := len(rules) - 1; r >= 1; r-- {
 		bot := rules[r]
@@ -1207,8 +1253,9 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 2: Dismiss any open modal, toast, or feedback survey before typing /exit.
-	// Only retry a second Escape when a real modal/toast remains open so a feedback survey
-	// lingering in scrollback cannot trigger a double-Escape rewind/edit menu.
+	// Only retry a second Escape when a real blocking modal remains open without an
+	// active "? for shortcuts" composer footer, so a lingering toast paired with a
+	// ticking task drawer timer never triggers agy's double-Escape Rewind modal.
 	if curAnalysis.ModalOpen || curAnalysis.SurveyOpen {
 		if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
 			res.Status = StatusFailed
@@ -1222,7 +1269,10 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 		if refreshed, rerr := m.Capture(ctx, pane.ID); rerr == nil {
 			curCap = refreshed
-			if classifyPaneForProvider(opts.Provider, pane, curCap).ModalOpen {
+			afterEsc := classifyPaneForProvider(opts.Provider, pane, curCap)
+			promptActive := normalizeMuxProvider(opts.Provider) != "codex" &&
+				containsAnyFold(filterAgyFooterLines(tailSlice(nonEmptyLines(curCap), 3)), "? for shortcuts")
+			if afterEsc.ModalOpen && !promptActive {
 				_ = m.SendKey(ctx, pane.ID, KeyEscape)
 				_ = sleepCtx(ctx, opts.SettleDelay)
 				if refreshed2, rerr2 := m.Capture(ctx, pane.ID); rerr2 == nil {
