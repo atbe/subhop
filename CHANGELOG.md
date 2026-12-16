@@ -4,6 +4,13 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.10.2
+
+- Prevent Claude Code interactive modals from blocking running sessions across OAuth <-> API-key switches, API-key failover, post-switch reloads, and isolated `subhop run` sessions (#19):
+  - Under `claude_auto_approve_moves` (default `true`; opt out via `subhop config set claude_auto_approve_moves false` or `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES=0`), atomically merge `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1"`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY="1"`, and `DISABLE_COST_WARNINGS="1"` into `<configHome>/settings.json` `env` alongside `~/.claude.json` `approvedAccountMoves`, preserving unrelated keys, permissions, shell operators (`SetEscapeHTML(false)`), and explicit user string opt-outs (such as `"0"` or `"false"`), while refusing symlink writes (with a FIFO-safe, size-bounded read-only check when a symlink target already enables all three).
+  - Merged switch-dialog env vars into the pre-settle `settings.json` `apiKeyHelper` write during `Switch`, proactively synced on `add`/`login`/`import`/`restore`/`rebuild`/`config set`/`auto tick` (non-dry-run) with a lock-free zero-write fast path, and added a `claude.account_dialog` `subhop doctor` check.
+  - Fixed isolated `subhop run --provider claude <api-key-account>` to approve `customApiKeyResponses.approved` in session `.claude.json` and seed switch-dialog env vars in session `settings.json` (stripping any subhop-managed `apiKeyHelper` and bounding host `settings.json` reads).
+
 ## v0.10.1
 
 - Render Antigravity (`agy`) GCP Pay-As-You-Go accounts as a single `all models (pay-as-you-go)` line across all CLI and TUI views and sanitize legacy poisoned `usage-cache.json` snapshots (#18):
