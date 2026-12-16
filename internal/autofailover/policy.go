@@ -517,7 +517,23 @@ func ShouldHealStaleTokenDrift(
 		if !pol.IncludeAPIKey {
 			return false, ""
 		}
-		if q, ok := quotas[vaultRec.ID]; ok && rank.IsAuthError(q.Error) {
+		if q, ok := quotas[vaultRec.ID]; ok {
+			if rank.IsAuthError(q.Error) || (rank.IsPayGoAccount(vaultRec) && strings.TrimSpace(q.Error) != "") {
+				return false, ""
+			}
+		}
+		// Never heal back to paid pay-per-token billing when another OAuth account
+		// is already healthy and eligible; let Evaluate switch straight to OAuth.
+		returnFloor := math.Max(pol.MinPct, pol.TriggerPct+pol.MinGainPct)
+		bestOAuth := rank.SelectBest(vaultRec.Provider, accounts, quotas, liveID, rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        pol.Bucket,
+			MinPct:        returnFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: false,
+		})
+		if bestOAuth.Found && bestOAuth.Best != nil && bestOAuth.Best.RemainingPct != nil && bestOAuth.Best.Healthy && bestOAuth.Best.Record.ID != liveID {
 			return false, ""
 		}
 		return true, fmt.Sprintf("live %s (%.0f%% <= %.0f%%) clobbered active vault %s account %s",
@@ -560,8 +576,10 @@ func ShouldHealKeyringFileDrift(
 			if !pol.IncludeAPIKey {
 				return false, ""
 			}
-			if q, ok := quotas[acct.ID]; ok && rank.IsAuthError(q.Error) {
-				return false, ""
+			if q, ok := quotas[acct.ID]; ok {
+				if rank.IsAuthError(q.Error) || (rank.IsPayGoAccount(acct) && strings.TrimSpace(q.Error) != "") {
+					return false, ""
+				}
 			}
 			return true, fmt.Sprintf("token file drifted from keyring for active vault %s account %s",
 				payPerTokenLabel(acct), displayAccount(acct))

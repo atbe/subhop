@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -462,21 +463,40 @@ func TestGCPPayGoQuotaSkipsSyntheticSummaryAndRefreshesWithUnifiedClient(t *test
 		t.Fatalf("expected persisted Plan=Standard for GCP Enterprise, got %+v", persistedEnt)
 	}
 
-	// 4. HTTP 403 from loadCodeAssist falls back to tf.ProjectID and still fetches retrieveUserQuotaSummary.
+	// 4. HTTP 403 from loadCodeAssist:
+	//    (a) tierless GCP fails closed (never falls through to synthetic 100% summary).
+	//    (b) known-tier GCP Enterprise falls back to tf.ProjectID and fetches summary.
 	enterpriseTier.Store(false)
 	loadCodeAssist403.Store(true)
 	reg, _ = p.vault.LoadRegistry()
+	tierless403TF := entTF
+	tierless403TF.IDTokenEmail = "tierless403@example.com"
+	tierless403TF.ProjectID = "tierless-403-proj"
+	tierless403TF.UserTier = ""
+	recTierless403, err := p.storeTokenLocked(reg, tierless403TF, "tierless403", false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	proj403TF := entTF
 	proj403TF.IDTokenEmail = "ent403@example.com"
 	proj403TF.ProjectID = "ent-403-proj"
+	proj403TF.UserTier = "standard-tier"
 	rec403, err := p.storeTokenLocked(reg, proj403TF, "ent403", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = p.vault.SaveRegistry(reg)
+
+	if _, err := p.FetchQuotaWithForce(ctx, recTierless403, false, true); err == nil {
+		t.Fatalf("expected tierless GCP loadCodeAssist 403 to fail closed instead of trusting synthetic summary")
+	}
+	if summaryHits.Load() != 1 {
+		t.Fatalf("tierless GCP 403 must not call retrieveUserQuotaSummary, got summaryHits=%d", summaryHits.Load())
+	}
+
 	snap403, err := p.FetchQuotaWithForce(ctx, rec403, false, true)
 	if err != nil || len(snap403.Buckets) != 1 || summaryHits.Load() != 2 {
-		t.Fatalf("expected loadCodeAssist 403 to fall back to tf.ProjectID and fetch summary, got snap=%+v err=%v summaryHits=%d", snap403, err, summaryHits.Load())
+		t.Fatalf("expected known-tier GCP loadCodeAssist 403 to fall back to tf.ProjectID and fetch summary, got snap=%+v err=%v summaryHits=%d", snap403, err, summaryHits.Load())
 	}
 }
 
@@ -628,5 +648,314 @@ func TestIsolatedSessionUnifiedProfileSeedAndSyncBack(t *testing.T) {
 	envAfter, err := ParseSnapshot(rawSnap)
 	if err != nil || !envAfter.Credential.Unified || envAfter.Credential.Token.RefreshToken != "1//sess-new" {
 		t.Fatalf("expected rotated unified token synced back to vault, got env=%+v err=%v", envAfter, err)
+	}
+
+	// Simulate agy refreshing token WITHOUT project_id/region inside isolated profile:
+	// syncBackSessionToken must preserve ProjectID/Region from settings.json / curRec.
+	strippedTF := rotatedTF
+	strippedTF.Token.AccessToken = "ya29.sess-new-2"
+	strippedTF.Token.RefreshToken = "1//sess-new-2"
+	strippedTF.ProjectID = ""
+	strippedTF.Region = ""
+	strippedBytes, _ := MarshalTokenFile(strippedTF)
+	if err := os.WriteFile(profPaths.UnifiedCLITokenFile, strippedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.syncBackSessionToken(ctx, rec, profPaths, rotatedTF.Fingerprint()); err != nil {
+		t.Fatalf("syncBackSessionToken stripped project: %v", err)
+	}
+	rawSnap2, _ := p.vault.ReadSnapshot("agy", rec.ID)
+	envAfter2, err := ParseSnapshot(rawSnap2)
+	if err != nil || envAfter2.Credential.ProjectID != "sess-proj" || envAfter2.Credential.Region != "global" {
+		t.Fatalf("expected syncBackSessionToken to preserve GCP project/region, got env=%+v err=%v", envAfter2, err)
+	}
+
+	// Simulate foreign GCP login (different email/project, no OIDC subject) inside isolated profile:
+	// syncBackSessionToken must quarantine to foreign backup and leave original slot untouched.
+	foreignTF := strippedTF
+	foreignTF.Token.AccessToken = "ya29.foreign-gcp"
+	foreignTF.Token.RefreshToken = "1//foreign-gcp"
+	foreignTF.IDTokenEmail = "other@example.com"
+	foreignTF.ProjectID = "other-proj"
+	foreignBytes, _ := MarshalTokenFile(foreignTF)
+	if err := os.WriteFile(profPaths.UnifiedCLITokenFile, foreignBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.syncBackSessionToken(ctx, rec, profPaths, strippedTF.Fingerprint()); err != nil {
+		t.Fatalf("syncBackSessionToken foreign: %v", err)
+	}
+	rawSnap3, _ := p.vault.ReadSnapshot("agy", rec.ID)
+	envAfter3, err := ParseSnapshot(rawSnap3)
+	if err != nil || envAfter3.Credential.Token.RefreshToken != "1//sess-new-2" || envAfter3.Credential.Email() != "sess@example.com" {
+		t.Fatalf("foreign GCP login must not overwrite isolated slot, got env=%+v err=%v", envAfter3, err)
+	}
+}
+
+func TestGCPActiveTierlessPayGoBypassesCLIUsageFastPath(t *testing.T) {
+	kr := &mockKeyring{available: false}
+	p, _ := newTestProvider(t, kr)
+	p.SetStorageMode("file")
+	ctx := context.Background()
+
+	// Fake agy CLI returning synthetic 100% usage JSON that must NOT be trusted for tierless GCP.
+	fakeAgy := filepath.Join(t.TempDir(), "agy")
+	cliScript := `#!/bin/sh
+echo '{"status":"ok","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":1.0}]}]}}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(cliScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p.agyBin = fakeAgy
+
+	var lcaHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":loadCodeAssist") {
+			lcaHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"allowedTiers": []map[string]any{{"id": "standard-tier", "isDefault": true}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	p.quota.dailyBase = srv.URL + "/v1internal"
+	p.quota.prodBase = srv.URL + "/v1internal"
+	p.quota.baseClient = srv.Client()
+
+	reg, _ := p.vault.LoadRegistry()
+	paygoTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.active-paygo", RefreshToken: "1//active-paygo", Expiry: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		Unified:      true,
+		IDTokenEmail: "activepaygo@example.com",
+		ProjectID:    "proj-active-paygo",
+		Region:       "global",
+	}
+	rec, err := p.storeTokenLocked(reg, paygoTF, "active-paygo", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.vault.SaveRegistry(reg)
+
+	snap, err := p.FetchQuotaWithForce(ctx, rec, true, true)
+	if err != nil {
+		t.Fatalf("FetchQuotaWithForce active tierless GCP: %v", err)
+	}
+	if snap.Plan != PlanPayGo || snap.Source != PlanPayGo || len(snap.Buckets) != 0 || lcaHits.Load() != 1 {
+		t.Fatalf("expected active tierless GCP to bypass CLI usage fast-path and classify as PayGo, got snap=%+v lcaHits=%d", snap, lcaHits.Load())
+	}
+}
+
+func TestUnifiedGCPSettingsFallbackInReadLiveAndSwitch(t *testing.T) {
+	kr := &mockKeyring{available: false}
+	p, _ := newTestProvider(t, kr)
+	p.SetStorageMode("file")
+	ctx := context.Background()
+
+	// Seed settings.json with GCP project/location, and unified token omitting project_id/region.
+	if err := SyncSettingsJSON(p.agyPaths.SettingsFile, AuthMethodGCP, "settings-only-proj", "us-central1"); err != nil {
+		t.Fatal(err)
+	}
+	liveNoProj := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.paygo-v1", RefreshToken: "1//paygo-v1", Expiry: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		Unified:      true,
+		IDTokenEmail: "paygo@example.com",
+	}
+	rawV1, _ := MarshalTokenFile(liveNoProj)
+	if err := os.WriteFile(p.agyPaths.UnifiedCLITokenFile, rawV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recPayGo, err := p.CaptureLive(ctx, "paygo")
+	if err != nil || recPayGo.ProjectID != "settings-only-proj" {
+		t.Fatalf("CaptureLive settings-only GCP: rec=%+v err=%v", recPayGo, err)
+	}
+
+	// Simulate native agy refreshing token file without project_id/region.
+	liveV2 := liveNoProj
+	liveV2.Token.AccessToken = "ya29.paygo-v2"
+	liveV2.Token.RefreshToken = "1//paygo-v2"
+	rawV2, _ := MarshalTokenFile(liveV2)
+	if err := os.WriteFile(p.agyPaths.UnifiedCLITokenFile, rawV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, _ := p.vault.LoadRegistry()
+	live, err := p.InspectLive(ctx, reg.Accounts)
+	if err != nil || !live.Found || live.MatchedID != recPayGo.ID || live.ProjectID != "settings-only-proj" {
+		t.Fatalf("expected InspectLive to populate project_id from settings.json and match slot, got live=%+v err=%v", live, err)
+	}
+
+	// Add consumer account and verify Switch away from refreshed PayGo succeeds without --force
+	// and preserves PayGo's ProjectID in vault.
+	consumerTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.cons", RefreshToken: "1//cons", Expiry: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+		AuthMethod:   AuthMethodConsumer,
+		IDToken:      makeJWT("sub-cons", "cons@example.com"),
+		IDTokenEmail: "cons@example.com",
+	}
+	recCons, err := p.storeTokenLocked(reg, consumerTF, "cons", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.vault.SaveRegistry(reg)
+
+	sw, err := p.Switch(ctx, recCons.ID, provider.SwitchOptions{})
+	if err != nil || !sw.Switched || sw.FromID != recPayGo.ID {
+		t.Fatalf("Switch away from settings-only PayGo failed: sw=%+v err=%v", sw, err)
+	}
+	regAfter, _ := p.vault.LoadRegistry()
+	if updatedPayGo, ok := regAfter.FindAccount("agy", recPayGo.ID); !ok || updatedPayGo.ProjectID != "settings-only-proj" {
+		t.Fatalf("expected PayGo ProjectID preserved on outgoing reconcile, got %+v", updatedPayGo)
+	}
+
+	// Doctor warns on orphaned antigravity-oauth-token-unified without session marker.
+	if err := os.WriteFile(p.agyPaths.UnifiedCLITokenFile, rawV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checks := p.Doctor(ctx, regAfter)
+	foundOrphan := false
+	for _, c := range checks {
+		if c.Name == "agy.unified_token_file" && c.Status == "warn" {
+			foundOrphan = true
+		}
+	}
+	if !foundOrphan {
+		t.Fatalf("expected Doctor warning for orphaned unified token file without session marker, got %+v", checks)
+	}
+}
+
+func TestSameAccountUnifiedMigrationPreservesVaultAndBackupRetentionRollback(t *testing.T) {
+	kr := &mockKeyring{available: false}
+	// Seed vault with BackupRetention=1 to prove backing up both legacy and unified surfaces
+	// during a failed switch never prunes the first surface's backup.
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "subhop")
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUBHOP_AGY_TOKEN_FILE", "")
+	t.Setenv("SUBHOP_AGY_STORAGE", "")
+	paths := config.ResolvePathsFor(home, dataDir)
+	settings := config.DefaultSettings()
+	settings.BackupRetention = 1
+	vault, err := store.OpenVault(paths, settings)
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	t.Cleanup(func() { _ = vault.Close() })
+	p := New(paths, vault, settings)
+	p.keyring = kr
+	p.desktop = fakeDesktop{}
+	p.agyBin = ""
+	p.SetStorageMode("file")
+	ctx := context.Background()
+
+	reg, _ := p.vault.LoadRegistry()
+	vaultUnifiedTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.vault-newer", RefreshToken: "1//vault-newer", Expiry: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		Unified:      true,
+		IDTokenEmail: "migrate@example.com",
+		ProjectID:    "mig-proj",
+		Region:       "global",
+	}
+	rec, err := p.storeTokenLocked(reg, vaultUnifiedTF, "mig", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.vault.SaveRegistry(reg)
+
+	// Put older legacy credential for the SAME account on disk.
+	staleLegacyTF := vaultUnifiedTF
+	staleLegacyTF.Unified = false
+	staleLegacyTF.Token.AccessToken = "ya29.disk-older"
+	staleLegacyTF.Token.RefreshToken = "1//disk-older"
+	rawLegacy, _ := MarshalTokenFile(staleLegacyTF)
+	if err := os.WriteFile(p.agyPaths.CLITokenFile, rawLegacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-account migration switch must write vaultUnifiedTF live AND keep vaultUnifiedTF in vault.
+	sw, err := p.Switch(ctx, rec.ID, provider.SwitchOptions{})
+	if err != nil || !sw.Switched {
+		t.Fatalf("same-account unified migration switch failed: sw=%+v err=%v", sw, err)
+	}
+	snapRaw, err := p.vault.ReadSnapshot("agy", rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envAfter, err := ParseSnapshot(snapRaw)
+	if err != nil || envAfter.Credential.Token.RefreshToken != "1//vault-newer" || !envAfter.Credential.Unified {
+		t.Fatalf("same-account migration overwrote authoritative vault snapshot: env=%+v err=%v", envAfter, err)
+	}
+
+	// Verify liveMatchesJournalTarget refuses roll-forward if agy_settings is inconsistent
+	// (e.g. crash after writing token files but before SyncSettingsJSON on same-account repair).
+	rawUnified, _ := MarshalTokenFile(vaultUnifiedTF)
+	if err := os.WriteFile(p.agyPaths.SettingsFile, []byte(`{"trustedWorkspaces":["/keep"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entryWithSettings := store.JournalEntry{
+		Provider: "agy",
+		TargetID: rec.ID,
+		Surfaces: []store.SurfaceJournal{
+			{Surface: "agy_unified_file", Path: p.agyPaths.UnifiedCLITokenFile, ExpectedAfterFingerprint: store.SHA256Hex(rawUnified)},
+			{Surface: "agy_unified_session", Path: p.agyPaths.UnifiedSessionFile, ExpectedAfterFingerprint: store.SHA256Hex([]byte{})},
+			{Surface: "agy_file", Path: p.agyPaths.CLITokenFile},
+			{Surface: "agy_settings", Path: p.agyPaths.SettingsFile},
+		},
+	}
+	if p.liveMatchesJournalTarget(ctx, entryWithSettings) {
+		t.Fatalf("expected liveMatchesJournalTarget=false when settings.json lacks target GCP project")
+	}
+	if err := SyncSettingsJSON(p.agyPaths.SettingsFile, AuthMethodGCP, "mig-proj", "global"); err != nil {
+		t.Fatal(err)
+	}
+	if !p.liveMatchesJournalTarget(ctx, entryWithSettings) {
+		t.Fatalf("expected liveMatchesJournalTarget=true once settings.json matches target GCP project")
+	}
+
+	// Same-account failed switch (missing ProjectID causes SyncSettingsJSON error while
+	// reg.ActiveID == recBad.ID already!) with BOTH token files present and BackupRetention=1:
+	// must roll back BOTH token files instead of rolling forward or pruning the first backup.
+	reg, _ = p.vault.LoadRegistry()
+	badSameTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.bad-same", RefreshToken: "1//bad-same", Expiry: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)},
+		AuthMethod:   AuthMethodGCP,
+		Unified:      true,
+		IDTokenEmail: "badsame@example.com",
+		ProjectID:    "",
+	}
+	recBad, err := p.storeTokenLocked(reg, badSameTF, "badsame", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.vault.SaveRegistry(reg)
+
+	preLegacy := []byte(`{"token":{"access_token":"ya29.pre-leg","refresh_token":"1//pre-leg"},"auth_method":"gcp","id_token_email":"badsame@example.com"}`)
+	preUnified := []byte(`{"token":{"access_token":"ya29.pre-uni","refresh_token":"1//pre-uni"},"auth_method":"gcp","unified":true,"id_token_email":"badsame@example.com"}`)
+	if err := os.WriteFile(p.agyPaths.CLITokenFile, preLegacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.UnifiedCLITokenFile, preUnified, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Switch(ctx, recBad.ID, provider.SwitchOptions{Force: true}); err == nil {
+		t.Fatalf("expected same-account switch with empty GCP ProjectID to fail")
+	}
+	gotLeg, errLeg := os.ReadFile(p.agyPaths.CLITokenFile)
+	gotUni, errUni := os.ReadFile(p.agyPaths.UnifiedCLITokenFile)
+	if errLeg != nil || string(gotLeg) != string(preLegacy) || errUni != nil || string(gotUni) != string(preUnified) {
+		t.Fatalf("expected BackupRetention=1 rollback to restore both token files cleanly: leg=(%q,%v) uni=(%q,%v)", gotLeg, errLeg, gotUni, errUni)
 	}
 }

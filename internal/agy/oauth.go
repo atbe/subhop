@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/atbe/subhop/internal/provider"
+	"github.com/atbe/subhop/internal/store"
 )
 
 const (
@@ -490,16 +491,40 @@ func readIsolatedCapturedToken(paths AgyPaths) (TokenFile, error) {
 		isUnified bool
 		err       error
 	)
-	if paths.UnifiedCLITokenFile != "" {
-		if uRaw, uErr := os.ReadFile(paths.UnifiedCLITokenFile); uErr == nil && len(bytes.TrimSpace(uRaw)) > 0 {
+	unifiedMarked := false
+	if paths.UnifiedSessionFile != "" {
+		if cerr := store.CheckRegularOrAbsent(paths.UnifiedSessionFile); cerr != nil {
+			return TokenFile{}, cerr
+		}
+		if _, serr := os.Lstat(paths.UnifiedSessionFile); serr == nil {
+			unifiedMarked = true
+		}
+	}
+	if unifiedMarked && paths.UnifiedCLITokenFile != "" {
+		uRaw, uErr := store.ReadFileNoFollow(paths.UnifiedCLITokenFile, 1<<20)
+		if uErr == nil && len(bytes.TrimSpace(uRaw)) > 0 {
 			raw = uRaw
 			isUnified = true
+		} else if uErr != nil && !errors.Is(uErr, os.ErrNotExist) {
+			return TokenFile{}, uErr
 		}
 	}
 	if len(raw) == 0 {
-		raw, err = os.ReadFile(paths.CLITokenFile)
+		raw, err = store.ReadFileNoFollow(paths.CLITokenFile, 1<<20)
 		if err != nil {
-			return TokenFile{}, fmt.Errorf("no agy credential captured during login: %w", err)
+			if errors.Is(err, os.ErrNotExist) && !unifiedMarked && paths.UnifiedCLITokenFile != "" {
+				uRaw, uErr := store.ReadFileNoFollow(paths.UnifiedCLITokenFile, 1<<20)
+				if uErr == nil && len(bytes.TrimSpace(uRaw)) > 0 {
+					raw = uRaw
+					isUnified = true
+					err = nil
+				} else if uErr != nil && !errors.Is(uErr, os.ErrNotExist) {
+					return TokenFile{}, uErr
+				}
+			}
+			if err != nil {
+				return TokenFile{}, fmt.Errorf("no agy credential captured during login: %w", err)
+			}
 		}
 	}
 	tf, err := ParseTokenFile(raw)
@@ -525,7 +550,10 @@ func populateGCPFromSettings(settingsPath string, tf *TokenFile) {
 	if strings.TrimSpace(tf.ProjectID) != "" && strings.TrimSpace(tf.Region) != "" {
 		return
 	}
-	raw, err := os.ReadFile(settingsPath)
+	if strings.TrimSpace(settingsPath) == "" {
+		return
+	}
+	raw, err := store.ReadFileNoFollow(settingsPath, 1<<20)
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return
 	}

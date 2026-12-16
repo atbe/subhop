@@ -240,6 +240,12 @@ func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string
 		// or lose the unified flag during live capture.
 		krTF.Unified = true
 	}
+	if fileOK {
+		populateGCPFromSettings(p.agyPaths.SettingsFile, &fileTF)
+	}
+	if krOK {
+		populateGCPFromSettings(p.agyPaths.SettingsFile, &krTF)
+	}
 
 	switch {
 	case krOK && fileOK:
@@ -459,7 +465,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if pending, jerr := p.vault.PendingJournalFor("agy"); jerr != nil {
 		return provider.SwitchResult{}, jerr
 	} else if pending != nil {
-		if rerr := p.recoverJournalLocked(ctx, *pending); rerr != nil {
+		if rerr := p.recoverJournalLocked(ctx, *pending, true); rerr != nil {
 			return provider.SwitchResult{}, fmt.Errorf("recover pending agy journal: %w", rerr)
 		}
 	}
@@ -608,7 +614,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		switch {
 		case liveTF.IsWiped():
 			res.Warnings = append(res.Warnings, "outgoing live agy token was wiped; preserved existing slot backup")
-		case outgoingID != "":
+		case outgoingID != "" && outgoingID != targetID:
 			if outRec, ok := reg.FindAccount("agy", outgoingID); ok {
 				backupGen = outRec.Generation
 				journalGen = outRec.Generation
@@ -621,6 +627,12 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 					}
 				}
 			}
+		case outgoingID == targetID:
+			// Same-account drift repair or legacy<->unified migration: keep the
+			// authoritative vault snapshot intact instead of overwriting it with
+			// the drifted live credential.
+			backupGen = targetRec.Generation
+			journalGen = targetRec.Generation
 		default:
 			if liveBytes, merr := MarshalTokenFile(liveTF); merr == nil {
 				_, _ = p.vault.SaveBackup("foreign", "agy", liveBytes)
@@ -634,11 +646,16 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	mirrors := p.agyPaths.ExistingMirrorFiles()
 	var surfaces []store.SurfaceJournal
 
+	activeBackupSurface := "agy_file"
+	if liveErr == nil && liveFound && liveTF.Unified {
+		activeBackupSurface = "agy_unified_file"
+	}
+
 	recordFileSurface := func(surfaceName, path string, hasExpected bool, expectedAfter []byte) error {
 		raw, rerr := store.ReadFileNoFollow(path, 1<<20)
 		if rerr == nil {
 			kind := "journal"
-			if surfaceName == "agy_file" || surfaceName == "agy_unified_file" {
+			if surfaceName == activeBackupSurface {
 				kind = "active"
 			}
 			bak, berr := p.vault.SaveBackup(kind, "agy", raw)
@@ -680,21 +697,19 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		if err := recordFileSurface("agy_unified_session", p.agyPaths.UnifiedSessionFile, true, []byte{}); err != nil {
 			return provider.SwitchResult{}, err
 		}
-		if pathExistsNoFollow(p.agyPaths.CLITokenFile) {
-			if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, false, nil); err != nil {
-				return provider.SwitchResult{}, err
-			}
+		if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, false, nil); err != nil {
+			return provider.SwitchResult{}, err
 		}
 	} else {
 		if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, true, fullBytes); err != nil {
 			return provider.SwitchResult{}, err
 		}
-		if pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) {
+		if p.agyPaths.UnifiedCLITokenFile != "" {
 			if err := recordFileSurface("agy_unified_file", p.agyPaths.UnifiedCLITokenFile, false, nil); err != nil {
 				return provider.SwitchResult{}, err
 			}
 		}
-		if pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) {
+		if p.agyPaths.UnifiedSessionFile != "" {
 			if err := recordFileSurface("agy_unified_session", p.agyPaths.UnifiedSessionFile, false, nil); err != nil {
 				return provider.SwitchResult{}, err
 			}
@@ -760,7 +775,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	// Unified rollback shares the exact same path as crash recovery and clears
 	// the journal ONLY when every surface restores cleanly.
 	rollback := func(cause error) error {
-		if rerr := p.recoverJournalLocked(ctx, journal); rerr != nil {
+		if rerr := p.recoverJournalLocked(ctx, journal, false); rerr != nil {
 			return provider.RedactError(fmt.Errorf("%w (rollback incomplete, journal retained: %w)", cause, rerr), targetTF.Secrets()...)
 		}
 		return provider.RedactError(cause, targetTF.Secrets()...)
@@ -869,10 +884,10 @@ func (p *Provider) RecoverJournal(ctx context.Context, entry store.JournalEntry)
 		return nil
 	}
 	_ = entry
-	return p.recoverJournalLocked(ctx, *livePending)
+	return p.recoverJournalLocked(ctx, *livePending, true)
 }
 
-func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.JournalEntry) error {
+func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.JournalEntry, allowRollForward bool) error {
 	if entry.Provider != "agy" {
 		return nil
 	}
@@ -881,7 +896,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 	// If SaveRegistry already committed TargetID and live surfaces match the
 	// expected post-switch fingerprints, the switch succeeded and only journal
 	// cleanup failed: roll forward instead of reverting live back to OutgoingID.
-	if reg != nil && entry.TargetID != "" && reg.Providers["agy"].ActiveID == entry.TargetID {
+	if allowRollForward && reg != nil && entry.TargetID != "" && reg.Providers["agy"].ActiveID == entry.TargetID {
 		if p.liveMatchesJournalTarget(ctx, entry) {
 			return p.vault.CommitJournalFor("agy")
 		}
@@ -1026,6 +1041,32 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 
 func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.JournalEntry) bool {
 	matchedAny := false
+	var (
+		targetLoaded bool
+		targetTF     TokenFile
+		targetOK     bool
+	)
+	loadTarget := func() (TokenFile, bool) {
+		if targetLoaded {
+			return targetTF, targetOK
+		}
+		targetLoaded = true
+		if entry.TargetID == "" {
+			return TokenFile{}, false
+		}
+		rawSnap, err := p.vault.ReadSnapshot("agy", entry.TargetID)
+		if err != nil {
+			return TokenFile{}, false
+		}
+		env, err := ParseSnapshot(rawSnap)
+		if err != nil {
+			return TokenFile{}, false
+		}
+		targetTF = env.Credential
+		targetOK = true
+		return targetTF, true
+	}
+
 	for _, surf := range entry.Surfaces {
 		switch surf.Surface {
 		case "agy_file", "agy_unified_file", "agy_unified_session":
@@ -1055,6 +1096,24 @@ func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.Jou
 				return false
 			}
 			matchedAny = true
+		case "agy_settings":
+			if tf, ok := loadTarget(); ok {
+				if consistent, _ := CheckSettingsGCPConsistency(surf.Path, tf); !consistent {
+					return false
+				}
+			}
+		case "agy_install_id":
+			if entry.TargetID != "" {
+				if wantRaw, err := p.vault.ReadSidecar("agy", entry.TargetID, "installation_id"); err == nil {
+					wantID := strings.TrimSpace(string(wantRaw))
+					if wantID != "" {
+						gotID, rerr := ReadInstallID(surf.Path)
+						if rerr != nil || strings.TrimSpace(gotID) != wantID {
+							return false
+						}
+					}
+				}
+			}
 		}
 	}
 	return matchedAny
@@ -1222,7 +1281,7 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 
 	if isPayGoPlan(acct.Plan) {
 		snap, fetchErr = p.fetchPayGoHealthWithRefresh(ctx, acct.ID, now)
-	} else if isActive && p.agyBin != "" {
+	} else if isActive && p.agyBin != "" && (acct.AuthMethod != AuthMethodGCP || strings.TrimSpace(acct.Plan) != "") {
 		snap, fetchErr = FetchActiveUsageCLI(ctx, p.agyBin, acct.ID, now)
 		if fetchErr != nil {
 			// Fall back to remote API with silent access_token refresh (e.g. older agy CLI lacking `usage`).
@@ -1589,6 +1648,25 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Status: "fail",
 				Detail: err.Error(),
 			})
+		}
+		if tokenPath == p.agyPaths.CLITokenFile && p.agyPaths.UnifiedCLITokenFile != "" {
+			if uinfo, uerr := os.Lstat(p.agyPaths.UnifiedCLITokenFile); uerr == nil {
+				if uinfo.Mode()&os.ModeSymlink != 0 {
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.unified_token_file",
+						Status:      "fail",
+						Detail:      "antigravity-oauth-token-unified is a symlink",
+						Remediation: "remove symlink and re-switch with `subhop use --provider agy <account>`",
+					})
+				} else {
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.unified_token_file",
+						Status:      "warn",
+						Detail:      "orphaned antigravity-oauth-token-unified present without antigravity-oauth-token-unified-session marker",
+						Remediation: "re-switch with `subhop use --provider agy <account>` to clean up stale token surfaces",
+					})
+				}
+			}
 		}
 	}
 

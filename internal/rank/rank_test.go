@@ -542,6 +542,17 @@ func TestSelectBestAndRotateGCPPayGoLastResort(t *testing.T) {
 		t.Fatalf("expected unauthenticated paygo to be skipped, got %+v", resDead)
 	}
 
+	// 4b. PayGo with non-auth token refresh / discovery error is also skipped.
+	refreshErrPayGo := map[string]provider.QuotaSnapshot{
+		"agy1":  exhausted["agy1"],
+		"agy2":  exhausted["agy2"],
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Error: "agy OAuth client discovery failed"},
+	}
+	resErr := SelectBest("agy", accts, refreshErrPayGo, "agy1", Options{IncludeAPIKey: true})
+	if resErr.Found {
+		t.Fatalf("expected refresh-errored paygo to be skipped, got %+v", resErr)
+	}
+
 	// 5. SelectRotation rotates exhausted consumer to PayGo and holds on PayGo without --force.
 	rotToPayGo := SelectRotation("agy", accts, exhausted, "agy1", 10, 25, false, Options{IncludeAPIKey: true})
 	if !rotToPayGo.ShouldSwitch || rotToPayGo.TargetID != "paygo" || !strings.Contains(rotToPayGo.Reason, "pay-as-you-go") {

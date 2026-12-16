@@ -280,9 +280,15 @@ func evaluateCandidate(
 			c.SkipReason = fmt.Sprintf("%s account (opt-in required)", payPerTokenKind(acct))
 			return c
 		}
-		if q, ok := quotas[acct.ID]; ok && IsAuthError(q.Error) {
-			c.SkipReason = "unauthenticated"
-			return c
+		if q, ok := quotas[acct.ID]; ok {
+			if IsAuthError(q.Error) {
+				c.SkipReason = "unauthenticated"
+				return c
+			}
+			if IsPayGoAccount(acct) && strings.TrimSpace(q.Error) != "" {
+				c.SkipReason = "quota error"
+				return c
+			}
 		}
 		c.Eligible = true
 		c.Healthy = true

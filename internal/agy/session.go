@@ -296,6 +296,7 @@ func (p *Provider) syncBackSessionToken(ctx context.Context, acct store.AccountR
 	if isUnified {
 		tf.Unified = true
 	}
+	populateGCPFromSettings(profPaths.SettingsFile, &tf)
 	newFP := tf.Fingerprint()
 	if newFP == "" || newFP == beforeFP {
 		return nil
@@ -311,7 +312,9 @@ func (p *Provider) syncBackSessionToken(ctx context.Context, acct store.AccountR
 	}()
 
 	// Guard against foreign account sign-in inside the isolated profile.
-	if newSub := tf.Subject(); newSub != "" && acct.Subject != "" && newSub != acct.Subject {
+	// Check subject, email, auth method, and GCP project so tokens without an
+	// OIDC id_token (e.g. unified GCP PayGo) cannot overwrite another slot.
+	if isForeignSessionToken(tf, acct) {
 		_, _ = p.vault.SaveBackup("foreign", "agy", raw)
 		return nil
 	}
@@ -323,6 +326,18 @@ func (p *Provider) syncBackSessionToken(ctx context.Context, acct store.AccountR
 	curRec, ok := reg.FindAccount("agy", acct.ID)
 	if !ok {
 		return nil
+	}
+	if isForeignSessionToken(tf, curRec) {
+		_, _ = p.vault.SaveBackup("foreign", "agy", raw)
+		return nil
+	}
+	if tf.CanonicalAuthMethod() == AuthMethodGCP {
+		if strings.TrimSpace(tf.ProjectID) == "" && strings.TrimSpace(curRec.ProjectID) != "" {
+			tf.ProjectID = strings.TrimSpace(curRec.ProjectID)
+		}
+		if strings.TrimSpace(tf.Region) == "" && strings.TrimSpace(curRec.Region) != "" {
+			tf.Region = strings.TrimSpace(curRec.Region)
+		}
 	}
 
 	nextGen := curRec.Generation + 1
@@ -353,6 +368,25 @@ func (p *Provider) syncBackSessionToken(ctx context.Context, acct store.AccountR
 	reg.UpsertAccount(curRec)
 	// Intentionally preserve reg.Providers["agy"].ActiveID and ActivationGen unchanged.
 	return p.vault.SaveRegistry(reg)
+}
+
+func isForeignSessionToken(tf TokenFile, expected store.AccountRecord) bool {
+	if newSub := strings.TrimSpace(tf.Subject()); newSub != "" && strings.TrimSpace(expected.Subject) != "" && newSub != strings.TrimSpace(expected.Subject) {
+		return true
+	}
+	if newEmail := strings.TrimSpace(tf.Email()); newEmail != "" && strings.TrimSpace(expected.Email) != "" && !strings.EqualFold(newEmail, strings.TrimSpace(expected.Email)) {
+		return true
+	}
+	if expAuth := strings.TrimSpace(expected.AuthMethod); expAuth != "" && tf.CanonicalAuthMethod() != expAuth {
+		return true
+	}
+	if strings.TrimSpace(expected.AuthMethod) == AuthMethodGCP &&
+		strings.TrimSpace(expected.ProjectID) != "" &&
+		strings.TrimSpace(tf.ProjectID) != "" &&
+		strings.TrimSpace(tf.ProjectID) != strings.TrimSpace(expected.ProjectID) {
+		return true
+	}
+	return false
 }
 
 func (p *Provider) profileHomeFor(acctID string) string {

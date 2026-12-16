@@ -599,7 +599,21 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 				stateDirty = true
 			}
 
-			activeHealthy := dec.Action == autofailover.ActionHoldHealthy && activeID != "" && dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct
+			activePayPerTokenHealthy := false
+			if dec.ActiveIsAPIKey && activeID != "" {
+				q, hasQ := quotasByID[activeID]
+				if !hasQ || !rank.IsAuthError(q.Error) {
+					activePayPerTokenHealthy = true
+					for _, acct := range accts {
+						if acct.ID == activeID && rank.IsPayGoAccount(acct) && hasQ && strings.TrimSpace(q.Error) != "" {
+							activePayPerTokenHealthy = false
+							break
+						}
+					}
+				}
+			}
+			activeHealthy := dec.Action == autofailover.ActionHoldHealthy && activeID != "" &&
+				((dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct) || activePayPerTokenHealthy)
 			var drainedAttemptedIDs map[string]bool
 			prevPending := st.Providers[p.Name()].PendingReloads
 			if len(prevPending) > 0 {

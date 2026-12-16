@@ -802,6 +802,27 @@ func TestEvaluateAgyGCPPayGoFailoverAndDriftHeal(t *testing.T) {
 	if healDead, _ := ShouldHealStaleTokenDrift(accts, deadPayGo, "agy1", "paygo", pol); healDead {
 		t.Fatalf("expected no stale drift heal to unauthenticated paygo slot")
 	}
+	// Never heal back to a PayGo slot with a non-auth refresh/discovery error.
+	erroredPayGo := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 0, ""),
+		"agy2":  makeSnap("agy", "agy2", 0, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Error: "agy OAuth client discovery failed"},
+	}
+	if healErr, _ := ShouldHealStaleTokenDrift(accts, erroredPayGo, "agy1", "paygo", pol); healErr {
+		t.Fatalf("expected no stale drift heal to refresh-errored paygo slot")
+	}
+	if healKR, _ := ShouldHealKeyringFileDrift(accts, erroredPayGo, "paygo", pol); healKR {
+		t.Fatalf("expected no keyring drift heal to refresh-errored paygo slot")
+	}
+	// Never heal back to paid PayGo when another OAuth account is healthy and eligible.
+	oauthAvailable := map[string]provider.QuotaSnapshot{
+		"agy1":  makeSnap("agy", "agy1", 0, ""),
+		"agy2":  makeSnap("agy", "agy2", 80, ""),
+		"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+	}
+	if healPaid, reason := ShouldHealStaleTokenDrift(accts, oauthAvailable, "agy1", "paygo", pol); healPaid {
+		t.Fatalf("expected no stale drift heal back to paygo when OAuth agy2 is healthy, got reason=%q", reason)
+	}
 	// Never overwrite a live PayGo account with a consumer slot.
 	if healLivePayGo, _ := ShouldHealStaleTokenDrift(accts, recovered, "paygo", "agy1", pol); healLivePayGo {
 		t.Fatalf("expected no stale drift heal overwriting live paygo")

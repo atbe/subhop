@@ -287,8 +287,12 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 		if errors.As(err, &httpErr) && httpErr.Status == http.StatusUnauthorized {
 			return "", "", err
 		}
-		if strings.TrimSpace(tf.ProjectID) != "" {
-			return strings.TrimSpace(tf.ProjectID), normalizeTier(tf.UserTier, tf.TierDisplayName), nil
+		knownTier := normalizeTier(tf.UserTier, tf.TierDisplayName)
+		// Never fall through to retrieveUserQuotaSummary for a tierless GCP account
+		// when loadCodeAssist fails: PayGo returns synthetic 100% buckets that would
+		// otherwise be cached as free subscription quota without billing opt-in.
+		if strings.TrimSpace(tf.ProjectID) != "" && (tf.CanonicalAuthMethod() != AuthMethodGCP || knownTier != "") {
+			return strings.TrimSpace(tf.ProjectID), knownTier, nil
 		}
 		return "", "", err
 	}
