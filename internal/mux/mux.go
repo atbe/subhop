@@ -355,6 +355,7 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	footerLines := filterAgyFooterLines(last3)
 	hasShortcuts := containsAnyFold(footerLines, "? for shortcuts")
 	hasCancel := containsAnyFold(footerLines, "esc to cancel")
+	hasStrictModalClose := hasAgyStrictModalFooter(footerLines)
 	hasModalClose := hasAgyModalFooter(footerLines)
 	hasModel := hasModelIndicator(footerLines)
 	box, hasInputBox := findAgyInputBox(lines)
@@ -398,7 +399,7 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "claude code pane (not agy)"}
 	}
 
-	isAgy := hasShortcuts || hasCancel || hasModalClose || (hasInputBox && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss))
+	isAgy := hasShortcuts || hasCancel || hasStrictModalClose || ((hasModalClose || hasInputBox) && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss))
 
 	if !isAgy {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "not an agy pane"}
@@ -492,7 +493,7 @@ func isAgyDrawerItemLine(line string) bool {
 	return false
 }
 
-func hasAgyModalFooter(lines []string) bool {
+func hasAgyStrictModalFooter(lines []string) bool {
 	return containsAnyFold(
 		lines,
 		"esc close",
@@ -500,6 +501,12 @@ func hasAgyModalFooter(lines []string) bool {
 		"esc back",
 		"esc to go back",
 		"esc to step back",
+	)
+}
+
+func hasAgyModalFooter(lines []string) bool {
+	return hasAgyStrictModalFooter(lines) || containsAnyFold(
+		lines,
 		"esc cancel",
 		"esc dismiss",
 		"↑/↓ navigate",
@@ -1246,12 +1253,10 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 2: Dismiss any open modal, toast, or feedback survey before typing /exit.
-	// Only retry a second Escape when a real modal remains open and either the screen
-	// changed (nested modal) or the normal "? for shortcuts" composer is not active,
-	// so an unchanged prompt never receives a rapid double-Escape that opens agy's
-	// Rewind Conversation modal.
+	// Only retry a second Escape when a real blocking modal remains open without an
+	// active "? for shortcuts" composer footer, so a lingering toast paired with a
+	// ticking task drawer timer never triggers agy's double-Escape Rewind modal.
 	if curAnalysis.ModalOpen || curAnalysis.SurveyOpen {
-		preEscTail := tailFingerprint(curCap)
 		if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
 			res.Status = StatusFailed
 			res.Error = fmt.Sprintf("dismiss modal: %v", err)
@@ -1265,9 +1270,9 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		if refreshed, rerr := m.Capture(ctx, pane.ID); rerr == nil {
 			curCap = refreshed
 			afterEsc := classifyPaneForProvider(opts.Provider, pane, curCap)
-			screenChanged := tailFingerprint(curCap) != preEscTail
-			promptActive := containsAnyFold(filterAgyFooterLines(tailSlice(nonEmptyLines(curCap), 3)), "? for shortcuts")
-			if afterEsc.ModalOpen && (screenChanged || !promptActive) {
+			promptActive := normalizeMuxProvider(opts.Provider) != "codex" &&
+				containsAnyFold(filterAgyFooterLines(tailSlice(nonEmptyLines(curCap), 3)), "? for shortcuts")
+			if afterEsc.ModalOpen && !promptActive {
 				_ = m.SendKey(ctx, pane.ID, KeyEscape)
 				_ = sleepCtx(ctx, opts.SettleDelay)
 				if refreshed2, rerr2 := m.Capture(ctx, pane.ID); rerr2 == nil {

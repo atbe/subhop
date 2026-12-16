@@ -1752,6 +1752,74 @@ func TestClassifyPaneDrawerSurveySubagentsAndTurnBoundaries(t *testing.T) {
 			t.Fatalf("expected 2 Escapes for blocking modal without shortcuts, got %d", escSeen)
 		}
 	})
+
+	t.Run("lingering_toast_with_ticking_task_timer_never_sends_double_escape", func(t *testing.T) {
+		screenT0 := strings.Join([]string{
+			"⚠ Individual quota reached. Resets in 1h.",
+			" ┃ Auto is now the default agent mode",
+			" ┃ esc to dismiss",
+			"────────────────────────────────────────────────────────────────────────────────",
+			">",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"  ● [15:28:19] python3 worker.py running",
+			"────────────────────────────────────────────────────────────────────────────────",
+			"? for shortcuts                                 Gemini 4 Neon · high · 1 task(s) · /tasks",
+		}, "\n")
+		screenT1 := strings.Replace(screenT0, "[15:28:19]", "[15:28:20]", 1)
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		pane := Pane{ID: "block:ticking-toast", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {screenT0, screenT1}})
+		fm.onText = func(id, text string) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if text == "/exit" {
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			} else if strings.HasPrefix(text, "agy ") {
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		res := ReloadPane(context.Background(), fm, pane, fastOpts())
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected reload success, got %+v", res)
+		}
+		escCount := 0
+		for _, ev := range fm.EventsFor(pane.ID) {
+			if ev.kind == "key" && ev.value == string(KeyEscape) {
+				escCount++
+			}
+		}
+		if escCount != 1 {
+			t.Fatalf("expected at most 1 Escape when prompt is active despite ticking drawer timer, got %d (%+v)", escCount, fm.EventsFor(pane.ID))
+		}
+	})
+
+	t.Run("unrelated_tui_with_esc_cancel_or_navigate_is_not_agy", func(t *testing.T) {
+		unrelated := map[string]string{
+			"subhop_picker": strings.Join([]string{
+				"subhop  All  Claude  Antigravity  (3 accounts)",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"1. user@example.com",
+				"────────────────────────────────────────────────────────────────────────────────",
+				"↑/↓ move · Enter switch · r refresh · q/Esc cancel",
+			}, "\n"),
+			"generic_nav_tui": strings.Join([]string{
+				"Select branch:",
+				"  main",
+				"  feat/demo",
+				"↑/↓ Navigate · enter Select · esc Cancel",
+			}, "\n"),
+		}
+		for name, screen := range unrelated {
+			t.Run(name, func(t *testing.T) {
+				an := ClassifyPane(Pane{ID: "block:" + name, Session: "work"}, screen)
+				if an.State != StateOther || an.ScreenState != StateOther {
+					t.Fatalf("expected unrelated TUI %q to classify as StateOther, got %+v", name, an)
+				}
+			})
+		}
+	})
 }
 
 func TestReloadAllExcludePaneIDs(t *testing.T) {
