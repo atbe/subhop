@@ -390,6 +390,23 @@ func TestRenderAgyGCPPayGoQuotaAndPlanBadge(t *testing.T) {
 	if bind.hasQuota || bind.reasonText != "all models (pay-as-you-go)" {
 		t.Fatalf("expected poisoned paygo binding info to collapse to all models, got %+v", bind)
 	}
+	if _, ok := slotRemainingPct(slot); ok {
+		t.Fatalf("expected slotRemainingPct=false for poisoned paygo slot")
+	}
+	if _, ok := slotEarliestReset(slot); ok {
+		t.Fatalf("expected slotEarliestReset=false for poisoned paygo slot")
+	}
+	if got := compactWhoamiQuota(poisoned, now); got != "(pay-as-you-go)" {
+		t.Fatalf("compactWhoamiQuota(healthy poisoned paygo) = %q, want %q", got, "(pay-as-you-go)")
+	}
+	poisonedErr := *poisoned
+	poisonedErr.Error = "token refresh failed (HTTP 400): invalid_grant"
+	if got := compactWhoamiQuota(&poisonedErr, now); got != "(re-auth needed)" {
+		t.Fatalf("compactWhoamiQuota(errored poisoned paygo) = %q, want %q", got, "(re-auth needed)")
+	}
+	if compact := RenderCompactSlotSummary(poisoned, pal, now); strings.Contains(compact, "100%") {
+		t.Fatalf("RenderCompactSlotSummary leaked synthetic 100%% for poisoned paygo: %q", compact)
+	}
 	sanitizePayGoQuota(slot.Record, poisoned)
 	if len(poisoned.Buckets) != 0 || poisoned.Source != "paygo" {
 		t.Fatalf("sanitizePayGoQuota did not strip synthetic buckets: %+v", poisoned)

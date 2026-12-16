@@ -1255,7 +1255,18 @@ func (p *Provider) freshnessFloor() time.Duration {
 func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (provider.QuotaSnapshot, error) {
 	key := provider.CacheKey("agy", acct.ID)
 	floor := p.freshnessFloor()
-	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, floor, force)
+	reserveForce := force
+	if !reserveForce && acct.AuthMethod == AuthMethodGCP && strings.TrimSpace(acct.Plan) == "" {
+		// Upgrade path: a legacy cache entry written before PayGo tier discovery
+		// has an empty Plan and synthetic 100% per-model buckets. Force one
+		// tier-classification fetch unless backoff is currently active.
+		if entry, ok, peekErr := p.cache.Peek(ctx, key); peekErr == nil && ok &&
+			entry.LastGood != nil && strings.TrimSpace(entry.LastGood.Plan) == "" &&
+			(entry.BackoffUntil == nil || !p.clock().Before(*entry.BackoffUntil)) {
+			reserveForce = true
+		}
+	}
+	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, floor, reserveForce)
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
@@ -1334,9 +1345,12 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		if prev, ok := cached[key]; ok {
 			prev.Stale = true
 			prev.Error = fetchErr.Error()
+			if isPayGoPlan(acct.Plan) || isPayGoPlan(prev.Plan) {
+				prev = sanitizePayGoSnapshot(prev)
+			}
 			return prev, fetchErr
 		}
-		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
+		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Plan: acct.Plan, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
 	}
 
 	_ = p.cache.RecordSuccess(ctx, key, lease, snap, floor)
