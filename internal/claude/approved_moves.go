@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -13,6 +15,35 @@ import (
 	"github.com/atbe/subhop/internal/lock"
 	"github.com/atbe/subhop/internal/store"
 )
+
+const (
+	// claudeDisableAccountDialogEnv suppresses Claude Code's interactive
+	// "This session belongs to another account" modal when a running session
+	// transitions across account boundaries (including OAuth <-> API-key
+	// switches, which ~/.claude.json approvedAccountMoves does not cover
+	// because Claude Code restricts approvedAccountMoves to login-to-login).
+	claudeDisableAccountDialogEnv = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+	// claudeDisableFeedbackSurveyEnv suppresses Claude Code's inline feedback
+	// survey prompts, which otherwise intercept TUI input and interfere with
+	// automated reloads and continuation prompts after switches.
+	claudeDisableFeedbackSurveyEnv = "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"
+
+	// claudeDisableCostWarningsEnv suppresses Claude Code's blocking $5 cost
+	// threshold confirmation modal that triggers after failing over to a
+	// billable API-key account.
+	claudeDisableCostWarningsEnv = "DISABLE_COST_WARNINGS"
+)
+
+// claudeSwitchDialogEnvVars is the canonical list of Claude Code boolean
+// settings.json env vars that subhop syncs when claude_auto_approve_moves is
+// enabled so running sessions do not stall on interactive modals during
+// switches, API-key failover, or post-switch reloads.
+var claudeSwitchDialogEnvVars = []string{
+	claudeDisableAccountDialogEnv,
+	claudeDisableFeedbackSurveyEnv,
+	claudeDisableCostWarningsEnv,
+}
 
 // accountMoveIdentity uniquely identifies a Claude Code login identity
 // (accountUuid + organizationUuid) for ~/.claude.json approvedAccountMoves.
@@ -266,6 +297,9 @@ func mergeGlobalConfigAuthPayloadWithApprovedMoves(
 	if err := setPrimaryAPIKeyInGlobalConfig(top, primaryAPIKey); err != nil {
 		return nil, err
 	}
+	if err := ensureCustomAPIKeyApprovedInGlobalConfig(top, primaryAPIKey); err != nil {
+		return nil, err
+	}
 
 	prevMoves, hadPrevMoves := top["approvedAccountMoves"]
 	changedMoves := mergeApprovedAccountMovesIntoMap(top, combined)
@@ -323,9 +357,176 @@ func mergeApprovedAccountMovesPayload(existingDoc []byte, extraIdentities []acco
 	return append(encoded, '\n'), true, nil
 }
 
-// autoApproveMovesEnabled reports whether automatic ~/.claude.json
-// approvedAccountMoves population is enabled for this provider. When a
-// config.json exists on disk, it re-reads the effective setting (including
+func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func marshalJSONIndentNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// isSettingsEnvTruthyValue reports whether a settings.json env entry is enabled
+// using Claude Code's boolean env semantics ("1", "true", "yes", "on",
+// case-insensitive).
+func isSettingsEnvTruthyValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return false
+	}
+	var val string
+	if err := json.Unmarshal(trimmed, &val); err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasExplicitSettingsEnvString reports whether raw is a non-empty JSON string.
+// Used so subhop respects an explicit user choice (including an explicit "0"
+// or "false" opt-out) instead of overwriting it on every sync.
+func hasExplicitSettingsEnvString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return false
+	}
+	var val string
+	if err := json.Unmarshal(trimmed, &val); err != nil {
+		return false
+	}
+	return strings.TrimSpace(val) != ""
+}
+
+// readSettingsFileFollowReadOnly reads a settings.json path (following
+// symlinks) for read-only inspection, bounded by maxCredFileBytes and
+// restricted to regular target files. Checking os.Stat before os.Open avoids
+// blocking indefinitely if a symlink points at a FIFO. It is never used for
+// writes.
+func readSettingsFileFollowReadOnly(path string) ([]byte, error) {
+	statInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, errors.New("settings.json target is not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("settings.json target is not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxCredFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxCredFileBytes {
+		return nil, fmt.Errorf("settings.json exceeds max size %d bytes", maxCredFileBytes)
+	}
+	return data, nil
+}
+
+// settingsMissingSwitchDialogEnvVars returns the subset of
+// claudeSwitchDialogEnvVars not enabled in a Claude settings.json document.
+func settingsMissingSwitchDialogEnvVars(docBytes []byte) ([]string, error) {
+	top, err := parseGlobalConfigObject(docBytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse settings.json: %w", err)
+	}
+	var envMap map[string]json.RawMessage
+	if rawEnv, ok := top["env"]; ok {
+		trimmed := bytes.TrimSpace(rawEnv)
+		if len(trimmed) > 0 && string(trimmed) != "null" {
+			if err := json.Unmarshal(trimmed, &envMap); err != nil {
+				return nil, fmt.Errorf("parse settings.json env: %w", err)
+			}
+		}
+	}
+	var missing []string
+	for _, key := range claudeSwitchDialogEnvVars {
+		rawVal, exists := envMap[key]
+		if !exists || !isSettingsEnvTruthyValue(rawVal) {
+			missing = append(missing, key)
+		}
+	}
+	return missing, nil
+}
+
+// mergeSettingsSwitchDialogEnvPayload ensures settings.json sets each env var
+// in claudeSwitchDialogEnvVars to "1" when unset/empty/null while preserving
+// all other top-level settings, env entries, and any explicit non-empty user
+// string value (including an explicit "0" or "false" opt-out). Returns
+// (nil, false, nil) when no write is needed so callers avoid unnecessary disk
+// rewrites.
+func mergeSettingsSwitchDialogEnvPayload(existingDoc []byte) ([]byte, bool, error) {
+	top, err := parseGlobalConfigObject(existingDoc)
+	if err != nil {
+		return nil, false, fmt.Errorf("parse settings.json: %w", err)
+	}
+	envMap := make(map[string]json.RawMessage)
+	if rawEnv, ok := top["env"]; ok {
+		trimmed := bytes.TrimSpace(rawEnv)
+		if len(trimmed) > 0 && string(trimmed) != "null" {
+			if err := json.Unmarshal(trimmed, &envMap); err != nil {
+				return nil, false, fmt.Errorf("parse settings.json env: %w", err)
+			}
+			if envMap == nil {
+				envMap = make(map[string]json.RawMessage)
+			}
+		}
+	}
+	changed := false
+	for _, key := range claudeSwitchDialogEnvVars {
+		if cur, exists := envMap[key]; exists && hasExplicitSettingsEnvString(cur) {
+			continue
+		}
+		envMap[key] = json.RawMessage(`"1"`)
+		changed = true
+	}
+	if !changed {
+		return nil, false, nil
+	}
+	encodedEnv, err := marshalJSONNoEscapeHTML(envMap)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode settings.json env: %w", err)
+	}
+	top["env"] = encodedEnv
+	encoded, err := marshalJSONIndentNoEscapeHTML(top)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode settings.json: %w", err)
+	}
+	if int64(len(encoded)) > maxCredFileBytes {
+		return nil, false, fmt.Errorf("settings.json with switch-dialog env vars exceeds max size %d bytes", maxCredFileBytes)
+	}
+	return encoded, true, nil
+}
+
+// autoApproveMovesEnabled reports whether automatic Claude switch-dialog
+// suppression (~/.claude.json approvedAccountMoves and settings.json
+// switch-dialog env vars) is enabled for this provider. When a config.json
+// exists on disk, it re-reads the effective setting (including
 // SUBHOP_CLAUDE_AUTO_APPROVE_MOVES) so long-running daemons honor live toggles.
 func (p *Provider) autoApproveMovesEnabled() bool {
 	if p == nil {
@@ -343,18 +544,64 @@ func (p *Provider) autoApproveMovesEnabled() bool {
 
 // SyncLocalConfig implements provider.AccountSyncProvider by ensuring
 // ~/.claude.json approvedAccountMoves includes all directed pairs across saved
-// Claude accounts and existing ~/.claude.json identities.
+// Claude OAuth accounts and existing ~/.claude.json identities, and that
+// settings.json sets the Claude switch-dialog suppression env vars.
 func (p *Provider) SyncLocalConfig(ctx context.Context) error {
 	return p.SyncApprovedAccountMoves(ctx)
 }
 
-// SyncApprovedAccountMoves updates ~/.claude.json approvedAccountMoves so every
-// ordered pair of distinct saved Claude accounts and existing ~/.claude.json
-// identities is approved. It is a no-op (zero disk writes) when disabled via
-// settings or when all pairs are already present and true.
+// needsApprovedAccountMovesSync performs a fast lock-free read-only check so
+// periodic callers (like `subhop auto tick`) avoid acquiring ToolLock and
+// Claude's `~/.claude.json.lock` when both files are already up to date.
+// Any missing entry, parse error, or unreadable path returns true so the full
+// locked path runs authoritatively and surfaces errors cleanly.
+func (p *Provider) needsApprovedAccountMovesSync(cp ClaudePaths, accounts []store.AccountRecord) bool {
+	existingCfg, _, err := readFileIfPresent(cp.GlobalConfig)
+	if err != nil {
+		return true
+	}
+	identities := p.collectAccountMoveIdentities(accounts, nil)
+	if _, changed, err := mergeApprovedAccountMovesPayload(existingCfg, identities); err != nil || changed {
+		return true
+	}
+
+	if info, err := os.Lstat(cp.SettingsFile); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			raw, rerr := readSettingsFileFollowReadOnly(cp.SettingsFile)
+			if rerr != nil {
+				return true
+			}
+			_, changed, merr := mergeSettingsSwitchDialogEnvPayload(raw)
+			return merr != nil || changed
+		}
+		if !info.Mode().IsRegular() {
+			return true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	existingSettings, _, err := readFileIfPresent(cp.SettingsFile)
+	if err != nil {
+		return true
+	}
+	_, changed, err := mergeSettingsSwitchDialogEnvPayload(existingSettings)
+	return err != nil || changed
+}
+
+// SyncApprovedAccountMoves updates ~/.claude.json approvedAccountMoves and
+// settings.json switch-dialog suppression env vars so running Claude Code
+// sessions do not stall on interactive modals during OAuth <-> OAuth switches,
+// OAuth <-> API-key failover, or post-switch reloads. It is a no-op (zero
+// locks, zero disk writes) when disabled via settings or when all entries are
+// already present.
 func (p *Provider) SyncApprovedAccountMoves(ctx context.Context) error {
 	if !p.autoApproveMovesEnabled() {
 		return nil
+	}
+	if reg, err := p.vault.LoadRegistry(); err == nil && reg != nil {
+		if !p.needsApprovedAccountMovesSync(p.claudePaths(), reg.AccountsForProvider(ProviderName)) {
+			return nil
+		}
 	}
 	toolLock, err := lock.AcquireFile(ctx, p.paths.ToolLock, p.lockTimeout)
 	if err != nil {
@@ -390,6 +637,60 @@ func (p *Provider) syncApprovedAccountMovesWithToolLock(ctx context.Context, acc
 	return p.syncApprovedAccountMovesLocked(cp, accounts, nil, func() bool { return isLockLost(cfgLock) })
 }
 
+func (p *Provider) syncSwitchDialogEnvLocked(cp ClaudePaths, lockLost func() bool) error {
+	if !p.autoApproveMovesEnabled() {
+		return nil
+	}
+	return p.syncSwitchDialogEnvBodyLocked(cp, lockLost)
+}
+
+func (p *Provider) syncSwitchDialogEnvBodyLocked(cp ClaudePaths, lockLost func() bool) error {
+	if lockLost != nil && lockLost() {
+		return lock.ErrLockLost
+	}
+	perm := os.FileMode(0o600)
+	if info, err := os.Lstat(cp.SettingsFile); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			// Never write through a symlink, but if the dotfile-managed target
+			// already sets all switch-dialog env vars, succeed quietly instead
+			// of warning on every tick or switch.
+			if raw, rerr := readSettingsFileFollowReadOnly(cp.SettingsFile); rerr == nil {
+				if _, changed, merr := mergeSettingsSwitchDialogEnvPayload(raw); merr == nil && !changed {
+					return nil
+				}
+			}
+			return errors.New("settings.json is a symlink; refusing to modify")
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("settings.json is not a regular file; refusing to modify")
+		}
+		if mode := info.Mode().Perm(); mode != 0 {
+			perm = mode
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat live settings.json: %w", err)
+	}
+	prevMtimeMs := store.FileMtimeMilli(cp.SettingsFile)
+	existingSettings, _, err := readFileIfPresent(cp.SettingsFile)
+	if err != nil {
+		return fmt.Errorf("read live settings.json: %w", err)
+	}
+	merged, changed, err := mergeSettingsSwitchDialogEnvPayload(existingSettings)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	if lockLost != nil && lockLost() {
+		return lock.ErrLockLost
+	}
+	if err := p.writeFileAtomicAdvance(cp.SettingsFile, merged, perm, prevMtimeMs); err != nil {
+		return fmt.Errorf("write settings.json switch-dialog env: %w", err)
+	}
+	return nil
+}
+
 func (p *Provider) syncApprovedAccountMovesLocked(
 	cp ClaudePaths,
 	accounts []store.AccountRecord,
@@ -403,24 +704,29 @@ func (p *Provider) syncApprovedAccountMovesLocked(
 	if lockLost != nil && lockLost() {
 		return lock.ErrLockLost
 	}
+	var cfgErr error
 	prevCfgMtimeMs := store.FileMtimeMilli(cp.GlobalConfig)
 	existingCfg, _, err := readFileIfPresent(cp.GlobalConfig)
 	if err != nil {
-		return fmt.Errorf("read live global config: %w", err)
+		cfgErr = fmt.Errorf("read live global config: %w", err)
+	} else {
+		identities := p.collectAccountMoveIdentities(accounts, live, extraSnaps...)
+		merged, changed, mergeErr := mergeApprovedAccountMovesPayload(existingCfg, identities)
+		if mergeErr != nil {
+			cfgErr = mergeErr
+		} else if changed {
+			if lockLost != nil && lockLost() {
+				return lock.ErrLockLost
+			}
+			if werr := p.writeFileAtomicAdvance(cp.GlobalConfig, merged, 0o600, prevCfgMtimeMs); werr != nil {
+				cfgErr = fmt.Errorf("write global config approvedAccountMoves: %w", werr)
+			}
+		}
 	}
-	identities := p.collectAccountMoveIdentities(accounts, live, extraSnaps...)
-	merged, changed, err := mergeApprovedAccountMovesPayload(existingCfg, identities)
-	if err != nil {
-		return err
-	}
-	if !changed {
-		return nil
-	}
-	if lockLost != nil && lockLost() {
+
+	settingsErr := p.syncSwitchDialogEnvBodyLocked(cp, lockLost)
+	if errors.Is(settingsErr, lock.ErrLockLost) {
 		return lock.ErrLockLost
 	}
-	if err := p.writeFileAtomicAdvance(cp.GlobalConfig, merged, 0o600, prevCfgMtimeMs); err != nil {
-		return fmt.Errorf("write global config approvedAccountMoves: %w", err)
-	}
-	return nil
+	return errors.Join(cfgErr, settingsErr)
 }

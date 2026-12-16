@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -798,5 +801,463 @@ func TestApprovedAccountMovesHardening(t *testing.T) {
 	}
 	if _, hasAcct := parsedFallback["oauthAccount"]; !hasAcct {
 		t.Fatal("expected fallback switch payload to still update oauthAccount")
+	}
+}
+
+func TestSettingsSwitchDialogEnvMerge(t *testing.T) {
+	// 1. Empty / missing settings.json enables all switch-dialog suppression env vars.
+	out, changed, err := mergeSettingsSwitchDialogEnvPayload(nil)
+	if err != nil || !changed {
+		t.Fatalf("merge empty: changed=%v err=%v", changed, err)
+	}
+	if missing, err := settingsMissingSwitchDialogEnvVars(out); err != nil || len(missing) != 0 {
+		t.Fatalf("settingsMissingSwitchDialogEnvVars(empty merged): missing=%v err=%v body=%s", missing, err, string(out))
+	}
+
+	// 2. Preserves all unrelated top-level and env keys without HTML-escaping && / < / >.
+	in := []byte(`{"theme":"dark","apiKeyHelper":"/usr/local/bin/custom","hooks":{"cmd":"echo a && echo b > /dev/null"},"env":{"FOO":"bar"}}`)
+	out2, changed2, err := mergeSettingsSwitchDialogEnvPayload(in)
+	if err != nil || !changed2 {
+		t.Fatalf("merge existing: changed=%v err=%v", changed2, err)
+	}
+	if strings.Contains(string(out2), `\u0026`) || strings.Contains(string(out2), `\u003e`) {
+		t.Fatalf("settings.json merge must not HTML-escape shell operators: %s", string(out2))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out2, &doc); err != nil {
+		t.Fatalf("unmarshal merged settings: %v", err)
+	}
+	if doc["theme"] != "dark" || doc["apiKeyHelper"] != "/usr/local/bin/custom" {
+		t.Fatalf("top-level settings keys were not preserved: %s", string(out2))
+	}
+	envMap, _ := doc["env"].(map[string]any)
+	if envMap["FOO"] != "bar" {
+		t.Fatalf("unrelated env key not preserved: %v", envMap)
+	}
+	for _, k := range claudeSwitchDialogEnvVars {
+		if envMap[k] != "1" {
+			t.Fatalf("expected env.%s=1, got %v", k, envMap)
+		}
+	}
+
+	// 3. Idempotent zero-write when all vars are already enabled as "1", "true", "yes", or "on" (case-insensitive).
+	for _, val := range []string{"1", "true", "TRUE", "yes", "ON"} {
+		existing := fmt.Sprintf(
+			`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":%q,"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":%q,"DISABLE_COST_WARNINGS":%q}}`,
+			val, val, val,
+		)
+		if missing, err := settingsMissingSwitchDialogEnvVars([]byte(existing)); err != nil || len(missing) != 0 {
+			t.Fatalf("settingsMissingSwitchDialogEnvVars(%s): missing=%v err=%v", existing, missing, err)
+		}
+		if merged, changed, err := mergeSettingsSwitchDialogEnvPayload([]byte(existing)); err != nil || changed || merged != nil {
+			t.Fatalf("expected idempotent no-op for %s, got changed=%v err=%v", existing, changed, err)
+		}
+	}
+
+	// 3b. Partial settings with an explicit user opt-out ("0" / "false") preserves the
+	// opt-out while filling only the unset vars, and settingsMissingSwitchDialogEnvVars
+	// reports the opted-out var so doctor surfaces it.
+	partial := []byte(`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1","DISABLE_COST_WARNINGS":"0"}}`)
+	mergedPartial, changedPartial, err := mergeSettingsSwitchDialogEnvPayload(partial)
+	if err != nil || !changedPartial {
+		t.Fatalf("merge partial: changed=%v err=%v", changedPartial, err)
+	}
+	var partialDoc map[string]any
+	if err := json.Unmarshal(mergedPartial, &partialDoc); err != nil {
+		t.Fatalf("unmarshal partial: %v", err)
+	}
+	partialEnv, _ := partialDoc["env"].(map[string]any)
+	if partialEnv[claudeDisableAccountDialogEnv] != "1" ||
+		partialEnv[claudeDisableFeedbackSurveyEnv] != "1" ||
+		partialEnv[claudeDisableCostWarningsEnv] != "0" {
+		t.Fatalf("partial merge did not preserve opt-out or fill missing var: %v", partialEnv)
+	}
+	missingAfterPartial, err := settingsMissingSwitchDialogEnvVars(mergedPartial)
+	if err != nil || len(missingAfterPartial) != 1 || missingAfterPartial[0] != claudeDisableCostWarningsEnv {
+		t.Fatalf("expected only %s reported missing, got %v err=%v", claudeDisableCostWarningsEnv, missingAfterPartial, err)
+	}
+	// Re-merging once every var has an explicit string (even "0") is a zero-write no-op.
+	if mergedAgain, changedAgain, err := mergeSettingsSwitchDialogEnvPayload(mergedPartial); err != nil || changedAgain || mergedAgain != nil {
+		t.Fatalf("expected zero-write no-op when explicit user opt-out is present, changed=%v err=%v", changedAgain, err)
+	}
+
+	// 3c. Explicit opt-outs ("0", "false") on all vars are preserved while doctor reports all missing.
+	for _, optVal := range []string{"0", "false"} {
+		optOut := fmt.Sprintf(
+			`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":%q,"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":%q,"DISABLE_COST_WARNINGS":%q}}`,
+			optVal, optVal, optVal,
+		)
+		missing, err := settingsMissingSwitchDialogEnvVars([]byte(optOut))
+		if err != nil || len(missing) != len(claudeSwitchDialogEnvVars) {
+			t.Fatalf("settingsMissingSwitchDialogEnvVars(%s): missing=%v err=%v, want all %d", optOut, missing, err, len(claudeSwitchDialogEnvVars))
+		}
+		if merged, changed, err := mergeSettingsSwitchDialogEnvPayload([]byte(optOut)); err != nil || changed || merged != nil {
+			t.Fatalf("expected explicit user values preserved for %s, got changed=%v err=%v", optOut, changed, err)
+		}
+	}
+
+	// 3d. Empty string, null, or non-string value is replaced with "1".
+	for _, emptyVal := range []string{
+		`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1","DISABLE_COST_WARNINGS":"1"}}`,
+		`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":null,"DISABLE_COST_WARNINGS":"1"}}`,
+		`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1","DISABLE_COST_WARNINGS":123}}`,
+	} {
+		merged, changed, err := mergeSettingsSwitchDialogEnvPayload([]byte(emptyVal))
+		if err != nil || !changed {
+			t.Fatalf("expected %s to be replaced with \"1\", changed=%v err=%v", emptyVal, changed, err)
+		}
+		if missing, derr := settingsMissingSwitchDialogEnvVars(merged); derr != nil || len(missing) != 0 {
+			t.Fatalf("expected all vars enabled after replacing %s, missing=%v err=%v", emptyVal, missing, derr)
+		}
+	}
+
+	// 4. Null env is safely replaced with object.
+	outNullEnv, changedNullEnv, err := mergeSettingsSwitchDialogEnvPayload([]byte(`{"theme":"light","env":null}`))
+	if err != nil || !changedNullEnv {
+		t.Fatalf("merge null env: changed=%v err=%v", changedNullEnv, err)
+	}
+	if missing, err := settingsMissingSwitchDialogEnvVars(outNullEnv); err != nil || len(missing) != 0 {
+		t.Fatalf("expected all vars enabled after null env merge, missing=%v err=%v", missing, err)
+	}
+
+	// 5. Rejects JSON null, malformed JSON, and non-object env.
+	for _, bad := range []string{`null`, `{broken`, `{"env":"not-an-object"}`, `{"env":[]}`} {
+		if _, _, err := mergeSettingsSwitchDialogEnvPayload([]byte(bad)); err == nil {
+			t.Fatalf("expected merge error for %s", bad)
+		}
+		if _, err := settingsMissingSwitchDialogEnvVars([]byte(bad)); err == nil {
+			t.Fatalf("expected check error for %s", bad)
+		}
+	}
+
+	// 6. Enforces maxCredFileBytes cap.
+	huge := append([]byte(`{"blob":"`), bytes.Repeat([]byte("a"), int(maxCredFileBytes)-10)...)
+	huge = append(huge, []byte(`"}`)...)
+	if _, _, err := mergeSettingsSwitchDialogEnvPayload(huge); err == nil {
+		t.Fatal("expected size cap error for oversized settings.json")
+	}
+
+	// 7. mergeGlobalConfigAuthPayloadWithApprovedMoves approves customApiKeyResponses for API-key targets.
+	apiKey := "sk-ant-api03-approvedmovesisolated11111111"
+	mergedAPI, err := mergeGlobalConfigAuthPayloadWithApprovedMoves([]byte(`{"projects":{"/repo":true}}`), nil, apiKey, nil)
+	if err != nil {
+		t.Fatalf("mergeGlobalConfigAuthPayloadWithApprovedMoves(apiKey): %v", err)
+	}
+	var mergedAPIDoc struct {
+		CustomAPIKeyResponses struct {
+			Approved []string `json:"approved"`
+		} `json:"customApiKeyResponses"`
+	}
+	if err := json.Unmarshal(mergedAPI, &mergedAPIDoc); err != nil {
+		t.Fatalf("unmarshal mergedAPI: %v", err)
+	}
+	if !slices.Contains(mergedAPIDoc.CustomAPIKeyResponses.Approved, approvedAPIKeySuffix(apiKey)) {
+		t.Fatalf("expected customApiKeyResponses.approved to include %q, got %v", approvedAPIKeySuffix(apiKey), mergedAPIDoc.CustomAPIKeyResponses.Approved)
+	}
+}
+
+func TestSyncSwitchDialogEnvLifecycleAndHardening(t *testing.T) {
+	ctx := context.Background()
+	te := newTestEnv(t)
+	cp := te.prov.claudePaths()
+	exp := te.now.Add(2 * time.Hour).UnixMilli()
+
+	// 1. Pre-seed settings.json with 0644 mode and unrelated keys; AddAPIKey must
+	// proactively set all switch-dialog suppression env vars, preserve keys & mode.
+	if err := os.MkdirAll(cp.ConfigHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"theme":"dark","env":{"CUSTOM":"ok"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(cp.SettingsFile, 0o644)
+	}
+	apiRec, err := te.prov.AddAPIKey(ctx, "sk-ant-api03-dialogsync111111111111111111", "api-one")
+	if err != nil {
+		t.Fatalf("AddAPIKey: %v", err)
+	}
+	rawSettings, err := os.ReadFile(cp.SettingsFile)
+	if err != nil {
+		t.Fatalf("read settings.json after AddAPIKey: %v", err)
+	}
+	if missing, serr := settingsMissingSwitchDialogEnvVars(rawSettings); serr != nil || len(missing) != 0 {
+		t.Fatalf("expected all switch-dialog env vars enabled after AddAPIKey, missing=%v err=%v body=%s", missing, serr, string(rawSettings))
+	}
+	if !strings.Contains(string(rawSettings), `"CUSTOM": "ok"`) || !strings.Contains(string(rawSettings), `"theme": "dark"`) {
+		t.Fatalf("expected existing settings keys preserved, got %s", string(rawSettings))
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Lstat(cp.SettingsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("settings.json perm = %04o, want 0644", info.Mode().Perm())
+		}
+	}
+
+	// 2. Repeated SyncLocalConfig must be a 0-write no-op on settings.json.
+	settingsWrites := 0
+	te.prov.writeFileAtomic = func(path string, data []byte, perm os.FileMode) error {
+		if path == cp.SettingsFile {
+			settingsWrites++
+		}
+		return store.WriteFileAtomic(path, data, perm)
+	}
+	if err := te.prov.SyncLocalConfig(ctx); err != nil {
+		t.Fatalf("SyncLocalConfig idempotent: %v", err)
+	}
+	if settingsWrites != 0 {
+		t.Fatalf("expected 0 writes to settings.json when already enabled, got %d", settingsWrites)
+	}
+	te.prov.writeFileAtomic = store.WriteFileAtomic
+
+	// 3. Switch with foreign apiKeyHelper preserves foreign apiKeyHelper AND sets all switch-dialog env vars.
+	te.writeLiveCreds(t, map[string]any{
+		"claudeAiOauth": makeOAuthMap("sk-ant-oat01-DLG-A", "sk-ant-ort01-DLG-A", "uuid-da", "org-da", "da@example.com", "max", exp, 0, nil),
+	})
+	te.writeLiveConfig(t, map[string]any{
+		"oauthAccount": map[string]any{"accountUuid": "uuid-da", "organizationUuid": "org-da", "emailAddress": "da@example.com"},
+	})
+	if _, err := te.prov.CaptureLive(ctx, "dlg-oauth"); err != nil {
+		t.Fatalf("CaptureLive OAuth: %v", err)
+	}
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"apiKeyHelper":"/usr/local/bin/my-vault-helper","theme":"light"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch to API key with foreign helper: %v", err)
+	}
+	afterForeign, err := os.ReadFile(cp.SettingsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd, hasKey, herr := extractSettingsAPIKeyHelper(afterForeign); herr != nil || !hasKey || cmd != "/usr/local/bin/my-vault-helper" {
+		t.Fatalf("foreign apiKeyHelper was not preserved: cmd=%q hasKey=%v err=%v", cmd, hasKey, herr)
+	}
+	if missing, serr := settingsMissingSwitchDialogEnvVars(afterForeign); serr != nil || len(missing) != 0 {
+		t.Fatalf("expected all switch-dialog env vars set alongside foreign apiKeyHelper, missing=%v err=%v body=%s", missing, serr, string(afterForeign))
+	}
+
+	// 4. API-key no-op Switch syncs settings.json when any flag was removed externally.
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"apiKeyHelper":"/usr/local/bin/my-vault-helper","env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noopRes, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{})
+	if err != nil || noopRes.Switched {
+		t.Fatalf("API-key no-op Switch: res=%+v err=%v", noopRes, err)
+	}
+	afterNoop, _ := os.ReadFile(cp.SettingsFile)
+	if missing, serr := settingsMissingSwitchDialogEnvVars(afterNoop); serr != nil || len(missing) != 0 {
+		t.Fatalf("expected API-key no-op Switch to sync missing switch-dialog env vars, missing=%v err=%v body=%s", missing, serr, string(afterNoop))
+	}
+
+	// 5. CaptureLive in API-key mode proactively syncs settings.json.
+	if err := os.Remove(cp.SettingsFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.prov.CaptureLive(ctx, "dlg-api-recap"); err != nil {
+		t.Fatalf("CaptureLive API key: %v", err)
+	}
+	afterCapAPI, err := os.ReadFile(cp.SettingsFile)
+	if err != nil {
+		t.Fatalf("expected settings.json created by CaptureLive in API-key mode: %v", err)
+	}
+	if missing, serr := settingsMissingSwitchDialogEnvVars(afterCapAPI); serr != nil || len(missing) != 0 {
+		t.Fatalf("expected all switch-dialog env vars after CaptureLive API-key, missing=%v err=%v", missing, serr)
+	}
+
+	// 6. Corrupt settings.json is left untouched, returns error, and does NOT block ~/.claude.json approvedAccountMoves.
+	corrupt := []byte(`{"env": {broken`)
+	if err := os.WriteFile(cp.SettingsFile, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	te.writeLiveConfig(t, map[string]any{
+		"knownAccounts": map[string]any{
+			"u1": map[string]any{"organizations": map[string]any{"o1": "Org1"}},
+			"u2": map[string]any{"organizations": map[string]any{"o2": "Org2"}},
+		},
+	})
+	if err := te.prov.syncApprovedAccountMovesLocked(cp, nil, nil, nil); err == nil {
+		t.Fatal("expected error for corrupt settings.json")
+	}
+	gotCorrupt, _ := os.ReadFile(cp.SettingsFile)
+	if string(gotCorrupt) != string(corrupt) {
+		t.Fatalf("corrupt settings.json was modified: got %q", string(gotCorrupt))
+	}
+	moves := readApprovedMoves(t, cp.GlobalConfig)
+	if moves["login:u1:o1>login:u2:o2"] != true {
+		t.Fatalf("corrupt settings.json must not block approvedAccountMoves sync, got %v", moves)
+	}
+
+	// 7. Symlinked settings.json:
+	//    - Missing any flag: rejected without modifying target.
+	//    - Target already sets all flags: succeeds quietly with zero writes (no dotfiles warning spam).
+	if runtime.GOOS != "windows" {
+		target := filepath.Join(t.TempDir(), "external-settings.json")
+		if err := os.WriteFile(target, []byte(`{"theme":"custom","env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(cp.SettingsFile)
+		if err := os.Symlink(target, cp.SettingsFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := te.prov.syncSwitchDialogEnvLocked(cp, nil); err == nil {
+			t.Fatal("expected symlinked settings.json missing switch-dialog env vars to be rejected")
+		}
+		targetAfter, _ := os.ReadFile(target)
+		if string(targetAfter) != "{\"theme\":\"custom\",\"env\":{\"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\":\"1\"}}\n" {
+			t.Fatalf("symlink target was modified: %q", string(targetAfter))
+		}
+		allSet := `{"theme":"custom","env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1","DISABLE_COST_WARNINGS":"1"}}` + "\n"
+		if err := os.WriteFile(target, []byte(allSet), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := te.prov.syncSwitchDialogEnvLocked(cp, nil); err != nil {
+			t.Fatalf("expected symlinked settings.json with all flags already set to succeed quietly, got %v", err)
+		}
+		_ = os.Remove(cp.SettingsFile)
+	}
+
+	// 8. lockLost short-circuits syncSwitchDialogEnvLocked with ErrLockLost and 0 writes.
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	te.prov.writeFileAtomic = func(path string, data []byte, perm os.FileMode) error {
+		writes++
+		return store.WriteFileAtomic(path, data, perm)
+	}
+	if err := te.prov.syncSwitchDialogEnvLocked(cp, func() bool { return true }); !errors.Is(err, lock.ErrLockLost) {
+		t.Fatalf("expected ErrLockLost, got %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 writes on lockLost, got %d", writes)
+	}
+
+	// 9. Strictly advances mtime when writing settings.json.
+	te.prov.writeFileAtomic = store.WriteFileAtomic
+	prevMtime := store.FileMtimeMilli(cp.SettingsFile)
+	if err := te.prov.syncSwitchDialogEnvLocked(cp, func() bool { return false }); err != nil {
+		t.Fatalf("syncSwitchDialogEnvLocked: %v", err)
+	}
+	if afterMtime := store.FileMtimeMilli(cp.SettingsFile); afterMtime <= prevMtime {
+		t.Fatalf("expected strictly advancing mtime (%d <= %d)", afterMtime, prevMtime)
+	}
+
+	// 10. Disabled claude_auto_approve_moves performs zero writes to settings.json.
+	_ = os.Remove(cp.SettingsFile)
+	te.prov.settings.ClaudeAutoApproveMoves = false
+	if _, err := te.prov.AddAPIKey(ctx, "sk-ant-api03-disabledcheck2222222222222222", "api-disabled"); err != nil {
+		t.Fatalf("AddAPIKey when disabled: %v", err)
+	}
+	if err := te.prov.SyncLocalConfig(ctx); err != nil {
+		t.Fatalf("SyncLocalConfig when disabled: %v", err)
+	}
+	if _, err := os.Stat(cp.SettingsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected settings.json untouched when claude_auto_approve_moves=false, stat err=%v", err)
+	}
+}
+
+func TestDoctorClaudeAccountDialogCheck(t *testing.T) {
+	ctx := context.Background()
+	te := newTestEnv(t)
+	cp := te.prov.claudePaths()
+	exp := te.now.Add(2 * time.Hour).UnixMilli()
+
+	findCheck := func(checks []provider.DoctorCheck, name string) (provider.DoctorCheck, bool) {
+		for _, c := range checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return provider.DoctorCheck{}, false
+	}
+
+	runDoctor := func() []provider.DoctorCheck {
+		t.Helper()
+		reg, err := te.vault.LoadRegistry()
+		if err != nil {
+			t.Fatalf("LoadRegistry: %v", err)
+		}
+		return te.prov.Doctor(ctx, reg)
+	}
+
+	// 1. Single OAuth account -> check omitted.
+	te.writeLiveCreds(t, map[string]any{
+		"claudeAiOauth": makeOAuthMap("sk-ant-oat01-DOC-A", "sk-ant-ort01-DOC-A", "uuid-doc-a", "org-doc-a", "doca@example.com", "max", exp, 0, nil),
+	})
+	te.writeLiveConfig(t, map[string]any{
+		"oauthAccount": map[string]any{"accountUuid": "uuid-doc-a", "organizationUuid": "org-doc-a", "emailAddress": "doca@example.com"},
+	})
+	if _, err := te.prov.CaptureLive(ctx, "doc-oauth"); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := findCheck(runDoctor(), "claude.account_dialog"); found {
+		t.Fatal("expected claude.account_dialog check omitted for single OAuth account")
+	}
+
+	// 2. Add API-key account -> check present and ok (proactively synced).
+	if _, err := te.prov.AddAPIKey(ctx, "sk-ant-api03-doctorcheck11111111111111111", "doc-api"); err != nil {
+		t.Fatal(err)
+	}
+	chk, found := findCheck(runDoctor(), "claude.account_dialog")
+	if !found || chk.Status != "ok" {
+		t.Fatalf("expected claude.account_dialog ok, got found=%v chk=%+v", found, chk)
+	}
+
+	// 3. Missing settings.json -> warn.
+	_ = os.Remove(cp.SettingsFile)
+	chk, found = findCheck(runDoctor(), "claude.account_dialog")
+	if !found || chk.Status != "warn" {
+		t.Fatalf("expected claude.account_dialog warn when settings.json absent, got found=%v chk=%+v", found, chk)
+	}
+
+	// 4. settings.json with only subset of env flags -> warn naming the missing vars.
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"theme":"dark","env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chk, found = findCheck(runDoctor(), "claude.account_dialog")
+	if !found || chk.Status != "warn" {
+		t.Fatalf("expected claude.account_dialog warn when subset of env flags absent, got found=%v chk=%+v", found, chk)
+	}
+	if !strings.Contains(chk.Detail, claudeDisableFeedbackSurveyEnv) || !strings.Contains(chk.Detail, claudeDisableCostWarningsEnv) {
+		t.Fatalf("expected doctor detail to name missing env vars, got %q", chk.Detail)
+	}
+
+	// 5. Corrupt settings.json -> warn.
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chk, found = findCheck(runDoctor(), "claude.account_dialog")
+	if !found || chk.Status != "warn" {
+		t.Fatalf("expected claude.account_dialog warn on corrupt settings.json, got found=%v chk=%+v", found, chk)
+	}
+
+	// 6. Symlinked settings.json -> warn when missing any flag, ok when target sets all flags (Unix).
+	if runtime.GOOS != "windows" {
+		target := filepath.Join(t.TempDir(), "sym-settings.json")
+		_ = os.WriteFile(target, []byte(`{"theme":"dark","env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1"}}`), 0o600)
+		_ = os.Remove(cp.SettingsFile)
+		if err := os.Symlink(target, cp.SettingsFile); err != nil {
+			t.Fatal(err)
+		}
+		chk, found = findCheck(runDoctor(), "claude.account_dialog")
+		if !found || chk.Status != "warn" {
+			t.Fatalf("expected claude.account_dialog warn on symlink settings.json missing flags, got found=%v chk=%+v", found, chk)
+		}
+		_ = os.WriteFile(target, []byte(`{"env":{"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG":"1","CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1","DISABLE_COST_WARNINGS":"1"}}`), 0o600)
+		chk, found = findCheck(runDoctor(), "claude.account_dialog")
+		if !found || chk.Status != "ok" {
+			t.Fatalf("expected claude.account_dialog ok on symlink settings.json with all flags set, got found=%v chk=%+v", found, chk)
+		}
+		_ = os.Remove(cp.SettingsFile)
+	}
+
+	// 7. Disabled claude_auto_approve_moves -> check omitted.
+	te.prov.settings.ClaudeAutoApproveMoves = false
+	if _, found := findCheck(runDoctor(), "claude.account_dialog"); found {
+		t.Fatal("expected claude.account_dialog check omitted when claude_auto_approve_moves=false")
 	}
 }

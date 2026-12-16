@@ -299,7 +299,7 @@ func (p *Provider) RunIsolated(ctx context.Context, acct store.AccountRecord, ar
 	if err := syncSharedSessionLinks(cp.ConfigHome, sessionDir, shareHistory); err != nil {
 		return 1, fmt.Errorf("sync shared session links: %w", err)
 	}
-	if err := syncSessionSettings(cp.SettingsFile, cp.APIKeyHelperScript, filepath.Join(sessionDir, "settings.json")); err != nil {
+	if err := syncSessionSettings(cp.SettingsFile, cp.APIKeyHelperScript, filepath.Join(sessionDir, "settings.json"), approveMoves); err != nil {
 		return 1, fmt.Errorf("sync session settings: %w", err)
 	}
 
@@ -572,10 +572,13 @@ func syncSharedSessionLinks(sourceDir, sessionDir string, shareHistory bool) err
 }
 
 // syncSessionSettings mirrors host settings.json into sessionDir as an isolated
-// regular file with any subhop-managed apiKeyHelper stripped. This guarantees an
-// isolated OAuth (or alternate API-key) session never inherits a host apiKeyHelper
-// either at launch or if the host later fails over to API-key mode.
-func syncSessionSettings(hostSettingsPath, hostHelperScriptPath, sessSettingsPath string) error {
+// regular file with any subhop-managed apiKeyHelper stripped. When approveMoves
+// is true, it also ensures Claude switch-dialog suppression env vars are set
+// in the session-local settings.json (preserving explicit user overrides from
+// host settings.json). This guarantees an isolated OAuth (or alternate API-key)
+// session never inherits a host apiKeyHelper and never stalls on interactive
+// switch/cost/feedback dialogs.
+func syncSessionSettings(hostSettingsPath, hostHelperScriptPath, sessSettingsPath string, approveMoves bool) error {
 	// Migrate any legacy symlink to host settings.json left by earlier versions.
 	if info, err := os.Lstat(sessSettingsPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		if err := os.Remove(sessSettingsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -583,12 +586,24 @@ func syncSessionSettings(hostSettingsPath, hostHelperScriptPath, sessSettingsPat
 		}
 	}
 
-	raw, err := os.ReadFile(hostSettingsPath)
+	raw, err := readSettingsFileFollowReadOnly(hostSettingsPath)
+	hostMissing := false
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		hostMissing = true
+	}
+
+	if hostMissing {
+		if !approveMoves {
 			return nil
 		}
-		return err
+		merged, changed, mergeErr := mergeSettingsSwitchDialogEnvPayload(nil)
+		if mergeErr != nil || !changed {
+			return mergeErr
+		}
+		return store.WriteFileAtomic(sessSettingsPath, merged, 0o600)
 	}
 
 	out := raw
@@ -598,6 +613,11 @@ func syncSessionSettings(hostSettingsPath, hostHelperScriptPath, sessSettingsPat
 			return mergeErr
 		}
 		out = sanitized
+	}
+	if approveMoves {
+		if merged, changed, mergeErr := mergeSettingsSwitchDialogEnvPayload(out); mergeErr == nil && changed {
+			out = merged
+		}
 	}
 	return store.WriteFileAtomic(sessSettingsPath, out, 0o600)
 }

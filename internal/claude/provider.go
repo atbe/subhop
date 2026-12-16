@@ -297,9 +297,12 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 	}
 
 	if live.IsAPIKeyMode() {
-		rec, err := p.saveAPIKeyAccountLocked(live.APIKey, alias, true)
+		rec, reg, err := p.saveAPIKeyAccountLocked(live.APIKey, alias, true)
 		if err != nil {
 			return store.AccountRecord{}, redactSecrets(err, collectLiveSecrets(live)...)
+		}
+		if !isLockLost(triad) {
+			_ = p.syncApprovedAccountMovesLocked(cp, reg.AccountsForProvider(ProviderName), live, func() bool { return isLockLost(triad) })
 		}
 		return rec, nil
 	}
@@ -366,21 +369,22 @@ func (p *Provider) AddAPIKey(ctx context.Context, apiKey, alias string) (store.A
 	}
 	defer func() { _ = toolLock.Unlock() }()
 
-	rec, err := p.saveAPIKeyAccountLocked(key, alias, false)
+	rec, reg, err := p.saveAPIKeyAccountLocked(key, alias, false)
 	if err != nil {
 		return store.AccountRecord{}, redactSecrets(err, key)
 	}
+	_ = p.syncApprovedAccountMovesWithToolLock(ctx, reg.AccountsForProvider(ProviderName))
 	return rec, nil
 }
 
-func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool) (store.AccountRecord, error) {
+func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool) (store.AccountRecord, *store.Registry, error) {
 	key, err := ValidateAPIKey(apiKey)
 	if err != nil {
-		return store.AccountRecord{}, err
+		return store.AccountRecord{}, nil, err
 	}
 	reg, err := p.vault.LoadRegistry()
 	if err != nil {
-		return store.AccountRecord{}, err
+		return store.AccountRecord{}, nil, err
 	}
 	now := p.clock()
 	fp := APIKeyFingerprint(key)
@@ -389,11 +393,11 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 
 	alias = strings.TrimSpace(alias)
 	if alias == "-" {
-		return store.AccountRecord{}, errors.New("alias '-' is reserved for switching to previous account")
+		return store.AccountRecord{}, nil, errors.New("alias '-' is reserved for switching to previous account")
 	}
 	if alias != "" {
 		if err := p.vault.ValidateID(alias); err != nil {
-			return store.AccountRecord{}, fmt.Errorf("invalid alias %q (use letters, digits, '-' or '_')", alias)
+			return store.AccountRecord{}, nil, fmt.Errorf("invalid alias %q (use letters, digits, '-' or '_')", alias)
 		}
 	}
 
@@ -425,7 +429,7 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 	if alias != "" {
 		for _, other := range reg.AccountsForProvider(ProviderName) {
 			if other.ID != acctID && strings.EqualFold(other.Alias, alias) {
-				return store.AccountRecord{}, fmt.Errorf("alias %q is already assigned to %s/%s", alias, other.Provider, other.ID)
+				return store.AccountRecord{}, nil, fmt.Errorf("alias %q is already assigned to %s/%s", alias, other.Provider, other.ID)
 			}
 		}
 	}
@@ -458,7 +462,7 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 	}
 
 	if err := p.writeSnapshot(snap); err != nil {
-		return store.AccountRecord{}, err
+		return store.AccountRecord{}, nil, err
 	}
 
 	rec := store.AccountRecord{
@@ -488,9 +492,9 @@ func (p *Provider) saveAPIKeyAccountLocked(apiKey, alias string, setActive bool)
 		reg.SetActive(ProviderName, rec.ID)
 	}
 	if err := p.vault.SaveRegistry(reg); err != nil {
-		return store.AccountRecord{}, err
+		return store.AccountRecord{}, nil, err
 	}
-	return rec, nil
+	return rec, reg, nil
 }
 
 type captureInput struct {
@@ -852,9 +856,16 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			if live.IsAPIKeyMode() && live.Fingerprint == targetFP &&
 				len(bytes.TrimSpace(live.RawOAuth)) == 0 && len(bytes.TrimSpace(live.RawAccount)) == 0 &&
 				apiKeySurfaceClean && helperMatches {
-				if !opts.DryRun && reg.Providers[ProviderName].ActiveID != targetID {
-					reg.SetActive(ProviderName, targetID)
-					_ = p.vault.SaveRegistry(reg)
+				if !opts.DryRun {
+					if reg.Providers[ProviderName].ActiveID != targetID {
+						reg.SetActive(ProviderName, targetID)
+						_ = p.vault.SaveRegistry(reg)
+					}
+					if !isLockLost(triad) {
+						if serr := p.syncApprovedAccountMovesLocked(cp, allClaude, live, func() bool { return isLockLost(triad) }, targetSnap); serr != nil {
+							res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude account-move settings: %v", redactSecrets(serr, secrets...)))
+						}
+					}
 				}
 				res.Switched = false
 				return res, nil
@@ -1236,6 +1247,11 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if err := p.commitClaudeJournal(); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("switch succeeded but clearing journal failed: %v", err))
 	}
+	if approveMoves && !isLockLost(triad) {
+		if serr := p.syncSwitchDialogEnvLocked(cp, func() bool { return isLockLost(triad) }); serr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("sync claude settings.json switch-dialog env: %v", redactSecrets(serr, secrets...)))
+		}
+	}
 
 	res.Switched = true
 	return res, nil
@@ -1350,6 +1366,11 @@ func (p *Provider) applyAPIKeyLiveWrites(ctx context.Context, plan liveWritePlan
 		mergedSettings, _, err := mergeSettingsAPIKeyHelper(freshSettings.RawBytes, plan.desiredHelperCmd)
 		if err != nil {
 			return fmt.Errorf("merge claude settings.json: %w", err)
+		}
+		if plan.approveMoves {
+			if withEnv, changed, envErr := mergeSettingsSwitchDialogEnvPayload(mergedSettings); envErr == nil && changed {
+				mergedSettings = withEnv
+			}
 		}
 		perm := freshSettings.Perm
 		if perm == 0 {
@@ -1522,6 +1543,11 @@ func (p *Provider) applyOAuthLiveWrites(ctx context.Context, plan liveWritePlan)
 			mergedSettings, _, err := mergeSettingsAPIKeyHelper(freshSettings.RawBytes, "")
 			if err != nil {
 				return fmt.Errorf("remove apiKeyHelper from claude settings.json: %w", err)
+			}
+			if plan.approveMoves {
+				if withEnv, changed, envErr := mergeSettingsSwitchDialogEnvPayload(mergedSettings); envErr == nil && changed {
+					mergedSettings = withEnv
+				}
 			}
 			perm := freshSettings.Perm
 			if perm == 0 {
@@ -2428,7 +2454,14 @@ func (p *Provider) doctor(ctx context.Context, reg *store.Registry, autoHeal boo
 		}
 	}
 
-	// 9. Credential vs global-config oauthAccount parity (OAuth mode only).
+	// 9. settings.json CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG check for multi-account / API-key switching.
+	if liveErr == nil {
+		if dialogChk, ok := p.checkClaudeAccountDialog(cp, live, reg); ok {
+			checks = append(checks, dialogChk)
+		}
+	}
+
+	// 10. Credential vs global-config oauthAccount parity (OAuth mode only).
 	if liveErr == nil && live.Found && !live.Corrupt && !live.IsWiped() && !live.IsAPIKeyMode() {
 		checks = append(checks, checkClaudeMetadataParity(live))
 	}
@@ -2652,6 +2685,102 @@ func (p *Provider) checkClaudeAPIKeyHelper(cp ClaudePaths, live *LiveCredentials
 		Name:   "claude.apikey_helper",
 		Status: "ok",
 		Detail: "managed apiKeyHelper hook and artifacts are consistent",
+	}, true
+}
+
+func (p *Provider) checkClaudeAccountDialog(cp ClaudePaths, live *LiveCredentials, reg *store.Registry) (provider.DoctorCheck, bool) {
+	if !p.autoApproveMovesEnabled() {
+		return provider.DoctorCheck{}, false
+	}
+	var claudeAccts []store.AccountRecord
+	hasAPIKeyAccounts := false
+	if reg != nil {
+		claudeAccts = reg.AccountsForProvider(ProviderName)
+		for _, a := range claudeAccts {
+			if strings.EqualFold(a.AuthMethod, AuthMethodAPIKey) {
+				hasAPIKeyAccounts = true
+				break
+			}
+		}
+	}
+	liveAPIKey := live != nil && live.IsAPIKeyMode()
+	if !hasAPIKeyAccounts && !liveAPIKey && len(claudeAccts) < 2 {
+		return provider.DoctorCheck{}, false
+	}
+
+	if info, err := os.Lstat(cp.SettingsFile); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			var missing []string
+			if raw, rerr := readSettingsFileFollowReadOnly(cp.SettingsFile); rerr == nil {
+				if m, derr := settingsMissingSwitchDialogEnvVars(raw); derr == nil {
+					if len(m) == 0 {
+						return provider.DoctorCheck{
+							Name:   "claude.account_dialog",
+							Status: "ok",
+							Detail: fmt.Sprintf("settings.json (symlink) sets %s to prevent switch-blocking prompts", strings.Join(claudeSwitchDialogEnvVars, ", ")),
+						}, true
+					}
+					missing = m
+				}
+			}
+			missingDesc := strings.Join(claudeSwitchDialogEnvVars, ", ")
+			if len(missing) > 0 {
+				missingDesc = strings.Join(missing, ", ")
+			}
+			return provider.DoctorCheck{
+				Name:        "claude.account_dialog",
+				Status:      "warn",
+				Detail:      fmt.Sprintf("settings.json is a symlink without switch-dialog env var(s) enabled (%s); subhop refuses to write through symlinks", missingDesc),
+				Remediation: fmt.Sprintf("Use a regular file for ~/.claude/settings.json, or set %s to \"1\" under \"env\" in the symlink target", missingDesc),
+			}, true
+		}
+		if !info.Mode().IsRegular() {
+			return provider.DoctorCheck{
+				Name:        "claude.account_dialog",
+				Status:      "warn",
+				Detail:      "settings.json is not a regular file; subhop cannot set Claude switch-dialog env vars",
+				Remediation: "Replace ~/.claude/settings.json with a regular JSON file, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
+			}, true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return provider.DoctorCheck{
+			Name:        "claude.account_dialog",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("cannot inspect settings.json for Claude switch-dialog env vars: %v", redactSecrets(err)),
+			Remediation: "Verify permissions on ~/.claude/settings.json, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
+		}, true
+	}
+
+	raw, _, err := readFileIfPresent(cp.SettingsFile)
+	if err != nil {
+		return provider.DoctorCheck{
+			Name:        "claude.account_dialog",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("settings.json is unreadable; cannot verify Claude switch-dialog env vars: %v", redactSecrets(err)),
+			Remediation: "Verify readability and size of ~/.claude/settings.json, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
+		}, true
+	}
+	missing, err := settingsMissingSwitchDialogEnvVars(raw)
+	if err != nil {
+		return provider.DoctorCheck{
+			Name:        "claude.account_dialog",
+			Status:      "warn",
+			Detail:      "settings.json is corrupt or has non-object env; cannot set Claude switch-dialog env vars",
+			Remediation: "Fix JSON syntax in ~/.claude/settings.json, run `subhop config set claude_auto_approve_moves true`, and restart running Claude Code sessions",
+		}, true
+	}
+	if len(missing) > 0 {
+		return provider.DoctorCheck{
+			Name:        "claude.account_dialog",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("settings.json does not enable switch-dialog suppression env var(s): %s; live switches or API-key failover can block Claude Code sessions with interactive prompts", strings.Join(missing, ", ")),
+			Remediation: "Run `subhop config set claude_auto_approve_moves true` (or `subhop use`) to sync unset vars in settings.json, or set explicitly disabled vars to \"1\" under \"env\"",
+		}, true
+	}
+	return provider.DoctorCheck{
+		Name:   "claude.account_dialog",
+		Status: "ok",
+		Detail: fmt.Sprintf("settings.json sets %s to prevent switch-blocking prompts", strings.Join(claudeSwitchDialogEnvVars, ", ")),
 	}, true
 }
 

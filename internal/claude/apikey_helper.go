@@ -222,17 +222,17 @@ func mergeSettingsAPIKeyHelper(existingDoc []byte, cmd string) ([]byte, bool, er
 	if cmd == "" {
 		delete(top, "apiKeyHelper")
 	} else {
-		encoded, err := json.Marshal(cmd)
+		encoded, err := marshalJSONNoEscapeHTML(cmd)
 		if err != nil {
 			return nil, false, fmt.Errorf("encode apiKeyHelper: %w", err)
 		}
 		top["apiKeyHelper"] = encoded
 	}
-	encoded, err := json.MarshalIndent(top, "", "  ")
+	encoded, err := marshalJSONIndentNoEscapeHTML(top)
 	if err != nil {
 		return nil, false, fmt.Errorf("encode settings.json: %w", err)
 	}
-	return append(encoded, '\n'), len(top) == 0, nil
+	return encoded, len(top) == 0, nil
 }
 
 // helperArtifactsMatch verifies that subhop's apiKeyHelper script and backing

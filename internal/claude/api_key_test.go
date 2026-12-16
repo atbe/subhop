@@ -583,7 +583,10 @@ func TestClaudeAPIKeyRunIsolated(t *testing.T) {
 		t.Fatalf("expected ANTHROPIC_API_KEY stripped for OAuth target, got %q", outBuf.String())
 	}
 
-	// 2. Running API-key target sets ANTHROPIC_API_KEY to target key AND writes primaryApiKey to session .claude.json.
+	// 2. Running API-key target sets ANTHROPIC_API_KEY to target key, writes primaryApiKey
+	// and customApiKeyResponses.approved to session .claude.json, and seeds switch-dialog
+	// suppression env vars in session settings.json even if host settings.json is absent.
+	_ = os.Remove(cp.SettingsFile)
 	outBuf.Reset()
 	code, err = te.prov.RunIsolated(ctx, apiRec, nil, false)
 	if err != nil || code != 0 {
@@ -599,8 +602,33 @@ func TestClaudeAPIKeyRunIsolated(t *testing.T) {
 	if gotKey, ok, _ := extractPrimaryAPIKey(sessCfgBytes); !ok || gotKey != apiKey {
 		t.Fatalf("session .claude.json primaryApiKey = %q (ok=%v), want %q", gotKey, ok, apiKey)
 	}
+	var sessCfgDoc struct {
+		CustomAPIKeyResponses struct {
+			Approved []string `json:"approved"`
+		} `json:"customApiKeyResponses"`
+	}
+	if err := json.Unmarshal(sessCfgBytes, &sessCfgDoc); err != nil {
+		t.Fatalf("unmarshal session .claude.json: %v", err)
+	}
+	foundApproved := false
+	for _, s := range sessCfgDoc.CustomAPIKeyResponses.Approved {
+		if s == approvedAPIKeySuffix(apiKey) {
+			foundApproved = true
+			break
+		}
+	}
+	if !foundApproved {
+		t.Fatalf("session .claude.json must approve %q in customApiKeyResponses.approved, got %v", approvedAPIKeySuffix(apiKey), sessCfgDoc.CustomAPIKeyResponses.Approved)
+	}
 	if _, rawAcct, _ := extractOAuthAccount(sessCfgBytes); len(rawAcct) > 0 {
 		t.Fatalf("session .claude.json must not contain oauthAccount for API-key target")
+	}
+	sessSettingsBytes, err := os.ReadFile(filepath.Join(te.prov.sessionDirFor(apiRec.ID), "settings.json"))
+	if err != nil {
+		t.Fatalf("read session settings.json: %v", err)
+	}
+	if missing, serr := settingsMissingSwitchDialogEnvVars(sessSettingsBytes); serr != nil || len(missing) != 0 {
+		t.Fatalf("session settings.json missing switch-dialog env vars: missing=%v err=%v body=%s", missing, serr, string(sessSettingsBytes))
 	}
 	sessCredBytes, err := os.ReadFile(filepath.Join(te.prov.sessionDirFor(apiRec.ID), ".credentials.json"))
 	if err != nil {
@@ -646,16 +674,25 @@ func TestClaudeAPIKeyHelperHotSwapOrderSettleAndCleanup(t *testing.T) {
 		t.Fatalf("AddAPIKey 2: %v", err)
 	}
 
+	// Reset settings.json without env vars to simulate an upgrade where the very first
+	// OAuth -> API-key switch must write BOTH apiKeyHelper AND switch-dialog env vars
+	// into settings.json BEFORE the settle wait and BEFORE .credentials.json is cleared.
+	if err := os.WriteFile(cp.SettingsFile, []byte(`{"theme":"dark","permissions":{"allow":["Bash"]}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("reset settings.json: %v", err)
+	}
+
 	// Track write order and timestamps to verify settings.json is written and settled BEFORE .credentials.json is cleared.
 	te.prov.SetAPIKeyHelperSettle(40 * time.Millisecond)
 	var writeOrder []string
 	var settingsWriteAt, credsWriteAt time.Time
+	var settingsDataBeforeCreds []byte
 	te.prov.SetWriteFileAtomic(func(path string, data []byte, perm os.FileMode) error {
 		writeOrder = append(writeOrder, filepath.Base(path))
 		now := time.Now()
 		switch path {
 		case cp.SettingsFile:
 			settingsWriteAt = now
+			settingsDataBeforeCreds = append([]byte(nil), data...)
 		case cp.CredentialsFile:
 			credsWriteAt = now
 		}
@@ -668,6 +705,9 @@ func TestClaudeAPIKeyHelperHotSwapOrderSettleAndCleanup(t *testing.T) {
 	wantOrder := []string{".subhop-api-key", "subhop-api-key-helper.sh", "settings.json", ".credentials.json", ".claude.json"}
 	if strings.Join(writeOrder, ",") != strings.Join(wantOrder, ",") {
 		t.Fatalf("OAuth -> API key write order = %v, want %v", writeOrder, wantOrder)
+	}
+	if missing, serr := settingsMissingSwitchDialogEnvVars(settingsDataBeforeCreds); serr != nil || len(missing) != 0 {
+		t.Fatalf("expected settings.json written before .credentials.json to include all switch-dialog env vars, missing=%v err=%v body=%s", missing, serr, string(settingsDataBeforeCreds))
 	}
 	if credsWriteAt.Sub(settingsWriteAt) < 35*time.Millisecond {
 		t.Fatalf("expected settle delay between settings.json write and .credentials.json clear, got %v", credsWriteAt.Sub(settingsWriteAt))
@@ -913,6 +953,8 @@ func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
 		t.Fatalf("AddAPIKey: %v", err)
 	}
 
+	// Case 1: With default claude_auto_approve_moves=true, CaptureLive/AddAPIKey proactively
+	// created settings.json with env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1".
 	// Fault-inject failure when writing ~/.claude.json (after settings.json, script, and key file were written).
 	te.prov.SetWriteFileAtomic(func(path string, data []byte, perm os.FileMode) error {
 		if path == cp.GlobalConfig {
@@ -924,9 +966,17 @@ func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
 		t.Fatalf("expected Switch to fail on injected global config write error")
 	}
 
-	// Rollback must remove newly created settings.json, script, and key file, and restore OAuth.
-	if _, err := os.Stat(cp.SettingsFile); !os.IsNotExist(err) {
-		t.Fatalf("expected newly created settings.json removed on rollback, stat err=%v", err)
+	// Rollback must strip apiKeyHelper while preserving pre-existing settings.json keys,
+	// remove script and key file, and restore OAuth.
+	settingsAfter, err := os.ReadFile(cp.SettingsFile)
+	if err != nil {
+		t.Fatalf("expected pre-existing settings.json preserved on rollback, err=%v", err)
+	}
+	if _, hasHelper, _ := extractSettingsAPIKeyHelper(settingsAfter); hasHelper {
+		t.Fatalf("expected apiKeyHelper stripped on rollback, got %s", string(settingsAfter))
+	}
+	if missing, derr := settingsMissingSwitchDialogEnvVars(settingsAfter); derr != nil || len(missing) != 0 {
+		t.Fatalf("expected switch-dialog env vars preserved on rollback, missing=%v err=%v body=%s", missing, derr, string(settingsAfter))
 	}
 	if _, err := os.Stat(cp.APIKeyHelperScript); !os.IsNotExist(err) {
 		t.Fatalf("expected helper script removed on rollback, stat err=%v", err)
@@ -938,5 +988,24 @@ func TestClaudeAPIKeyHelperRollbackOnFailure(t *testing.T) {
 	oauthAfter, _, _ := extractClaudeAiOAuth(credAfter)
 	if oauthAfter.AccessToken != "sk-ant-oat01-rbh-access-1234567890" {
 		t.Fatalf("rollback failed to restore claudeAiOauth: %+v", oauthAfter)
+	}
+
+	// Case 2: When settings.json did not exist prior to Switch (e.g. claude_auto_approve_moves=false),
+	// rollback must remove the newly created settings.json completely.
+	if err := os.Remove(cp.SettingsFile); err != nil {
+		t.Fatalf("remove settings.json: %v", err)
+	}
+	te.prov.settings.ClaudeAutoApproveMoves = false
+	if _, err := te.prov.Switch(ctx, apiRec.ID, provider.SwitchOptions{}); err == nil {
+		t.Fatalf("expected Switch to fail on injected global config write error (absent settings.json)")
+	}
+	if _, err := os.Stat(cp.SettingsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created settings.json removed on rollback, stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperScript); !os.IsNotExist(err) {
+		t.Fatalf("expected helper script removed on rollback (case 2), stat err=%v", err)
+	}
+	if _, err := os.Stat(cp.APIKeyHelperKeyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected helper key file removed on rollback (case 2), stat err=%v", err)
 	}
 }

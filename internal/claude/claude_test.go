@@ -1155,8 +1155,18 @@ exit 0
 		t.Fatalf("expected isolated regular copy of settings.json in session dir, err=%v", sErr)
 	}
 	sessSettingsBytes, _ := os.ReadFile(filepath.Join(sessDir, "settings.json"))
-	if !strings.Contains(string(sessSettingsBytes), `"theme":"dark"`) {
+	var sessSettingsDoc map[string]any
+	if err := json.Unmarshal(sessSettingsBytes, &sessSettingsDoc); err != nil {
+		t.Fatalf("unmarshal session settings.json: %v (%s)", err, string(sessSettingsBytes))
+	}
+	if sessSettingsDoc["theme"] != "dark" {
 		t.Fatalf("expected host settings.json content copied into session dir, got %s", string(sessSettingsBytes))
+	}
+	sessEnv, _ := sessSettingsDoc["env"].(map[string]any)
+	for _, k := range claudeSwitchDialogEnvVars {
+		if sessEnv[k] != "1" {
+			t.Fatalf("expected mirrored/synced %s=1 in session dir, got %s", k, string(sessSettingsBytes))
+		}
 	}
 	sessCfg := te.readJSONMap(t, filepath.Join(sessDir, ".claude.json"))
 	if _, ok := sessCfg["mcpServers"]; !ok {
