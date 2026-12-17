@@ -201,7 +201,7 @@ func ClassifyClaudePane(pane Pane, capture string) PaneAnalysis {
 		menuStillBlocking := !containsAnyFold(below, "esc to interrupt") &&
 			!hasActiveWorkSpinner(below) &&
 			!hasClaudeInputBoxBelow(below) &&
-			!(len(below) > 0 && isClaudeShellPromptLine(below[len(below)-1]))
+			(len(below) == 0 || !isClaudeShellPromptLine(below[len(below)-1]))
 
 		ctxStart := menuIdx - 6
 		if ctxStart < 0 {

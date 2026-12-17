@@ -225,6 +225,9 @@ func TestCmdReloadClaudeLimitMenuWake(t *testing.T) {
 		stage: make(map[string]int),
 	}
 	attachFakeMux(h, fm)
+	h.app.ReloadDefaults.InspectArgv = func(_ context.Context, _ string, _ mux.Pane) ([]string, error) {
+		return []string{"claude"}, nil
+	}
 
 	// 1. Dry-run reports 1 would_reload in session "demo" without sending any input.
 	code, out, errOut := h.run("reload", "--provider", "claude", "--session", "demo", "--dry-run", "--json")

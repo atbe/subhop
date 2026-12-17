@@ -1247,6 +1247,9 @@ func TestAutoTickClaudeLimitMenuWakeAndNoReload(t *testing.T) {
 			stage: make(map[string]int),
 		}
 		attachFakeMux(h, fm)
+		h.app.ReloadDefaults.InspectArgv = func(_ context.Context, _ string, _ mux.Pane) ([]string, error) {
+			return []string{"claude"}, nil
+		}
 
 		// Tick 1: switch claude-1 (0%) -> claude-2 (90%) with reload enabled (default).
 		// Wakes block:claude-stuck with a single Escape, leaves idle/busy untouched,
@@ -1352,6 +1355,9 @@ func TestAutoTickClaudeLimitMenuWakeAndNoReload(t *testing.T) {
 			stage: make(map[string]int),
 		}
 		attachFakeMux(h, fm)
+		h.app.ReloadDefaults.InspectArgv = func(_ context.Context, _ string, _ mux.Pane) ([]string, error) {
+			return []string{"claude"}, nil
+		}
 
 		code, out, errOut := h.run("--json", "auto", "tick", "--provider", "claude", "--no-reload")
 		if code != 0 {
