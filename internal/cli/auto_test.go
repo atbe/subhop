@@ -1211,3 +1211,167 @@ func TestAutoTickHealsStaleTokenClobberDuringCooldownAndBeforeRelaunch(t *testin
 		t.Fatalf("expected failed BeforeRelaunch after /exit to queue RecoverExited for block:stalled-3, pending=%+v", st7.Providers["agy"].PendingReloads)
 	}
 }
+
+func TestAutoTickClaudeLimitMenuWakeAndNoReload(t *testing.T) {
+	t.Run("switch_with_reload_wakes_stuck_pane_only_and_catches_up_once", func(t *testing.T) {
+		h := newHarness(t)
+		seedAutoAccounts(t, h)
+		h.app.Paths.UsageCache = ""
+		h.app.Cache = nil
+
+		p0 := 0.0
+		p90 := 90.0
+		h.claude.quotas["claude-1"] = provider.QuotaSnapshot{
+			Provider: "claude", AccountID: "claude-1",
+			Buckets:       []provider.Bucket{{ID: "5h", Group: "5h", Window: "5h", RemainingPct: 0}},
+			BindingRemPct: &p0, LimitingGroup: "5h",
+		}
+		h.claude.quotas["claude-2"] = provider.QuotaSnapshot{
+			Provider: "claude", AccountID: "claude-2",
+			Buckets:       []provider.Bucket{{ID: "5h", Group: "5h", Window: "5h", RemainingPct: 90}},
+			BindingRemPct: &p90, LimitingGroup: "5h",
+		}
+
+		fm := &cliFakeMux{
+			name: "rex",
+			panes: []mux.Pane{
+				{ID: "block:claude-stuck", Session: "s1", Label: "claude-stuck"},
+				{ID: "block:claude-idle", Session: "s1", Label: "claude-idle"},
+				{ID: "block:claude-busy", Session: "s1", Label: "claude-busy"},
+			},
+			screens: map[string]string{
+				"block:claude-stuck": testClaudeLimit,
+				"block:claude-idle":  testClaudeIdle,
+				"block:claude-busy":  testClaudeBusy,
+			},
+			stage: make(map[string]int),
+		}
+		attachFakeMux(h, fm)
+
+		// Tick 1: switch claude-1 (0%) -> claude-2 (90%) with reload enabled (default).
+		// Wakes block:claude-stuck with a single Escape, leaves idle/busy untouched,
+		// and does not defer busy Claude panes into PendingReloads.
+		code, out, errOut := h.run("--json", "auto", "tick", "--provider", "claude")
+		if code != 0 {
+			t.Fatalf("tick 1 failed: code=%d out=%s err=%s", code, out, errOut)
+		}
+		var rep1 autoTickReport
+		if err := json.Unmarshal([]byte(out), &rep1); err != nil {
+			t.Fatalf("decode tick 1: %v\n%s", err, out)
+		}
+		if !rep1.OK || rep1.SwitchedCount != 1 || h.claude.live.MatchedID != "claude-2" {
+			t.Fatalf("expected switch to claude-2, got rep=%+v live=%+v", rep1, h.claude.live)
+		}
+		if rep1.Providers[0].Reload == nil || rep1.Providers[0].Reload.Report == nil || rep1.Providers[0].Reload.Report.Summary.Reloaded != 1 {
+			t.Fatalf("expected 1 woken claude pane after switch, got %+v", rep1.Providers[0].Reload)
+		}
+		if rep1.Providers[0].PendingReloads != 0 {
+			t.Fatalf("claude busy panes must not be deferred to PendingReloads, got %d", rep1.Providers[0].PendingReloads)
+		}
+		fm.mu.Lock()
+		sent1 := append([]string(nil), fm.sent...)
+		fm.sent = nil
+		// Simulate stuck pane waking to idle and another pane later hitting the usage-limit modal.
+		fm.screens["block:claude-stuck"] = testClaudeIdle
+		fm.screens["block:claude-idle"] = testClaudeLimit
+		fm.mu.Unlock()
+		if len(sent1) != 1 || sent1[0] != "block:claude-stuck:KEY:escape" {
+			t.Fatalf("expected only Escape to block:claude-stuck, got %v", sent1)
+		}
+
+		// Tick 2: claude-2 is healthy; catch-up wakes block:claude-idle once.
+		h.now = h.now.Add(1 * time.Minute)
+		code, out, errOut = h.run("--json", "auto", "tick", "--provider", "claude")
+		if code != 0 {
+			t.Fatalf("tick 2 failed: code=%d out=%s err=%s", code, out, errOut)
+		}
+		var rep2 autoTickReport
+		if err := json.Unmarshal([]byte(out), &rep2); err != nil {
+			t.Fatalf("decode tick 2: %v\n%s", err, out)
+		}
+		if rep2.SwitchedCount != 0 || rep2.CatchUpReloaded != 1 || rep2.Providers[0].CatchUpReloaded != 1 {
+			t.Fatalf("expected 1 healthy-tick claude wake catch-up, got %+v", rep2)
+		}
+		fm.mu.Lock()
+		sent2 := append([]string(nil), fm.sent...)
+		fm.sent = nil
+		fm.mu.Unlock()
+		if len(sent2) != 1 || sent2[0] != "block:claude-idle:KEY:escape" {
+			t.Fatalf("expected only Escape to block:claude-idle on catch-up, got %v", sent2)
+		}
+
+		// Tick 3: even if block:claude-idle still shows the limit menu on the same active account,
+		// anti-loop guard prevents spamming Escape repeatedly on every tick.
+		h.now = h.now.Add(1 * time.Minute)
+		code, out, errOut = h.run("--json", "auto", "tick", "--provider", "claude")
+		if code != 0 {
+			t.Fatalf("tick 3 failed: code=%d out=%s err=%s", code, out, errOut)
+		}
+		var rep3 autoTickReport
+		if err := json.Unmarshal([]byte(out), &rep3); err != nil {
+			t.Fatalf("decode tick 3: %v\n%s", err, out)
+		}
+		if rep3.CatchUpReloaded != 0 {
+			t.Fatalf("expected anti-loop guard to skip repeat wake on same account, got %+v", rep3)
+		}
+		fm.mu.Lock()
+		sent3 := append([]string(nil), fm.sent...)
+		fm.mu.Unlock()
+		if len(sent3) != 0 {
+			t.Fatalf("expected zero keys sent on guarded repeat tick, got %v", sent3)
+		}
+	})
+
+	t.Run("switch_with_no_reload_skips_wake", func(t *testing.T) {
+		h := newHarness(t)
+		seedAutoAccounts(t, h)
+		h.app.Paths.UsageCache = ""
+		h.app.Cache = nil
+
+		p0 := 0.0
+		p90 := 90.0
+		h.claude.quotas["claude-1"] = provider.QuotaSnapshot{
+			Provider: "claude", AccountID: "claude-1",
+			Buckets:       []provider.Bucket{{ID: "5h", Group: "5h", Window: "5h", RemainingPct: 0}},
+			BindingRemPct: &p0, LimitingGroup: "5h",
+		}
+		h.claude.quotas["claude-2"] = provider.QuotaSnapshot{
+			Provider: "claude", AccountID: "claude-2",
+			Buckets:       []provider.Bucket{{ID: "5h", Group: "5h", Window: "5h", RemainingPct: 90}},
+			BindingRemPct: &p90, LimitingGroup: "5h",
+		}
+
+		fm := &cliFakeMux{
+			name: "rex",
+			panes: []mux.Pane{
+				{ID: "block:claude-stuck", Session: "s1", Label: "claude-stuck"},
+			},
+			screens: map[string]string{
+				"block:claude-stuck": testClaudeLimit,
+			},
+			stage: make(map[string]int),
+		}
+		attachFakeMux(h, fm)
+
+		code, out, errOut := h.run("--json", "auto", "tick", "--provider", "claude", "--no-reload")
+		if code != 0 {
+			t.Fatalf("tick --no-reload failed: code=%d out=%s err=%s", code, out, errOut)
+		}
+		var rep autoTickReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("decode tick --no-reload: %v\n%s", err, out)
+		}
+		if !rep.OK || rep.SwitchedCount != 1 || h.claude.live.MatchedID != "claude-2" {
+			t.Fatalf("expected switch to claude-2, got rep=%+v live=%+v", rep, h.claude.live)
+		}
+		if rep.Providers[0].Reload != nil {
+			t.Fatalf("expected nil Reload when --no-reload is set, got %+v", rep.Providers[0].Reload)
+		}
+		fm.mu.Lock()
+		sent := append([]string(nil), fm.sent...)
+		fm.mu.Unlock()
+		if len(sent) != 0 {
+			t.Fatalf("--no-reload must not send any keys, got %v", sent)
+		}
+	})
+}
