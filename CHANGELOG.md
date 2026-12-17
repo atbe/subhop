@@ -4,7 +4,12 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
-- Write and clear the Antigravity (`agy`) v1.5.32+ unified session marker (`~/.gemini/antigravity-unified-session`) alongside the v1.5.31 marker, so switching to a GCP Pay-As-You-Go account no longer drops every reloaded `agy` pane into a browser login, and switching back no longer leaves a stale marker behind.
+## v0.10.3
+
+- Write, journal, detect, and clear the Antigravity (`agy`) v1.5.32+ unified session marker (`~/.gemini/antigravity-unified-session`) alongside the v1.5.31 marker (`antigravity-oauth-token-unified-session`) (#21):
+  - Switching to a GCP Pay-As-You-Go account now writes both markers so reloaded `agy` v1.5.32+ panes stay signed in (preserving model selection in `settings.json`) instead of opening a fresh browser login, and switching back to legacy accounts clears both markers cleanly.
+  - Re-selecting an active PayGo account repairs live state left by older `subhop` builds missing the v1.5.32 marker instead of returning an idempotent no-op, and `subhop doctor` warns (`agy.unified_session_markers`) when only the legacy v1.5.31 marker is present.
+  - Guarded `SUBHOP_AGY_TOKEN_FILE` overrides so flat paths keep `antigravity-unified-session` inside the token directory rather than escaping to its parent directory.
 
 ## v0.10.2
 
