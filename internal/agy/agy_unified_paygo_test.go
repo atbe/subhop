@@ -24,7 +24,7 @@ func TestUnifiedSignInCaptureAndBidirectionalSwitch(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed settings.json with unrelated user key that must survive switches.
-	origSettings := `{"trustedWorkspaces":["/repo/keep"]}`
+	origSettings := `{"model":"Gemini 4 Neon (High)","trustedWorkspaces":["/repo/keep"]}`
 	if err := os.WriteFile(p.agyPaths.SettingsFile, []byte(origSettings), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestUnifiedSignInCaptureAndBidirectionalSwitch(t *testing.T) {
 		t.Fatalf("expected unified token and both session markers to be removed after switch to legacy")
 	}
 	settingsAfterLegacy, _ := os.ReadFile(p.agyPaths.SettingsFile)
-	if strings.Contains(string(settingsAfterLegacy), `"gcp"`) || !strings.Contains(string(settingsAfterLegacy), "/repo/keep") {
+	if strings.Contains(string(settingsAfterLegacy), `"gcp"`) || !strings.Contains(string(settingsAfterLegacy), "/repo/keep") || !strings.Contains(string(settingsAfterLegacy), "Gemini 4 Neon (High)") {
 		t.Fatalf("unexpected settings.json after legacy switch: %s", settingsAfterLegacy)
 	}
 
@@ -114,7 +114,7 @@ func TestUnifiedSignInCaptureAndBidirectionalSwitch(t *testing.T) {
 		t.Fatalf("expected unified token and both session markers to exist after switch to unified")
 	}
 	settingsAfterUnified, _ := os.ReadFile(p.agyPaths.SettingsFile)
-	if !strings.Contains(string(settingsAfterUnified), "gcp-paygo-proj") || !strings.Contains(string(settingsAfterUnified), "/repo/keep") {
+	if !strings.Contains(string(settingsAfterUnified), "gcp-paygo-proj") || !strings.Contains(string(settingsAfterUnified), "/repo/keep") || !strings.Contains(string(settingsAfterUnified), "Gemini 4 Neon (High)") {
 		t.Fatalf("unexpected settings.json after unified switch: %s", settingsAfterUnified)
 	}
 
