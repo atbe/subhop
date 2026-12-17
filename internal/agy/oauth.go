@@ -491,14 +491,9 @@ func readIsolatedCapturedToken(paths AgyPaths) (TokenFile, error) {
 		isUnified bool
 		err       error
 	)
-	unifiedMarked := false
-	if paths.UnifiedSessionFile != "" {
-		if cerr := store.CheckRegularOrAbsent(paths.UnifiedSessionFile); cerr != nil {
-			return TokenFile{}, cerr
-		}
-		if _, serr := os.Lstat(paths.UnifiedSessionFile); serr == nil {
-			unifiedMarked = true
-		}
+	unifiedMarked, merr := paths.UnifiedSessionActive()
+	if merr != nil {
+		return TokenFile{}, merr
 	}
 	if unifiedMarked && paths.UnifiedCLITokenFile != "" {
 		uRaw, uErr := store.ReadFileNoFollow(paths.UnifiedCLITokenFile, 1<<20)

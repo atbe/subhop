@@ -193,11 +193,17 @@ func pathExistsNoFollow(path string) bool {
 func (p *Provider) liveSurfaceMatchesUnified(wantUnified bool) bool {
 	hasLegacy := pathExistsNoFollow(p.agyPaths.CLITokenFile)
 	hasUnified := pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile)
-	hasSession := pathExistsNoFollow(p.agyPaths.UnifiedSessionFile)
-	if wantUnified {
-		return hasSession && hasUnified && !hasLegacy
+	markers := p.agyPaths.UnifiedSessionFiles()
+	present := 0
+	for _, m := range markers {
+		if pathExistsNoFollow(m) {
+			present++
+		}
 	}
-	return !hasSession && !hasUnified
+	if wantUnified {
+		return len(markers) > 0 && present == len(markers) && hasUnified && !hasLegacy
+	}
+	return present == 0 && !hasUnified
 }
 
 func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string, drift bool, found bool, err error) {
@@ -213,14 +219,9 @@ func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string
 		}
 	}
 
-	unifiedActive := false
-	if p.agyPaths.UnifiedSessionFile != "" {
-		if err := store.CheckRegularOrAbsent(p.agyPaths.UnifiedSessionFile); err != nil {
-			return TokenFile{}, "", false, false, err
-		}
-		if _, serr := os.Lstat(p.agyPaths.UnifiedSessionFile); serr == nil {
-			unifiedActive = true
-		}
+	unifiedActive, err := p.agyPaths.UnifiedSessionActive()
+	if err != nil {
+		return TokenFile{}, "", false, false, err
 	}
 
 	if unifiedActive {
@@ -577,10 +578,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	preflightPaths := []string{
 		p.agyPaths.CLITokenFile,
 		p.agyPaths.UnifiedCLITokenFile,
-		p.agyPaths.UnifiedSessionFile,
 		p.agyPaths.InstallIDFile,
 		p.agyPaths.SettingsFile,
 	}
+	preflightPaths = append(preflightPaths, p.agyPaths.UnifiedSessionFiles()...)
 	for _, path := range append(preflightPaths, p.agyPaths.ExistingMirrorFiles()...) {
 		if strings.TrimSpace(path) == "" {
 			continue
@@ -708,8 +709,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		if err := recordFileSurface("agy_unified_file", p.agyPaths.UnifiedCLITokenFile, true, fullBytes); err != nil {
 			return provider.SwitchResult{}, err
 		}
-		if err := recordFileSurface("agy_unified_session", p.agyPaths.UnifiedSessionFile, true, []byte{}); err != nil {
-			return provider.SwitchResult{}, err
+		for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+			if err := recordFileSurface("agy_unified_session", marker, true, []byte{}); err != nil {
+				return provider.SwitchResult{}, err
+			}
 		}
 		if err := recordFileSurface("agy_file", p.agyPaths.CLITokenFile, false, nil); err != nil {
 			return provider.SwitchResult{}, err
@@ -723,8 +726,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 				return provider.SwitchResult{}, err
 			}
 		}
-		if p.agyPaths.UnifiedSessionFile != "" {
-			if err := recordFileSurface("agy_unified_session", p.agyPaths.UnifiedSessionFile, false, nil); err != nil {
+		for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+			if err := recordFileSurface("agy_unified_session", marker, false, nil); err != nil {
 				return provider.SwitchResult{}, err
 			}
 		}
@@ -823,8 +826,10 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		if err := store.WriteFileAtomic(p.agyPaths.UnifiedCLITokenFile, fullBytes, 0o600); err != nil {
 			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy unified token file: %w", err))
 		}
-		if err := store.WriteFileAtomic(p.agyPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
-			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy unified session marker: %w", err))
+		for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+			if err := store.WriteFileAtomic(marker, []byte{}, 0o600); err != nil {
+				return provider.SwitchResult{}, rollback(fmt.Errorf("write agy unified session marker: %w", err))
+			}
 		}
 		if err := os.Remove(p.agyPaths.CLITokenFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return provider.SwitchResult{}, rollback(fmt.Errorf("remove legacy agy token file: %w", err))
@@ -833,8 +838,8 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		if err := store.WriteFileAtomic(p.agyPaths.CLITokenFile, fullBytes, 0o600); err != nil {
 			return provider.SwitchResult{}, rollback(fmt.Errorf("write agy token file: %w", err))
 		}
-		if p.agyPaths.UnifiedSessionFile != "" {
-			if err := os.Remove(p.agyPaths.UnifiedSessionFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+			if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return provider.SwitchResult{}, rollback(fmt.Errorf("remove agy unified session marker: %w", err))
 			}
 		}
@@ -953,7 +958,12 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 		case "agy_unified_file":
 			return p.agyPaths.UnifiedCLITokenFile != "" && clean == filepath.Clean(p.agyPaths.UnifiedCLITokenFile)
 		case "agy_unified_session":
-			return p.agyPaths.UnifiedSessionFile != "" && clean == filepath.Clean(p.agyPaths.UnifiedSessionFile)
+			for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+				if clean == filepath.Clean(marker) {
+					return true
+				}
+			}
+			return false
 		case "agy_mirror":
 			return (p.agyPaths.IDETokenFile != "" && clean == filepath.Clean(p.agyPaths.IDETokenFile)) ||
 				(p.agyPaths.JetskiTokenFile != "" && clean == filepath.Clean(p.agyPaths.JetskiTokenFile))
@@ -1542,8 +1552,8 @@ func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
 	if p.agyPaths.UnifiedCLITokenFile != "" {
 		targets = append(targets, provider.DoctorPermissionTarget{Path: p.agyPaths.UnifiedCLITokenFile, Mode: 0o600})
 	}
-	if p.agyPaths.UnifiedSessionFile != "" {
-		targets = append(targets, provider.DoctorPermissionTarget{Path: p.agyPaths.UnifiedSessionFile, Mode: 0o600})
+	for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+		targets = append(targets, provider.DoctorPermissionTarget{Path: marker, Mode: 0o600})
 	}
 	return targets
 }
@@ -1622,17 +1632,17 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 	tokenPath := p.agyPaths.CLITokenFile
 	tokenLabel := "antigravity-oauth-token"
 	unifiedSessionFail := false
-	if p.agyPaths.UnifiedSessionFile != "" {
-		if sinfo, serr := os.Lstat(p.agyPaths.UnifiedSessionFile); serr == nil {
+	for _, marker := range p.agyPaths.UnifiedSessionFiles() {
+		if sinfo, serr := os.Lstat(marker); serr == nil {
 			if sinfo.Mode()&os.ModeSymlink != 0 {
 				checks = append(checks, provider.DoctorCheck{
 					Name:        "agy.token_file",
 					Status:      "fail",
-					Detail:      "antigravity-oauth-token-unified-session is a symlink",
+					Detail:      filepath.Base(marker) + " is a symlink",
 					Remediation: "replace symlink with a regular 0600 file or re-switch with `subhop use --provider agy <account>`",
 				})
 				unifiedSessionFail = true
-			} else {
+			} else if !unifiedSessionFail {
 				tokenPath = p.agyPaths.UnifiedCLITokenFile
 				tokenLabel = "antigravity-oauth-token-unified"
 			}
@@ -1665,7 +1675,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 		} else if errors.Is(err, os.ErrNotExist) {
 			detail := tokenLabel + " not present"
 			if tokenPath == p.agyPaths.UnifiedCLITokenFile {
-				detail = "orphaned antigravity-oauth-token-unified-session marker without antigravity-oauth-token-unified"
+				detail = "orphaned unified session marker without antigravity-oauth-token-unified"
 			}
 			checks = append(checks, provider.DoctorCheck{
 				Name:        "agy.token_file",
@@ -1680,6 +1690,18 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Detail: err.Error(),
 			})
 		}
+		if tokenPath == p.agyPaths.UnifiedCLITokenFile && p.agyPaths.UnifiedSessionMarker != "" {
+			if _, uerr := os.Lstat(tokenPath); uerr == nil {
+				if _, merr := os.Lstat(p.agyPaths.UnifiedSessionMarker); errors.Is(merr, os.ErrNotExist) {
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.unified_session_markers",
+						Status:      "warn",
+						Detail:      "missing antigravity-unified-session marker (agy v1.5.32+ requires it to detect unified login)",
+						Remediation: "re-switch with `subhop use --provider agy <account>` to write both unified session markers",
+					})
+				}
+			}
+		}
 		if tokenPath == p.agyPaths.CLITokenFile && p.agyPaths.UnifiedCLITokenFile != "" {
 			if uinfo, uerr := os.Lstat(p.agyPaths.UnifiedCLITokenFile); uerr == nil {
 				if uinfo.Mode()&os.ModeSymlink != 0 {
@@ -1693,7 +1715,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 					checks = append(checks, provider.DoctorCheck{
 						Name:        "agy.unified_token_file",
 						Status:      "warn",
-						Detail:      "orphaned antigravity-oauth-token-unified present without antigravity-oauth-token-unified-session marker",
+						Detail:      "orphaned antigravity-oauth-token-unified present without unified session marker",
 						Remediation: "re-switch with `subhop use --provider agy <account>` to clean up stale token surfaces",
 					})
 				}
