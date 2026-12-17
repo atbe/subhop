@@ -201,7 +201,7 @@ func (p *Provider) liveSurfaceMatchesUnified(wantUnified bool) bool {
 		}
 	}
 	if wantUnified {
-		return present == len(markers) && hasUnified && !hasLegacy
+		return len(markers) > 0 && present == len(markers) && hasUnified && !hasLegacy
 	}
 	return present == 0 && !hasUnified
 }
@@ -1690,6 +1690,18 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Detail: err.Error(),
 			})
 		}
+		if tokenPath == p.agyPaths.UnifiedCLITokenFile && p.agyPaths.UnifiedSessionMarker != "" {
+			if _, uerr := os.Lstat(tokenPath); uerr == nil {
+				if _, merr := os.Lstat(p.agyPaths.UnifiedSessionMarker); errors.Is(merr, os.ErrNotExist) {
+					checks = append(checks, provider.DoctorCheck{
+						Name:        "agy.unified_session_markers",
+						Status:      "warn",
+						Detail:      "missing antigravity-unified-session marker (agy v1.5.32+ requires it to detect unified login)",
+						Remediation: "re-switch with `subhop use --provider agy <account>` to write both unified session markers",
+					})
+				}
+			}
+		}
 		if tokenPath == p.agyPaths.CLITokenFile && p.agyPaths.UnifiedCLITokenFile != "" {
 			if uinfo, uerr := os.Lstat(p.agyPaths.UnifiedCLITokenFile); uerr == nil {
 				if uinfo.Mode()&os.ModeSymlink != 0 {
@@ -1703,7 +1715,7 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 					checks = append(checks, provider.DoctorCheck{
 						Name:        "agy.unified_token_file",
 						Status:      "warn",
-						Detail:      "orphaned antigravity-oauth-token-unified present without antigravity-oauth-token-unified-session marker",
+						Detail:      "orphaned antigravity-oauth-token-unified present without unified session marker",
 						Remediation: "re-switch with `subhop use --provider agy <account>` to clean up stale token surfaces",
 					})
 				}

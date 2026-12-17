@@ -37,9 +37,15 @@ func ResolveAgyPaths(home, dataDir string) AgyPaths {
 	home = filepath.Clean(home)
 	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
 	tokenFile := filepath.Join(cliDir, "antigravity-oauth-token")
+	unifiedMarker := filepath.Join(home, ".gemini", "antigravity-unified-session")
 	if override := strings.TrimSpace(os.Getenv("SUBHOP_AGY_TOKEN_FILE")); override != "" {
 		tokenFile = filepath.Clean(override)
 		cliDir = filepath.Dir(tokenFile)
+		if filepath.Base(cliDir) == "antigravity-cli" && filepath.Dir(cliDir) != cliDir {
+			unifiedMarker = filepath.Join(filepath.Dir(cliDir), "antigravity-unified-session")
+		} else {
+			unifiedMarker = filepath.Join(cliDir, "antigravity-unified-session")
+		}
 	}
 	return AgyPaths{
 		Home:                 home,
@@ -47,7 +53,7 @@ func ResolveAgyPaths(home, dataDir string) AgyPaths {
 		CLITokenFile:         tokenFile,
 		UnifiedCLITokenFile:  tokenFile + "-unified",
 		UnifiedSessionFile:   tokenFile + "-unified-session",
-		UnifiedSessionMarker: filepath.Join(filepath.Dir(cliDir), "antigravity-unified-session"),
+		UnifiedSessionMarker: unifiedMarker,
 		SettingsFile:         filepath.Join(cliDir, "settings.json"),
 		InstallIDFile:        filepath.Join(cliDir, "installation_id"),
 		IDETokenFile:         filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
@@ -96,7 +102,19 @@ func (p AgyPaths) ActiveBypassMarkers() []string {
 func (p AgyPaths) UnifiedSessionFiles() []string {
 	var out []string
 	for _, f := range []string{p.UnifiedSessionFile, p.UnifiedSessionMarker} {
-		if strings.TrimSpace(f) != "" {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		clean := filepath.Clean(f)
+		dup := false
+		for _, prev := range out {
+			if filepath.Clean(prev) == clean {
+				dup = true
+				break
+			}
+		}
+		if !dup {
 			out = append(out, f)
 		}
 	}

@@ -198,7 +198,7 @@ func TestUnifiedSwitchRollbackAndRollForward(t *testing.T) {
 	if _, err := p.Switch(ctx, recBadPayGo.ID, provider.SwitchOptions{}); err == nil {
 		t.Fatalf("expected Switch to fail on missing gcp project_id")
 	}
-	if pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) || pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) {
+	if pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) || pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) || pathExistsNoFollow(p.agyPaths.UnifiedSessionMarker) {
 		t.Fatalf("rollback failed to remove newly created unified files")
 	}
 	restoredRaw, err := os.ReadFile(p.agyPaths.CLITokenFile)
@@ -625,8 +625,8 @@ func TestIsolatedSessionUnifiedProfileSeedAndSyncBack(t *testing.T) {
 	if pathExistsNoFollow(profPaths.CLITokenFile) {
 		t.Fatalf("isolated unified profile should not leave legacy token file")
 	}
-	if !pathExistsNoFollow(profPaths.UnifiedCLITokenFile) || !pathExistsNoFollow(profPaths.UnifiedSessionFile) {
-		t.Fatalf("isolated unified profile missing unified token or session marker")
+	if !pathExistsNoFollow(profPaths.UnifiedCLITokenFile) || !pathExistsNoFollow(profPaths.UnifiedSessionFile) || !pathExistsNoFollow(profPaths.UnifiedSessionMarker) {
+		t.Fatalf("isolated unified profile missing unified token or session markers")
 	}
 
 	// Simulate agy refreshing the unified token inside the isolated profile.
@@ -1159,13 +1159,26 @@ func TestUnifiedSessionMarkerV1532Location(t *testing.T) {
 		t.Fatalf("CaptureLive AuthMethod = %q, want %q", recPayGo.AuthMethod, AuthMethodGCP)
 	}
 
-	// Live state left by older subhop: v1.5.31 marker only. Re-selecting the same account must
-	// repair it instead of returning an idempotent no-op.
+	// Live state left by older subhop: v1.5.31 marker only. Doctor must warn, and
+	// re-selecting the same account must repair it instead of returning an idempotent no-op.
 	if err := os.Remove(p.agyPaths.UnifiedSessionMarker); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(p.agyPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundMissingV1532Warn := false
+	for _, c := range p.Doctor(ctx, reg) {
+		if c.Name == "agy.unified_session_markers" && c.Status == "warn" {
+			foundMissingV1532Warn = true
+		}
+	}
+	if !foundMissingV1532Warn {
+		t.Fatalf("expected Doctor warning when v1.5.32 unified marker is missing")
 	}
 	res, err := p.Switch(ctx, recPayGo.ID, provider.SwitchOptions{})
 	if err != nil {
@@ -1176,5 +1189,40 @@ func TestUnifiedSessionMarkerV1532Location(t *testing.T) {
 	}
 	if !pathExistsNoFollow(p.agyPaths.UnifiedSessionMarker) || !pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) {
 		t.Fatalf("expected both unified session markers after repair switch")
+	}
+	// After repair, Doctor must not warn about unified session markers.
+	reg, _ = p.vault.LoadRegistry()
+	for _, c := range p.Doctor(ctx, reg) {
+		if c.Name == "agy.unified_session_markers" {
+			t.Fatalf("unexpected Doctor warning after marker repair: %+v", c)
+		}
+	}
+}
+
+func TestResolveAgyPathsUnifiedSessionMarkerOverride(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	// Default home layout places v1.5.32 marker under ~/.gemini/.
+	t.Setenv("SUBHOP_AGY_TOKEN_FILE", "")
+	def := ResolveAgyPaths(home, dataDir)
+	if want := filepath.Join(home, ".gemini", "antigravity-unified-session"); def.UnifiedSessionMarker != want {
+		t.Fatalf("default UnifiedSessionMarker = %q, want %q", def.UnifiedSessionMarker, want)
+	}
+
+	// Standard nested override under .../antigravity-cli/ places marker in parent directory.
+	nestedRoot := filepath.Join(t.TempDir(), "custom", ".gemini")
+	t.Setenv("SUBHOP_AGY_TOKEN_FILE", filepath.Join(nestedRoot, "antigravity-cli", "antigravity-oauth-token"))
+	nested := ResolveAgyPaths(home, dataDir)
+	if want := filepath.Join(nestedRoot, "antigravity-unified-session"); nested.UnifiedSessionMarker != want {
+		t.Fatalf("nested UnifiedSessionMarker = %q, want %q", nested.UnifiedSessionMarker, want)
+	}
+
+	// Flat override (e.g. /tmp/tok or <tmpdir>/token) keeps marker inside cliDir instead of escaping to parent/root.
+	flatDir := filepath.Join(t.TempDir(), "isolated")
+	t.Setenv("SUBHOP_AGY_TOKEN_FILE", filepath.Join(flatDir, "tok"))
+	flat := ResolveAgyPaths(home, dataDir)
+	if want := filepath.Join(flatDir, "antigravity-unified-session"); flat.UnifiedSessionMarker != want {
+		t.Fatalf("flat UnifiedSessionMarker = %q, want %q", flat.UnifiedSessionMarker, want)
 	}
 }
