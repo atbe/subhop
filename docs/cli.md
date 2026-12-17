@@ -155,7 +155,7 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Hysteresis**: candidate must have remaining headroom `>= min_pct` (default `5%`) AND `>= active_pct + min_gain_pct` (default `+5%`).
 - **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
 - **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
-- **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
+- **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively without restarting sessions and only sends `Escape` to wake panes blocked on Claude Code's usage-limit menu (`Stop and wait for limit to reset`).
 - **Opt-in last-resort pay-per-token fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved pay-per-token account (Claude/Codex API key or Antigravity GCP Pay-As-You-Go) only when every OAuth account is exhausted. Once active on a pay-per-token account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
 - **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
 
@@ -210,7 +210,7 @@ Before exiting each pane, `subhop reload`:
 3. Dismisses open modals (`Escape`), sends `/exit`, waits for shell return, and extracts the exact conversation UUID using a strict canonical UUID regex (rejecting any non-UUID text to prevent shell injection).
 4. Relaunches with preserved flags and conversation resume in the same pane (preserving cwd and environment), waits for the prompt, dismisses any startup toast, and sends the continuation prompt.
 
-Note: `claude` adopts credential switches natively without restart (`subhop reload --provider claude` exits `0` with an informational note).
+Note: `claude` adopts credential switches natively without restarting sessions; `subhop reload --provider claude` scans `rex`/`tmux` panes and sends a single `Escape` only to Claude panes blocked on the usage-limit menu (`Stop and wait for limit to reset`), leaving normal idle and busy Claude panes untouched.
 
 ```sh
 subhop reload --dry-run                   # preview detected agy panes and preserved flags

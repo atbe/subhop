@@ -18,9 +18,14 @@ func inspectPaneProcessForProvider(ctx context.Context, muxName string, pane Pan
 	if err := ctx.Err(); err != nil {
 		return ProcInfo{}, err
 	}
-	isTargetArgv := IsInteractiveAgyArgv
-	if normalizeMuxProvider(prov) == "codex" {
+	var isTargetArgv func([]string) bool
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		isTargetArgv = IsInteractiveCodexArgv
+	case "claude":
+		isTargetArgv = IsInteractiveClaudeArgv
+	default:
+		isTargetArgv = IsInteractiveAgyArgv
 	}
 
 	// Fast path: if the multiplexer already gave us a foreground PID running the target CLI, read it directly.
@@ -120,11 +125,16 @@ func findTargetAncestor(pid, stopAtPID int, isTargetArgv func([]string) bool) (i
 }
 
 func isManagedSubhopRunProc(pid int, prov string) bool {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		if val, ok := readProcEnvVar(pid, "CODEX_HOME"); ok && strings.Contains(filepath.ToSlash(val), "sessions/codex/") {
 			return true
 		}
-	} else {
+	case "claude":
+		if val, ok := readProcEnvVar(pid, "CLAUDE_CONFIG_DIR"); ok && strings.Contains(filepath.ToSlash(val), "sessions/claude/") {
+			return true
+		}
+	default:
 		if val, ok := readProcEnvVar(pid, "HOME"); ok && strings.Contains(val, "agy-profiles") {
 			if forced, fok := readProcEnvVar(pid, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"); fok && forced == "1" {
 				return true

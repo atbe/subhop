@@ -18,9 +18,14 @@ func inspectPaneProcessForProvider(ctx context.Context, _ string, pane Pane, pro
 	if err := ctx.Err(); err != nil {
 		return ProcInfo{}, err
 	}
-	isTargetArgv := IsInteractiveAgyArgv
-	if normalizeMuxProvider(prov) == "codex" {
+	var isTargetArgv func([]string) bool
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		isTargetArgv = IsInteractiveCodexArgv
+	case "claude":
+		isTargetArgv = IsInteractiveClaudeArgv
+	default:
+		isTargetArgv = IsInteractiveAgyArgv
 	}
 
 	cmd := exec.CommandContext(ctx, "ps", "-ww", "-eo", "pid=,ppid=,tty=,args=")

@@ -67,13 +67,7 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 		prov = "agy"
 	}
 	switch prov {
-	case "claude":
-		return reloadOutcome{
-			Provider: "claude",
-			Skipped:  true,
-			Note:     "claude reloads credentials natively without restarting sessions",
-		}, nil
-	case "agy", "codex":
+	case "agy", "codex", "claude":
 		// Supported below.
 	default:
 		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy, codex, or claude)", prov)
@@ -81,6 +75,13 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 
 	m, err := a.openMux(ctx, req.MuxKind)
 	if err != nil {
+		if prov == "claude" && (req.MuxKind == "" || strings.EqualFold(strings.TrimSpace(req.MuxKind), "auto")) && isNoMuxAvailableError(err) {
+			return reloadOutcome{
+				Provider: "claude",
+				Skipped:  true,
+				Note:     "claude reloads credentials natively without restarting sessions (no terminal multiplexer active)",
+			}, nil
+		}
 		return reloadOutcome{}, err
 	}
 
@@ -126,10 +127,14 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 	if err != nil {
 		return reloadOutcome{}, err
 	}
-	return reloadOutcome{
+	out := reloadOutcome{
 		Provider: prov,
 		Report:   &rep,
-	}, nil
+	}
+	if prov == "claude" {
+		out.Note = "claude reloads credentials natively without restarting sessions; only usage-limit blocked panes are woken with Escape"
+	}
+	return out, nil
 }
 
 // reassertExpectedActiveIfClobbered ensures a stale background agy process refreshing an
@@ -439,14 +444,18 @@ func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	rep := out.Report
 	ok := rep.Summary.Failed == 0
 	if g.JSON {
-		code := writeJSON(a.Stdout, map[string]any{
+		payload := map[string]any{
 			"ok":       ok,
 			"provider": out.Provider,
 			"mux":      rep.Mux,
 			"dry_run":  rep.DryRun,
 			"summary":  rep.Summary,
 			"results":  rep.Results,
-		})
+		}
+		if out.Note != "" {
+			payload["note"] = out.Note
+		}
+		code := writeJSON(a.Stdout, payload)
 		if code != 0 {
 			return code
 		}
@@ -493,6 +502,9 @@ func (a *App) printReloadReport(g GlobalFlags, rep *mux.Report) {
 		rep.Summary.Failed,
 		rep.Summary.TotalPanes,
 	)
+	if provLabel == "claude" {
+		_, _ = fmt.Fprintln(a.Stdout, "Note: claude reloads credentials natively without restarting sessions; only usage-limit blocked panes are woken with Escape.")
+	}
 	for _, r := range rep.Results {
 		if r.State == mux.StateOther && r.Status == mux.StatusSkipped {
 			continue
@@ -522,7 +534,7 @@ func (a *App) printReloadReport(g GlobalFlags, rep *mux.Report) {
 		if r.PromptSent {
 			line += " prompt=sent"
 		}
-		if r.Reason != "" && r.Status != mux.StatusReloaded {
+		if r.Reason != "" && (r.Status != mux.StatusReloaded || provLabel == "claude") {
 			line += " (" + r.Reason + ")"
 		}
 		if r.Error != "" {

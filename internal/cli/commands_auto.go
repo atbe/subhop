@@ -243,7 +243,7 @@ func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickO
 	cf.minGainPct = fs.Float64("min-gain-pct", defaults.MinGainPct, "minimum %% headroom gain over active account required to switch")
 	cf.cooldown = fs.Duration("cooldown", defaults.Cooldown, "minimum time between automatic switches per provider")
 	cf.maxPerHour = fs.Int("max-per-hour", defaults.MaxPerHour, "maximum automatic switches per provider in a rolling 1h window")
-	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex multiplexer panes after switching")
+	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex panes and wake usage-limit blocked claude panes after switching")
 	cf.noReload = fs.Bool("no-reload", false, "skip reloading multiplexer panes after switching")
 	cf.includeAPIKey = fs.Bool("include-api-key", defaults.IncludeAPIKey, "allow pay-per-token API-key fallback when no OAuth account is eligible (auto-returns to OAuth on recovery)")
 	cf.muxKind = fs.String("mux", defaults.MuxKind, "multiplexer backend for reload (auto|rex|tmux)")
@@ -547,7 +547,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			prevRecover := filterRecoverExitedPending(autofailover.PrunePendingReloads(st.Providers[p.Name()].PendingReloads, now, dec.TargetID))
 			var deferredItems []autofailover.PendingReload
 			var reloadReport *mux.Report
-			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
+			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex" || p.Name() == "claude") {
 				prevHints := recoveryHintsFromPending(prevRecover)
 				switchStaleSources := copyStringBoolMap(staleSourceIDs)
 				if dec.ActiveID != "" {
@@ -575,6 +575,9 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 					}
 				} else {
 					out.Reload = &rOut
+					if rOut.Skipped && rOut.Note != "" {
+						out.ReloadNote = rOut.Note
+					}
 					if rOut.Report != nil {
 						reloadReport = rOut.Report
 						reloadedCount = rOut.Report.Summary.Reloaded
@@ -591,7 +594,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 				out.PendingReloads = len(st.Providers[p.Name()].PendingReloads)
 				stateDirty = true
 			}
-		} else if !opts.DryRun && (p.Name() == "agy" || p.Name() == "codex") {
+		} else if !opts.DryRun && (p.Name() == "agy" || p.Name() == "codex" || p.Name() == "claude") {
 			prevPaneReloads := st.Providers[p.Name()].PaneReloads
 			prunedPaneReloads := autofailover.PrunePaneReloads(prevPaneReloads, now, activeID)
 			if !paneReloadsEqual(prevPaneReloads, prunedPaneReloads) {
@@ -790,7 +793,7 @@ func isDeferrableReloadResult(r mux.PaneResult) bool {
 }
 
 func collectDeferredReloadItems(provName string, rep *mux.Report) []autofailover.PendingReload {
-	if rep == nil || len(rep.Results) == 0 {
+	if rep == nil || len(rep.Results) == 0 || provName == "claude" {
 		return nil
 	}
 	var out []autofailover.PendingReload
@@ -1718,8 +1721,13 @@ func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 			_, _ = fmt.Fprintf(a.Stdout, "%s%sAuto-switched %s:%s %s (%s) -> %s (%s)\n",
 				prefix, pal.green, p.Provider, pal.reset, d.ActiveDesc, formatAutoPct(d.ActivePct), d.TargetDesc, formatAutoPct(d.TargetPct))
 			if p.Reload != nil && p.Reload.Report != nil {
-				_, _ = fmt.Fprintf(a.Stdout, "  reloaded %d %s pane(s) (%d skipped, %d failed)\n",
-					p.Reload.Report.Summary.Reloaded, p.Provider, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
+				if p.Provider == "claude" {
+					_, _ = fmt.Fprintf(a.Stdout, "  woke %d usage-limit blocked claude pane(s) (%d skipped, %d failed)\n",
+						p.Reload.Report.Summary.Reloaded, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
+				} else {
+					_, _ = fmt.Fprintf(a.Stdout, "  reloaded %d %s pane(s) (%d skipped, %d failed)\n",
+						p.Reload.Report.Summary.Reloaded, p.Provider, p.Reload.Report.Summary.Skipped, p.Reload.Report.Summary.Failed)
+				}
 				for _, r := range p.Reload.Report.Results {
 					if r.Status == mux.StatusFailed {
 						_, _ = fmt.Fprintf(a.Stderr, "  failed pane %s: %s\n", r.PaneID, ScrubSecrets(r.Error))

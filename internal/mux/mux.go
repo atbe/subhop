@@ -120,7 +120,7 @@ type RecoveryHint struct {
 
 // ReloadOptions controls pane selection, interruption, timeouts, and continuation prompting.
 type ReloadOptions struct {
-	Provider           string // "agy" (default) or "codex"
+	Provider           string // "agy" (default), "codex", or "claude"
 	Session            string
 	PaneIDs            []string
 	ExcludePaneIDs     map[string]bool
@@ -1147,6 +1147,10 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	analysis := classifyPaneForProvider(opts.Provider, pane, initialCap)
 	res.State = analysis.State
 
+	if opts.Provider == "claude" {
+		return wakeClaudePane(ctx, m, pane, analysis, opts, res)
+	}
+
 	if analysis.ScreenState == StateOther {
 		hint, hasHint := opts.RecoveryHints[pane.ID]
 		if (hasHint || opts.ResumeExited) && (!pane.IsSelf || opts.IncludeSelf) {
@@ -1441,6 +1445,87 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	res.Status = StatusReloaded
+	return res
+}
+
+func wakeClaudePane(
+	ctx context.Context,
+	m Multiplexer,
+	pane Pane,
+	analysis PaneAnalysis,
+	opts ReloadOptions,
+	res PaneResult,
+) PaneResult {
+	if analysis.ScreenState == StateOther {
+		res.Status = StatusSkipped
+		res.Reason = analysis.Reason
+		return res
+	}
+	if opts.RecoverOnly {
+		res.Status = StatusSkipped
+		res.Reason = "claude does not recover exited panes (reloads credentials natively)"
+		return res
+	}
+	if analysis.State == StateSelf && !opts.IncludeSelf {
+		res.Status = StatusSkipped
+		res.Reason = "self pane (pass --include-self to include)"
+		return res
+	}
+	if analysis.ScreenState != StateStalled {
+		res.Status = StatusSkipped
+		res.Reason = "claude reloads credentials natively (no usage-limit menu open)"
+		return res
+	}
+
+	inspectPane := pane
+	if inspectPane.ForegroundPID == 0 && inspectPane.PID == 0 {
+		if bpi, ok := m.(BlockProcessInspector); ok {
+			inspectPane.PID, inspectPane.ForegroundPID = bpi.InspectBlockPIDs(ctx, pane.ID)
+		}
+	}
+	var procInfo ProcInfo
+	if opts.InspectArgv != nil {
+		argv, _ := opts.InspectArgv(ctx, m.Name(), inspectPane)
+		if len(argv) > 0 && !IsInteractiveClaudeArgv(argv) {
+			procInfo.ConfirmedNonA = true
+		}
+	} else {
+		procInfo, _ = inspectPaneProcessForProvider(ctx, m.Name(), inspectPane, "claude")
+	}
+	if procInfo.ConfirmedNonA {
+		res.State = StateOther
+		res.Status = StatusSkipped
+		res.Reason = "foreground process is not claude"
+		return res
+	}
+	if procInfo.ManagedByRun {
+		res.Status = StatusSkipped
+		res.Reason = "managed by subhop run claude (isolated session)"
+		return res
+	}
+
+	if opts.DryRun {
+		res.Status = StatusWouldReload
+		res.Reason = "claude usage-limit menu open (would send Escape to dismiss)"
+		return res
+	}
+
+	if opts.BeforeRelaunch != nil {
+		if serr := opts.BeforeRelaunch(ctx); serr != nil {
+			res.Status = StatusFailed
+			res.Error = fmt.Sprintf("wait for active switch before waking claude pane: %v", serr)
+			return res
+		}
+	}
+
+	if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
+		res.Status = StatusFailed
+		res.Error = fmt.Sprintf("dismiss claude usage-limit menu: %v", err)
+		return res
+	}
+
+	res.Status = StatusReloaded
+	res.Reason = "dismissed claude usage-limit menu (sent Escape)"
 	return res
 }
 
@@ -2008,16 +2093,22 @@ func normalizeMuxProvider(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "codex":
 		return "codex"
+	case "claude":
+		return "claude"
 	default:
 		return "agy"
 	}
 }
 
 func classifyPaneForProvider(prov string, pane Pane, capture string) PaneAnalysis {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return ClassifyCodexPane(pane, capture)
+	case "claude":
+		return ClassifyClaudePane(pane, capture)
+	default:
+		return ClassifyPane(pane, capture)
 	}
-	return ClassifyPane(pane, capture)
 }
 
 func extractAllMatchesForProvider(prov, capture string) []convMatch {
