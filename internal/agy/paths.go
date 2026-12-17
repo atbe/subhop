@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/atbe/subhop/internal/store"
 )
 
 // AgyPaths holds resolved filesystem locations for Antigravity CLI and Desktop.
@@ -16,14 +18,17 @@ type AgyPaths struct {
 	CLITokenFile        string
 	UnifiedCLITokenFile string
 	UnifiedSessionFile  string
-	SettingsFile        string
-	InstallIDFile       string
-	IDETokenFile        string
-	JetskiTokenFile     string
-	DefaultProjectFile  string
-	SessionLockFile     string
-	BypassMarkers       []string
-	DesktopDataDir      string
+	// UnifiedSessionMarker is where agy v1.5.32+ looks for the unified session
+	// marker; it ignores UnifiedSessionFile (the v1.5.31 location).
+	UnifiedSessionMarker string
+	SettingsFile         string
+	InstallIDFile        string
+	IDETokenFile         string
+	JetskiTokenFile      string
+	DefaultProjectFile   string
+	SessionLockFile      string
+	BypassMarkers        []string
+	DesktopDataDir       string
 }
 
 // ResolveAgyPaths constructs Antigravity paths rooted at home (with optional
@@ -37,17 +42,18 @@ func ResolveAgyPaths(home, dataDir string) AgyPaths {
 		cliDir = filepath.Dir(tokenFile)
 	}
 	return AgyPaths{
-		Home:                home,
-		CLIDir:              cliDir,
-		CLITokenFile:        tokenFile,
-		UnifiedCLITokenFile: tokenFile + "-unified",
-		UnifiedSessionFile:  tokenFile + "-unified-session",
-		SettingsFile:        filepath.Join(cliDir, "settings.json"),
-		InstallIDFile:       filepath.Join(cliDir, "installation_id"),
-		IDETokenFile:        filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
-		JetskiTokenFile:     filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
-		DefaultProjectFile:  filepath.Join(cliDir, "cache", "default_project_id.txt"),
-		SessionLockFile:     filepath.Join(dataDir, ".agy-session.lock"),
+		Home:                 home,
+		CLIDir:               cliDir,
+		CLITokenFile:         tokenFile,
+		UnifiedCLITokenFile:  tokenFile + "-unified",
+		UnifiedSessionFile:   tokenFile + "-unified-session",
+		UnifiedSessionMarker: filepath.Join(filepath.Dir(cliDir), "antigravity-unified-session"),
+		SettingsFile:         filepath.Join(cliDir, "settings.json"),
+		InstallIDFile:        filepath.Join(cliDir, "installation_id"),
+		IDETokenFile:         filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
+		JetskiTokenFile:      filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+		DefaultProjectFile:   filepath.Join(cliDir, "cache", "default_project_id.txt"),
+		SessionLockFile:      filepath.Join(dataDir, ".agy-session.lock"),
 		BypassMarkers: []string{
 			filepath.Join(home, ".gemini", "cache", "antigravity-keyring-unavailable"),
 			filepath.Join(cliDir, "cache", "antigravity-keyring-unavailable"),
@@ -83,6 +89,33 @@ func (p AgyPaths) ActiveBypassMarkers() []string {
 		}
 	}
 	return found
+}
+
+// UnifiedSessionFiles returns every configured unified session marker path.
+// subhop writes and removes all of them so each agy version sees the same mode.
+func (p AgyPaths) UnifiedSessionFiles() []string {
+	var out []string
+	for _, f := range []string{p.UnifiedSessionFile, p.UnifiedSessionMarker} {
+		if strings.TrimSpace(f) != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// UnifiedSessionActive reports whether any unified session marker exists,
+// refusing symlinked markers.
+func (p AgyPaths) UnifiedSessionActive() (bool, error) {
+	active := false
+	for _, f := range p.UnifiedSessionFiles() {
+		if err := store.CheckRegularOrAbsent(f); err != nil {
+			return false, err
+		}
+		if _, err := os.Lstat(f); err == nil {
+			active = true
+		}
+	}
+	return active, nil
 }
 
 // ExistingMirrorFiles returns optional mirror token files that already exist on disk.

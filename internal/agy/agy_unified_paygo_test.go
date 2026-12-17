@@ -88,8 +88,8 @@ func TestUnifiedSignInCaptureAndBidirectionalSwitch(t *testing.T) {
 	if !pathExistsNoFollow(p.agyPaths.CLITokenFile) {
 		t.Fatalf("expected legacy token file to exist after switch to legacy")
 	}
-	if pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) || pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) {
-		t.Fatalf("expected unified token and session marker to be removed after switch to legacy")
+	if pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) || pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) || pathExistsNoFollow(p.agyPaths.UnifiedSessionMarker) {
+		t.Fatalf("expected unified token and both session markers to be removed after switch to legacy")
 	}
 	settingsAfterLegacy, _ := os.ReadFile(p.agyPaths.SettingsFile)
 	if strings.Contains(string(settingsAfterLegacy), `"gcp"`) || !strings.Contains(string(settingsAfterLegacy), "/repo/keep") {
@@ -110,8 +110,8 @@ func TestUnifiedSignInCaptureAndBidirectionalSwitch(t *testing.T) {
 	if pathExistsNoFollow(p.agyPaths.CLITokenFile) {
 		t.Fatalf("expected legacy token file to be removed after switch to unified")
 	}
-	if !pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) || !pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) {
-		t.Fatalf("expected unified token and session marker to exist after switch to unified")
+	if !pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile) || !pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) || !pathExistsNoFollow(p.agyPaths.UnifiedSessionMarker) {
+		t.Fatalf("expected unified token and both session markers to exist after switch to unified")
 	}
 	settingsAfterUnified, _ := os.ReadFile(p.agyPaths.SettingsFile)
 	if !strings.Contains(string(settingsAfterUnified), "gcp-paygo-proj") || !strings.Contains(string(settingsAfterUnified), "/repo/keep") {
@@ -1120,5 +1120,61 @@ func TestFetchQuotaPayGoSanitizesLegacyPoisonedCacheOnHitErrorAndUpgrade(t *test
 	persisted, ok := regAfter.FindAccount("agy", recUpgrade.ID)
 	if !ok || persisted.Plan != PlanPayGo {
 		t.Fatalf("expected persisted Plan=%q after upgrade classification, got %+v", PlanPayGo, persisted)
+	}
+}
+
+// agy v1.5.32 reads its unified session marker from ~/.gemini/antigravity-unified-session and
+// ignores the v1.5.31 marker beside the token file. Without it agy starts a fresh browser login.
+func TestUnifiedSessionMarkerV1532Location(t *testing.T) {
+	kr := &mockKeyring{available: false}
+	p, home := newTestProvider(t, kr)
+	p.SetStorageMode("file")
+	ctx := context.Background()
+
+	if want := filepath.Join(home, ".gemini", "antigravity-unified-session"); p.agyPaths.UnifiedSessionMarker != want {
+		t.Fatalf("UnifiedSessionMarker = %q, want %q", p.agyPaths.UnifiedSessionMarker, want)
+	}
+
+	// Native agy v1.5.32 sign-in writes only the new marker; capture must still see a unified account.
+	unifiedTF := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.unified-paygo", RefreshToken: "1//unified-paygo", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)},
+		AuthMethod:   AuthMethodGCP,
+		Unified:      true,
+		IDTokenEmail: "paygo@example.com",
+		ProjectID:    "gcp-paygo-proj",
+		Region:       "global",
+	}
+	rawUnified, _ := MarshalTokenFile(unifiedTF)
+	if err := os.WriteFile(p.agyPaths.UnifiedCLITokenFile, rawUnified, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.UnifiedSessionMarker, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recPayGo, err := p.CaptureLive(ctx, "paygo")
+	if err != nil {
+		t.Fatalf("CaptureLive with only the v1.5.32 marker: %v", err)
+	}
+	if recPayGo.AuthMethod != AuthMethodGCP {
+		t.Fatalf("CaptureLive AuthMethod = %q, want %q", recPayGo.AuthMethod, AuthMethodGCP)
+	}
+
+	// Live state left by older subhop: v1.5.31 marker only. Re-selecting the same account must
+	// repair it instead of returning an idempotent no-op.
+	if err := os.Remove(p.agyPaths.UnifiedSessionMarker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.UnifiedSessionFile, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.Switch(ctx, recPayGo.ID, provider.SwitchOptions{})
+	if err != nil {
+		t.Fatalf("Switch to repair markers: %v", err)
+	}
+	if !res.Switched {
+		t.Fatalf("expected repair switch, got idempotent no-op: %+v", res)
+	}
+	if !pathExistsNoFollow(p.agyPaths.UnifiedSessionMarker) || !pathExistsNoFollow(p.agyPaths.UnifiedSessionFile) {
+		t.Fatalf("expected both unified session markers after repair switch")
 	}
 }

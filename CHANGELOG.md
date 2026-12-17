@@ -4,6 +4,8 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+- Write and clear the Antigravity (`agy`) v1.5.32+ unified session marker (`~/.gemini/antigravity-unified-session`) alongside the v1.5.31 marker, so switching to a GCP Pay-As-You-Go account no longer drops every reloaded `agy` pane into a browser login, and switching back no longer leaves a stale marker behind.
+
 ## v0.10.2
 
 - Prevent Claude Code interactive modals from blocking running sessions across OAuth <-> API-key switches, API-key failover, post-switch reloads, and isolated `subhop run` sessions (#19):
