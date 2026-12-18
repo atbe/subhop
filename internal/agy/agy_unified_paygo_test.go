@@ -1245,6 +1245,9 @@ func TestAgyOnboardingSyncAcrossTracksRollbackLoginAndRun(t *testing.T) {
 	if err := os.WriteFile(p.agyPaths.OnboardingFile, []byte(initialOnboarding), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if need, detail := NeedsOnboardingSync(p.agyPaths.OnboardingFile, AuthMethodConsumer); !need || detail != "missing onboardingComplete in cache/onboarding.json" {
+		t.Fatalf("NeedsOnboardingSync(consumer with only consumerOnboardingComplete) = (%v, %q), want (true, missing onboardingComplete)", need, detail)
+	}
 
 	tfConsumer := TokenFile{
 		Token:        OAuthToken{AccessToken: "ya29.cons", RefreshToken: "1//cons", TokenType: "Bearer"},

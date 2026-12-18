@@ -284,8 +284,13 @@ func NeedsOnboardingSync(onboardingPath string, authMethods ...string) (bool, st
 		return true, "corrupt cache/onboarding.json"
 	}
 	var missing []string
-	if wantConsumer && (!jsonBoolTrue(doc["consumerOnboardingComplete"]) || !jsonBoolTrue(doc["onboardingComplete"])) {
-		missing = append(missing, "consumerOnboardingComplete")
+	if wantConsumer {
+		if !jsonBoolTrue(doc["consumerOnboardingComplete"]) {
+			missing = append(missing, "consumerOnboardingComplete")
+		}
+		if !jsonBoolTrue(doc["onboardingComplete"]) {
+			missing = append(missing, "onboardingComplete")
+		}
 	}
 	if wantEnterprise && !jsonBoolTrue(doc["enterpriseOnboardingComplete"]) {
 		missing = append(missing, "enterpriseOnboardingComplete")

@@ -1896,6 +1896,21 @@ func TestAgyOnboardingTermsPromptClassificationAndReloadSafety(t *testing.T) {
 		t.Fatalf("expected active conversation mentioning ToS to remain StateIdle, got %+v", gotConv)
 	}
 
+	// An exited conversation whose scrollback quoted ToS text MUST still classify as exited to shell.
+	exitedAfterToSChat := strings.Join([]string{
+		"Terms of Service & Data Use",
+		"Terms and Privacy: https://cloud.google.com/terms",
+		"[Done]",
+		"Resume with -c:",
+		"agy --conversation=" + sampleValidUUID,
+		"user@host ~/repo",
+		"> $",
+	}, "\n")
+	gotExited := ClassifyPane(Pane{ID: "block:exited-tos", Session: "work"}, exitedAfterToSChat)
+	if gotExited.Reason != "agy exited to shell" {
+		t.Fatalf("expected exited conversation mentioning ToS to classify as exited to shell, got %+v", gotExited)
+	}
+
 	// If relaunch lands on the Terms of Service prompt and stays there past ResumeTimeout,
 	// ReloadPane must never resend the relaunch command into the TUI and must report the exact blocker.
 	exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"

@@ -335,15 +335,11 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	last6 := tailSlice(lines, 6)
 	last3 := tailSlice(lines, 3)
 
-	// Folder trust and onboarding/Terms of Service prompts block before any conversation TUI
-	// exists; classify explicitly so reload never injects commands or obscures why startup stalled.
+	// Folder trust prompt appears before any conversation exists; never treat as reloadable.
 	for _, l := range bottom {
 		if strings.Contains(l, "Do you trust the contents of this project?") {
 			return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "agy trust prompt"}
 		}
-	}
-	if hasAgyOnboardingPrompt(tail) {
-		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "agy onboarding/terms prompt"}
 	}
 
 	// If agy just printed its exit resume banner at the bottom of the screen, it has exited to shell.
@@ -363,6 +359,13 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	hasModalClose := hasAgyModalFooter(footerLines)
 	hasModel := hasModelIndicator(footerLines)
 	box, hasInputBox := findAgyInputBox(lines)
+
+	// Onboarding and Terms of Service screens block before any conversation TUI
+	// exists; check after exit banners and active conversation footer chrome so
+	// scrollback quoting ToS text never masks an exited or active conversation.
+	if !hasInputBox && !hasShortcuts && !hasCancel && hasAgyOnboardingPrompt(tail) {
+		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "agy onboarding/terms prompt"}
+	}
 
 	var spinnerWindow []string
 	var overlayWindow []string
