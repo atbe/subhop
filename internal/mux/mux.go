@@ -360,6 +360,13 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	hasModel := hasModelIndicator(footerLines)
 	box, hasInputBox := findAgyInputBox(lines)
 
+	// Onboarding and Terms of Service screens block before any conversation TUI
+	// exists; check after exit banners and active conversation footer chrome so
+	// scrollback quoting ToS text never masks an exited or active conversation.
+	if !hasInputBox && !hasShortcuts && !hasCancel && hasAgyOnboardingPrompt(tail) {
+		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "agy onboarding/terms prompt"}
+	}
+
 	var spinnerWindow []string
 	var overlayWindow []string
 	var drawerLines []string
@@ -572,6 +579,33 @@ func hasAgyHeader(lines []string) bool {
 		}
 	}
 	return false
+}
+
+func hasAgyOnboardingPrompt(lines []string) bool {
+	if hasAgyInputBoxLines(lines) {
+		return false
+	}
+	hasTitle := containsAnyFold(lines,
+		"terms of service & data use",
+		"choose your color scheme:",
+	)
+	if !hasTitle {
+		return false
+	}
+	return containsAnyFold(lines,
+		"https://antigravity.google/terms",
+		"https://cloud.google.com/terms",
+		"terms and privacy:",
+		"google privacy policy",
+		"migration options:",
+		"[done]",
+		"[previous]",
+	)
+}
+
+func hasAgyInputBoxLines(lines []string) bool {
+	_, ok := findAgyInputBox(lines)
+	return ok
 }
 
 type agyInputBox struct {
@@ -1696,8 +1730,9 @@ func canRecoverExitedPane(
 		return false
 	}
 	// Never inject a relaunch command into a pane that is running another foreground program
-	// (e.g. vim, claude, or a trust prompt).
+	// (e.g. vim, claude, or a trust/onboarding prompt).
 	if strings.Contains(analysis.Reason, "trust prompt") ||
+		strings.Contains(analysis.Reason, "onboarding/terms prompt") ||
 		strings.Contains(analysis.Reason, "claude code pane") ||
 		strings.Contains(analysis.Reason, "not codex") {
 		return false
@@ -2128,6 +2163,7 @@ func relaunchAndWaitForPrompt(ctx context.Context, m Multiplexer, pane Pane, rel
 	}
 	sentAt := time.Now()
 	retriedSwallow := false
+	var lastAnalysis PaneAnalysis
 
 	for {
 		if err := sleepCtx(ctx, opts.PollInterval); err != nil {
@@ -2138,12 +2174,14 @@ func relaunchAndWaitForPrompt(ctx context.Context, m Multiplexer, pane Pane, rel
 			return PaneAnalysis{}, fmt.Errorf("capture pane while waiting for %s resume: %w", opts.Provider, err)
 		}
 		an := classifyPaneForProvider(opts.Provider, pane, capText)
+		lastAnalysis = an
 		if an.ScreenState == StateIdle || an.ScreenState == StateStalled {
 			return an, nil
 		}
 		if an.ScreenState == StateOther && !retriedSwallow && time.Since(sentAt) >= swallowCheckAfter && time.Now().Before(overallDeadline) {
-			// Never resend into a trust prompt, login screen, or booting TUI.
+			// Never resend into a trust prompt, onboarding/ToS screen, login screen, or booting TUI.
 			if strings.Contains(an.Reason, "trust prompt") ||
+				strings.Contains(an.Reason, "onboarding/terms prompt") ||
 				containsAnyFold(tailSlice(nonEmptyLines(capText), 10), "sign in", "authenticating", "loading conversation") {
 				continue
 			}
@@ -2194,6 +2232,9 @@ func relaunchAndWaitForPrompt(ctx context.Context, m Multiplexer, pane Pane, rel
 			continue
 		}
 		if time.Now().After(overallDeadline) {
+			if strings.Contains(lastAnalysis.Reason, "onboarding/terms prompt") || strings.Contains(lastAnalysis.Reason, "trust prompt") {
+				return PaneAnalysis{}, fmt.Errorf("timed out after %s waiting for resumed %s prompt (blocked on %s)", opts.ResumeTimeout, opts.Provider, lastAnalysis.Reason)
+			}
 			return PaneAnalysis{}, fmt.Errorf("timed out after %s waiting for resumed %s prompt", opts.ResumeTimeout, opts.Provider)
 		}
 	}

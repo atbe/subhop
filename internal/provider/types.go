@@ -172,10 +172,18 @@ type DoctorReadOnlyProvider interface {
 }
 
 // AccountSyncProvider is optionally implemented by providers that synchronize
-// local CLI configuration (for example, Claude Code approvedAccountMoves) after
-// vault accounts are imported, restored, or rebuilt.
+// local CLI configuration (for example, Claude Code approvedAccountMoves or
+// Antigravity cache/onboarding.json) after vault accounts are imported, restored, or rebuilt.
 type AccountSyncProvider interface {
 	SyncLocalConfig(ctx context.Context) error
+}
+
+// DoctorLocalConfigProvider is optionally implemented by AccountSyncProvider
+// implementations that allow `subhop doctor --fix` to preview (--dry-run) and
+// repair missing local CLI config state.
+type DoctorLocalConfigProvider interface {
+	AccountSyncProvider
+	NeedsLocalConfigSync(ctx context.Context) (bool, string)
 }
 
 // APIKeyAdder is optionally implemented by providers that support storing

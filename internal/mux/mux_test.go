@@ -1842,3 +1842,111 @@ func TestReloadAllExcludePaneIDs(t *testing.T) {
 		t.Fatalf("expected b1 excluded and only b2 inspected, got %+v", rep)
 	}
 }
+
+func TestAgyOnboardingTermsPromptClassificationAndReloadSafety(t *testing.T) {
+	gcpTermsScreen := strings.Join([]string{
+		"Terms of Service & Data Use",
+		"",
+		"Antigravity CLI does not collect any of your prompts, content, or model responses",
+		"Terms and Privacy:",
+		"  - Terms of Service: https://cloud.google.com/terms",
+		"  - Privacy Notice (excluding product analytics data): https://cloud.google.com/terms/cloud-privacy-notice",
+		"",
+		"[Done]",
+		"↑/↓ Navigate · enter Confirm",
+	}, "\n")
+	colorOnboardingScreen := strings.Join([]string{
+		"Welcome to Antigravity CLI",
+		"Choose your color scheme:",
+		"  > dark",
+		"    light",
+		"Migration options:",
+		"  [✓] Import extensions from Gemini CLI (0 found)",
+		"[Next]",
+	}, "\n")
+
+	for name, screen := range map[string]string{
+		"gcp_terms":        gcpTermsScreen,
+		"color_onboarding": colorOnboardingScreen,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := ClassifyPane(Pane{ID: "block:" + name, Session: "work"}, screen)
+			want := PaneAnalysis{
+				State:       StateOther,
+				ScreenState: StateOther,
+				Reason:      "agy onboarding/terms prompt",
+			}
+			if got != want {
+				t.Fatalf("ClassifyPane(%s) = %+v, want %+v", name, got, want)
+			}
+		})
+	}
+
+	// Mentioning Terms of Service inside an active conversation with an input box MUST remain StateIdle.
+	conversationMentioningToS := strings.Join([]string{
+		"      ▄▀▀▄        Antigravity CLI 1.6.0",
+		"Terms of Service & Data Use: https://cloud.google.com/terms",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"? for shortcuts                                             Gemini 4 Carbon · medium",
+	}, "\n")
+	gotConv := ClassifyPane(Pane{ID: "block:conv", Session: "work"}, conversationMentioningToS)
+	if gotConv.ScreenState != StateIdle || gotConv.State != StateIdle {
+		t.Fatalf("expected active conversation mentioning ToS to remain StateIdle, got %+v", gotConv)
+	}
+
+	// An exited conversation whose scrollback quoted ToS text MUST still classify as exited to shell.
+	exitedAfterToSChat := strings.Join([]string{
+		"Terms of Service & Data Use",
+		"Terms and Privacy: https://cloud.google.com/terms",
+		"[Done]",
+		"Resume with -c:",
+		"agy --conversation=" + sampleValidUUID,
+		"user@host ~/repo",
+		"> $",
+	}, "\n")
+	gotExited := ClassifyPane(Pane{ID: "block:exited-tos", Session: "work"}, exitedAfterToSChat)
+	if gotExited.Reason != "agy exited to shell" {
+		t.Fatalf("expected exited conversation mentioning ToS to classify as exited to shell, got %+v", gotExited)
+	}
+
+	// If relaunch lands on the Terms of Service prompt and stays there past ResumeTimeout,
+	// ReloadPane must never resend the relaunch command into the TUI and must report the exact blocker.
+	exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+	pane := Pane{ID: "block:tos-stall", Session: "work"}
+	fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {sampleStalledScreen}})
+	relaunchSent := 0
+	fm.onText = func(id, text string) {
+		fm.mu.Lock()
+		defer fm.mu.Unlock()
+		if text == "/exit" {
+			fm.screens[id] = []string{exited}
+			fm.capIdx[id] = 0
+		} else if strings.HasPrefix(text, "agy ") {
+			relaunchSent++
+			fm.screens[id] = []string{gcpTermsScreen}
+			fm.capIdx[id] = 0
+		}
+	}
+	opts := fastOpts()
+	opts.InspectArgv = func(_ context.Context, _ string, _ Pane) ([]string, error) {
+		return []string{"agy", "--dangerously-skip-permissions"}, nil
+	}
+	opts.ResumeTimeout = 40 * time.Millisecond
+	opts.PollInterval = 5 * time.Millisecond
+	opts.SettleDelay = 2 * time.Millisecond
+	opts.SendDelay = 1 * time.Millisecond
+
+	res := ReloadPane(context.Background(), fm, pane, opts)
+	if res.Status != StatusFailed {
+		t.Fatalf("expected StatusFailed when blocked on onboarding/terms prompt, got %+v", res)
+	}
+	wantErr := "timed out after 40ms waiting for resumed agy prompt (blocked on agy onboarding/terms prompt)"
+	if res.Error != wantErr {
+		t.Fatalf("res.Error = %q, want %q", res.Error, wantErr)
+	}
+	if relaunchSent != 1 {
+		t.Fatalf("expected relaunch command sent once (never resent into ToS TUI), got %d", relaunchSent)
+	}
+}

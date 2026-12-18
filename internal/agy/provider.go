@@ -21,9 +21,11 @@ import (
 )
 
 var (
-	_ provider.Provider          = (*Provider)(nil)
-	_ provider.ForceQuotaFetcher = (*Provider)(nil)
-	_ provider.ManagedRunner     = (*Provider)(nil)
+	_ provider.Provider                  = (*Provider)(nil)
+	_ provider.ForceQuotaFetcher         = (*Provider)(nil)
+	_ provider.ManagedRunner             = (*Provider)(nil)
+	_ provider.AccountSyncProvider       = (*Provider)(nil)
+	_ provider.DoctorLocalConfigProvider = (*Provider)(nil)
 )
 
 // Provider implements provider.Provider for Google Antigravity CLI & Desktop.
@@ -382,7 +384,82 @@ func (p *Provider) CaptureLive(ctx context.Context, alias string) (store.Account
 	if err := p.vault.SaveRegistry(reg); err != nil {
 		return store.AccountRecord{}, err
 	}
+	_ = SyncOnboardingJSON(p.agyPaths.OnboardingFile, p.onboardingAuthMethods(reg, &tf)...)
 	return rec, nil
+}
+
+func (p *Provider) onboardingAuthMethods(reg *store.Registry, extra *TokenFile) []string {
+	var methods []string
+	if reg != nil {
+		for _, a := range reg.AccountsForProvider("agy") {
+			if m := strings.TrimSpace(a.AuthMethod); m != "" {
+				methods = append(methods, m)
+			} else {
+				methods = append(methods, AuthMethodConsumer)
+			}
+		}
+	}
+	if extra != nil && !extra.IsWiped() {
+		if m := strings.TrimSpace(extra.AuthMethod); m != "" {
+			methods = append(methods, m)
+		} else {
+			methods = append(methods, extra.CanonicalAuthMethod())
+		}
+	}
+	return methods
+}
+
+// NeedsLocalConfigSync reports whether cache/onboarding.json needs an update for
+// any active or saved Antigravity auth track.
+func (p *Provider) NeedsLocalConfigSync(ctx context.Context) (bool, string) {
+	// Fast path: when both consumer and enterprise onboarding tracks are already
+	// complete on disk, periodic callers (e.g. `subhop auto tick`) avoid reading
+	// the vault registry or invoking OS keyring helpers.
+	if needed, _ := NeedsOnboardingSync(p.agyPaths.OnboardingFile, AuthMethodConsumer, AuthMethodGCP); !needed {
+		return false, ""
+	}
+	var reg *store.Registry
+	if p.vault != nil {
+		reg, _ = p.vault.LoadRegistry()
+	}
+	var livePtr *TokenFile
+	if tf, _, _, found, err := p.readLiveRaw(ctx); err == nil && found && !tf.IsWiped() {
+		livePtr = &tf
+	}
+	methods := p.onboardingAuthMethods(reg, livePtr)
+	return NeedsOnboardingSync(p.agyPaths.OnboardingFile, methods...)
+}
+
+// SyncLocalConfig ensures ~/.gemini/antigravity-cli/cache/onboarding.json marks
+// all saved and live Antigravity auth tracks ("consumer" and/or "gcp") complete
+// so cross-track switches and automated reloads never block on Terms of Service prompts.
+func (p *Provider) SyncLocalConfig(ctx context.Context) error {
+	if needed, _ := p.NeedsLocalConfigSync(ctx); !needed {
+		return nil
+	}
+	toolLock, sessLock, err := p.acquireLocks(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = sessLock.Unlock()
+		_ = toolLock.Unlock()
+	}()
+
+	var reg *store.Registry
+	if p.vault != nil {
+		var rerr error
+		reg, rerr = p.vault.LoadRegistry()
+		if rerr != nil {
+			return rerr
+		}
+	}
+	var livePtr *TokenFile
+	if tf, _, _, found, lerr := p.readLiveRaw(ctx); lerr == nil && found && !tf.IsWiped() {
+		livePtr = &tf
+	}
+	methods := p.onboardingAuthMethods(reg, livePtr)
+	return SyncOnboardingJSON(p.agyPaths.OnboardingFile, methods...)
 }
 
 func (p *Provider) storeTokenLocked(reg *store.Registry, tf TokenFile, alias string, markActive bool) (store.AccountRecord, error) {
@@ -561,8 +638,13 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if outgoingID == targetID && !drift && !opts.Force && liveFound && !liveTF.IsWiped() &&
 		liveTF.Unified == targetTF.Unified && p.liveSurfaceMatchesUnified(targetTF.Unified) {
 		// Benign idempotent no-op.
-		reg.SetActive("agy", targetID)
-		_ = p.vault.SaveRegistry(reg)
+		if !opts.DryRun {
+			reg.SetActive("agy", targetID)
+			_ = p.vault.SaveRegistry(reg)
+			if serr := SyncOnboardingJSON(p.agyPaths.OnboardingFile, p.onboardingAuthMethods(reg, &targetTF)...); serr != nil {
+				warnings = append(warnings, fmt.Sprintf("sync agy onboarding.json: %v", provider.RedactError(serr, targetTF.Secrets()...)))
+			}
+		}
 		return provider.SwitchResult{
 			Provider: "agy",
 			Switched: false,
@@ -580,6 +662,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		p.agyPaths.UnifiedCLITokenFile,
 		p.agyPaths.InstallIDFile,
 		p.agyPaths.SettingsFile,
+		p.agyPaths.OnboardingFile,
 	}
 	preflightPaths = append(preflightPaths, p.agyPaths.UnifiedSessionFiles()...)
 	for _, path := range append(preflightPaths, p.agyPaths.ExistingMirrorFiles()...) {
@@ -774,6 +857,11 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if err := recordFileSurface("agy_settings", p.agyPaths.SettingsFile, false, nil); err != nil {
 		return provider.SwitchResult{}, err
 	}
+	if p.agyPaths.OnboardingFile != "" {
+		if err := recordFileSurface("agy_onboarding", p.agyPaths.OnboardingFile, false, nil); err != nil {
+			return provider.SwitchResult{}, err
+		}
+	}
 
 	journal := store.JournalEntry{
 		Provider:   "agy",
@@ -865,9 +953,12 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.SwitchResult{}, rollback(fmt.Errorf("write installation_id: %w", err))
 	}
 
-	// 4. Sync settings.json gcp block (preserving unrelated keys).
+	// 4. Sync settings.json gcp block and cache/onboarding.json tracks (preserving unrelated keys).
 	if err := SyncSettingsJSON(p.agyPaths.SettingsFile, targetTF.CanonicalAuthMethod(), targetTF.ProjectID, targetTF.Region); err != nil {
 		return provider.SwitchResult{}, rollback(fmt.Errorf("sync settings.json: %w", err))
+	}
+	if err := SyncOnboardingJSON(p.agyPaths.OnboardingFile, p.onboardingAuthMethods(reg, &targetTF)...); err != nil {
+		return provider.SwitchResult{}, rollback(fmt.Errorf("sync onboarding.json: %w", err))
 	}
 
 	// 5. Commit registry (atomically bumping ActivationGen) and clear journal.
@@ -971,6 +1062,8 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 			return clean == filepath.Clean(p.agyPaths.InstallIDFile)
 		case "agy_settings":
 			return clean == filepath.Clean(p.agyPaths.SettingsFile)
+		case "agy_onboarding":
+			return p.agyPaths.OnboardingFile != "" && clean == filepath.Clean(p.agyPaths.OnboardingFile)
 		default:
 			return false
 		}
@@ -1020,7 +1113,7 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 			}
 		case "agy_mirror":
 			restoreFileSurface(surf, reconciledFull)
-		case "agy_unified_session", "agy_install_id", "agy_settings":
+		case "agy_unified_session", "agy_install_id", "agy_settings", "agy_onboarding":
 			restoreFileSurface(surf, nil)
 		case "agy_keyring":
 			if !p.useKeyring() {
@@ -1126,6 +1219,12 @@ func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.Jou
 					return false
 				}
 			}
+		case "agy_onboarding":
+			if tf, ok := loadTarget(); ok {
+				if consistent, _ := CheckOnboardingConsistency(surf.Path, tf.CanonicalAuthMethod()); !consistent {
+					return false
+				}
+			}
 		case "agy_install_id":
 			if entry.TargetID != "" {
 				if wantRaw, err := p.vault.ReadSidecar("agy", entry.TargetID, "installation_id"); err == nil {
@@ -1201,7 +1300,19 @@ func (p *Provider) reconcileLiveForActive(ctx context.Context, accountID string)
 
 // Login runs isolated agy login in a temporary HOME and imports the captured account.
 func (p *Provider) Login(ctx context.Context, opts provider.LoginOptions) (store.AccountRecord, error) {
-	tf, err := IsolatedNativeLogin(ctx, p.agyBin, os.Stdin, os.Stdout, os.Stderr)
+	in := p.stdin
+	if in == nil {
+		in = os.Stdin
+	}
+	out := p.stdout
+	if out == nil {
+		out = os.Stdout
+	}
+	errOut := p.stderr
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	tf, err := isolatedNativeLoginWithSeed(ctx, p.agyBin, &p.agyPaths, in, out, errOut)
 	if err != nil {
 		return store.AccountRecord{}, err
 	}
@@ -1230,6 +1341,9 @@ func (p *Provider) Login(ctx context.Context, opts provider.LoginOptions) (store
 	rec, err := p.storeTokenLocked(reg, tf, opts.Alias, false)
 	if err == nil {
 		err = p.vault.SaveRegistry(reg)
+	}
+	if err == nil {
+		_ = SyncOnboardingJSON(p.agyPaths.OnboardingFile, p.onboardingAuthMethods(reg, &tf)...)
 	}
 	_ = sessLock.Unlock()
 	_ = toolLock.Unlock()
@@ -1555,6 +1669,9 @@ func (p *Provider) DoctorPermissionTargets() []provider.DoctorPermissionTarget {
 	for _, marker := range p.agyPaths.UnifiedSessionFiles() {
 		targets = append(targets, provider.DoctorPermissionTarget{Path: marker, Mode: 0o600})
 	}
+	if p.agyPaths.OnboardingFile != "" {
+		targets = append(targets, provider.DoctorPermissionTarget{Path: p.agyPaths.OnboardingFile, Mode: 0o600})
+	}
 	return targets
 }
 
@@ -1791,6 +1908,34 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 						Detail: fmt.Sprintf("native antigravity-oauth-token matches active slot %s", activeID),
 					})
 				}
+			}
+		}
+	}
+
+	// 2b. Onboarding / Terms of Service track consistency across saved & live accounts.
+	var liveOnboardingPtr *TokenFile
+	if lerr == nil && found && !tf.IsWiped() {
+		liveOnboardingPtr = &tf
+	}
+	onboardingMethods := p.onboardingAuthMethods(reg, liveOnboardingPtr)
+	if p.agyPaths.OnboardingFile != "" {
+		if err := store.CheckRegularOrAbsent(p.agyPaths.OnboardingFile); err != nil {
+			checks = append(checks, provider.DoctorCheck{
+				Name:        "agy.onboarding",
+				Status:      "fail",
+				Detail:      fmt.Sprintf("invalid onboarding.json: %v", err),
+				Remediation: "replace symlinked or non-regular cache/onboarding.json and run `subhop doctor --fix`",
+			})
+		} else if len(onboardingMethods) > 0 {
+			if ok, detail := CheckOnboardingConsistency(p.agyPaths.OnboardingFile, onboardingMethods...); ok {
+				checks = append(checks, provider.DoctorCheck{Name: "agy.onboarding", Status: "ok", Detail: detail})
+			} else {
+				checks = append(checks, provider.DoctorCheck{
+					Name:        "agy.onboarding",
+					Status:      "warn",
+					Detail:      detail,
+					Remediation: "run `subhop doctor --fix` or `subhop use --provider agy <account>` to sync cache/onboarding.json",
+				})
 			}
 		}
 	}
