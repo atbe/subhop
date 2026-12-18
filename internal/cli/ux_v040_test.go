@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atbe/subhop/internal/agy"
 	"github.com/atbe/subhop/internal/claude"
 	"github.com/atbe/subhop/internal/config"
 	"github.com/atbe/subhop/internal/lock"
@@ -805,6 +806,131 @@ func TestFlagshipReviewP1SecurityRegressions(t *testing.T) {
 		}
 		if info, _ := os.Stat(realFile); info.Mode().Perm() != 0o644 {
 			t.Fatalf("symlink target perm changed to %04o", info.Mode().Perm())
+		}
+	})
+
+	t.Run("doctor_fix_syncs_missing_agy_onboarding_tracks_and_tightens_perms", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX perm check")
+		}
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		dataDir := filepath.Join(tmp, "vault")
+		t.Setenv("HOME", home)
+		t.Setenv("SUBHOP_AGY_TOKEN_FILE", "")
+		t.Setenv("SUBHOP_AGY_STORAGE", "file")
+
+		paths := config.ResolvePathsFor(home, dataDir)
+		settings := config.DefaultSettings()
+		settings.AgyStorageMode = "file"
+		vault, err := store.OpenVault(paths, settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = vault.Close() }()
+
+		ap := agy.New(paths, vault, settings)
+		ap.SetStorageMode("file")
+
+		// Seed live consumer token + consumer-only onboarding.json (with loose 0644 mode),
+		// plus an imported GCP PayGo account in the vault so enterpriseOnboardingComplete is missing.
+		cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
+		cacheDir := filepath.Join(cliDir, "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		consRaw := []byte(`{"token":{"access_token":"ya29.c","refresh_token":"1//c","token_type":"Bearer"},"auth_method":"consumer","unified":true,"id_token_email":"c@example.com"}`)
+		if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token-unified"), consRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token-unified-session"), []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".gemini", "antigravity-unified-session"), []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cliDir, "installation_id"), []byte("11111111-2222-4333-8444-555555555555"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		recCons, err := ap.CaptureLive(context.Background(), "cons")
+		if err != nil {
+			t.Fatalf("CaptureLive: %v", err)
+		}
+
+		// Add GCP PayGo account to vault and overwrite onboarding.json back to consumer-only with 0644 mode.
+		paygoSnap := []byte(`{"schema_version":1,"slot_id":"acct_paygo01","generation":1,"credential":{"token":{"access_token":"ya29.p","refresh_token":"1//p","token_type":"Bearer"},"auth_method":"gcp","unified":true,"id_token_email":"p@example.com","project_id":"proj-1","region":"global"}}`)
+		if err := vault.WriteSnapshot("agy", "acct_paygo01", paygoSnap); err != nil {
+			t.Fatal(err)
+		}
+		vreg, err := vault.LoadRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vreg.UpsertAccount(store.AccountRecord{
+			ID:         "acct_paygo01",
+			Provider:   "agy",
+			Email:      "p@example.com",
+			Alias:      "paygo",
+			AuthMethod: "gcp",
+			ProjectID:  "proj-1",
+			Region:     "global",
+			Plan:       "paygo",
+			Generation: 1,
+		})
+		vreg.SetActive("agy", recCons.ID)
+		if err := vault.SaveRegistry(vreg); err != nil {
+			t.Fatal(err)
+		}
+		onbPath := filepath.Join(cacheDir, "onboarding.json")
+		beforeOnb := "{\n  \"consumerOnboardingComplete\": true,\n  \"onboardingComplete\": true\n}\n"
+		if err := os.WriteFile(onbPath, []byte(beforeOnb), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(onbPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf strings.Builder
+		app := &App{
+			Paths:    paths,
+			Settings: settings,
+			Vault:    vault,
+			Registry: provider.NewRegistry(ap),
+			Stdout:   &out,
+			Stderr:   &errBuf,
+			IsTTY:    func() bool { return false },
+		}
+
+		// 1. Dry-run previews local_config + permissions without mutating onboarding.json.
+		rc := Run(context.Background(), app, []string{"doctor", "--fix", "--dry-run", "--json"})
+		if rc != 0 {
+			t.Fatalf("dry-run rc=%d err=%s out=%s", rc, errBuf.String(), out.String())
+		}
+		gotDry, _ := os.ReadFile(onbPath)
+		if string(gotDry) != beforeOnb {
+			t.Fatalf("dry-run mutated onboarding.json: %s", string(gotDry))
+		}
+		if info, _ := os.Stat(onbPath); info.Mode().Perm() != 0o644 {
+			t.Fatalf("dry-run mutated onboarding.json mode: %04o", info.Mode().Perm())
+		}
+
+		// 2. Real --fix syncs enterpriseOnboardingComplete and tightens mode to 0600.
+		out.Reset()
+		errBuf.Reset()
+		rc = Run(context.Background(), app, []string{"doctor", "--fix", "--json"})
+		if rc != 0 {
+			t.Fatalf("fix rc=%d err=%s out=%s", rc, errBuf.String(), out.String())
+		}
+		gotFixed, err := os.ReadFile(onbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFixed := "{\n  \"consumerOnboardingComplete\": true,\n  \"enterpriseOnboardingComplete\": true,\n  \"onboardingComplete\": true\n}\n"
+		if string(gotFixed) != wantFixed {
+			t.Fatalf("fixed onboarding.json =\n%s\nwant:\n%s", string(gotFixed), wantFixed)
+		}
+		if info, _ := os.Stat(onbPath); info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected onboarding.json mode 0600 after fix, got %04o", info.Mode().Perm())
 		}
 	})
 }

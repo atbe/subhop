@@ -1,7 +1,6 @@
 package agy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -253,20 +252,14 @@ func (p *Provider) seedIsolatedProfile(acct store.AccountRecord, tf TokenFile, p
 		return fmt.Errorf("write isolated installation_id: %w", err)
 	}
 
-	// Seed non-GCP settings (e.g. trustedWorkspaces) from live settings.json on first creation.
-	if _, statErr := os.Lstat(profPaths.SettingsFile); errors.Is(statErr, os.ErrNotExist) {
-		if liveSettings, rerr := store.ReadFileNoFollow(p.agyPaths.SettingsFile, 1<<20); rerr == nil && len(bytes.TrimSpace(liveSettings)) > 0 {
-			var doc map[string]any
-			if json.Unmarshal(liveSettings, &doc) == nil && doc != nil {
-				delete(doc, "gcp")
-				if encoded, merr := json.MarshalIndent(doc, "", "  "); merr == nil {
-					_ = store.WriteFileAtomic(profPaths.SettingsFile, append(encoded, '\n'), 0o600)
-				}
-			}
-		}
-	}
+	// Seed non-GCP settings (e.g. trustedWorkspaces) and onboarding state on first creation.
+	seedJSONMapWithoutKeys(p.agyPaths.SettingsFile, profPaths.SettingsFile, "gcp")
 	if err := SyncSettingsJSON(profPaths.SettingsFile, tf.CanonicalAuthMethod(), tf.ProjectID, tf.Region); err != nil {
 		return fmt.Errorf("sync isolated agy settings.json: %w", err)
+	}
+	seedJSONMapWithoutKeys(p.agyPaths.OnboardingFile, profPaths.OnboardingFile)
+	if err := SyncOnboardingJSON(profPaths.OnboardingFile, tf.CanonicalAuthMethod()); err != nil {
+		return fmt.Errorf("sync isolated agy onboarding.json: %w", err)
 	}
 
 	if err := syncAgySharedLinks(p.agyPaths.CLIDir, profPaths.CLIDir, shareHistory); err != nil {
@@ -484,6 +477,7 @@ func resolveIsolatedProfilePaths(profileHome, dataDir string) AgyPaths {
 		UnifiedSessionFile:   tokenFile + "-unified-session",
 		UnifiedSessionMarker: filepath.Join(profileHome, ".gemini", "antigravity-unified-session"),
 		SettingsFile:         filepath.Join(cliDir, "settings.json"),
+		OnboardingFile:       filepath.Join(cliDir, "cache", "onboarding.json"),
 		InstallIDFile:        filepath.Join(cliDir, "installation_id"),
 		IDETokenFile:         filepath.Join(profileHome, ".gemini", "antigravity", "antigravity-oauth-token"),
 		JetskiTokenFile:      filepath.Join(profileHome, ".gemini", "jetski-standalone-oauth-token"),

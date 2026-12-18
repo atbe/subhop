@@ -85,6 +85,19 @@ func (a *App) cmdInit(ctx context.Context, g GlobalFlags, args []string) int {
 		actions = append(actions, initAction{Step: "adopt:" + p.Name(), Status: "adopted", Detail: accountDisplayName(rec.Alias, rec.Email, rec.ID)})
 	}
 
+	if !*dryRun {
+		if latestReg, rerr := a.Vault.LoadRegistry(); rerr == nil && latestReg != nil {
+			for _, p := range a.Registry.All() {
+				if len(latestReg.AccountsForProvider(p.Name())) == 0 {
+					continue
+				}
+				if sp, ok := p.(provider.AccountSyncProvider); ok {
+					_ = sp.SyncLocalConfig(ctx)
+				}
+			}
+		}
+	}
+
 	// 3) Warm live quotas concurrently for managed accounts (best-effort, non-fatal).
 	var initSlots []provider.Slot
 	if !*dryRun {
@@ -741,6 +754,42 @@ func (a *App) runDoctorRepairs(ctx context.Context, provFilter string, dryRun bo
 			}
 			_ = h.Unlock()
 		}
+	}
+
+	// (f) Sync missing local CLI configuration (for example, Antigravity cache/onboarding.json).
+	for _, p := range ps {
+		lcp, ok := p.(provider.DoctorLocalConfigProvider)
+		if !ok {
+			continue
+		}
+		needed, detail := lcp.NeedsLocalConfigSync(ctx)
+		if !needed {
+			continue
+		}
+		if dryRun {
+			actions = append(actions, doctorRepairAction{
+				Category: "local_config",
+				Target:   p.Name(),
+				Status:   "dry-run",
+				Detail:   fmt.Sprintf("would sync local %s config (%s)", p.Name(), ScrubSecrets(detail)),
+			})
+			continue
+		}
+		if serr := lcp.SyncLocalConfig(ctx); serr != nil {
+			actions = append(actions, doctorRepairAction{
+				Category: "local_config",
+				Target:   p.Name(),
+				Status:   "failed",
+				Detail:   ScrubError(serr),
+			})
+			continue
+		}
+		actions = append(actions, doctorRepairAction{
+			Category: "local_config",
+			Target:   p.Name(),
+			Status:   "fixed",
+			Detail:   fmt.Sprintf("synced local %s config (%s)", p.Name(), ScrubSecrets(detail)),
+		})
 	}
 
 	return actions

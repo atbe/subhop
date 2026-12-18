@@ -441,6 +441,10 @@ func RefreshAccessToken(ctx context.Context, client *http.Client, tokenURL strin
 // cleared and keyring bypass markers pre-seeded so the live OS keyring and real
 // credentials remain untouched.
 func IsolatedNativeLogin(ctx context.Context, agyBin string, stdin io.Reader, stdout, stderr io.Writer) (TokenFile, error) {
+	return isolatedNativeLoginWithSeed(ctx, agyBin, nil, stdin, stdout, stderr)
+}
+
+func isolatedNativeLoginWithSeed(ctx context.Context, agyBin string, seedPaths *AgyPaths, stdin io.Reader, stdout, stderr io.Writer) (TokenFile, error) {
 	if agyBin == "" {
 		return TokenFile{}, errors.New("agy binary not found on PATH")
 	}
@@ -463,6 +467,13 @@ func IsolatedNativeLogin(ctx context.Context, agyBin string, stdin io.Reader, st
 			_ = os.WriteFile(marker, []byte("isolated-login\n"), 0o600)
 			_ = os.Chtimes(marker, future, future)
 		}
+	}
+	// Seed existing non-GCP settings and already-accepted onboarding tracks from
+	// live paths when available so isolated login does not force duplicate onboarding
+	// for tracks the user has already accepted on this host.
+	if seedPaths != nil {
+		seedJSONMapWithoutKeys(seedPaths.SettingsFile, tmpPaths.SettingsFile, "gcp")
+		seedJSONMapWithoutKeys(seedPaths.OnboardingFile, tmpPaths.OnboardingFile)
 	}
 
 	cmd := exec.CommandContext(ctx, agyBin)
@@ -566,6 +577,29 @@ func populateGCPFromSettings(settingsPath string, tf *TokenFile) {
 	}
 	if strings.TrimSpace(tf.Region) == "" && strings.TrimSpace(doc.GCP.Location) != "" {
 		tf.Region = strings.TrimSpace(doc.GCP.Location)
+	}
+}
+
+func seedJSONMapWithoutKeys(srcPath, dstPath string, dropKeys ...string) {
+	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+		return
+	}
+	if _, err := os.Lstat(dstPath); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	raw, err := store.ReadFileNoFollow(srcPath, 1<<20)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil || doc == nil {
+		return
+	}
+	for _, k := range dropKeys {
+		delete(doc, k)
+	}
+	if encoded, merr := json.MarshalIndent(doc, "", "  "); merr == nil {
+		_ = store.WriteFileAtomic(dstPath, append(encoded, '\n'), 0o600)
 	}
 }
 

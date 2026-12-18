@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1224,5 +1225,240 @@ func TestResolveAgyPathsUnifiedSessionMarkerOverride(t *testing.T) {
 	flat := ResolveAgyPaths(home, dataDir)
 	if want := filepath.Join(flatDir, "antigravity-unified-session"); flat.UnifiedSessionMarker != want {
 		t.Fatalf("flat UnifiedSessionMarker = %q, want %q", flat.UnifiedSessionMarker, want)
+	}
+	if want := filepath.Join(flatDir, "cache", "onboarding.json"); flat.OnboardingFile != want {
+		t.Fatalf("flat OnboardingFile = %q, want %q", flat.OnboardingFile, want)
+	}
+}
+
+func TestAgyOnboardingSyncAcrossTracksRollbackLoginAndRun(t *testing.T) {
+	kr := &mockKeyring{available: false}
+	p, home := newTestProvider(t, kr)
+	p.SetStorageMode("file")
+	ctx := context.Background()
+
+	// 1. Seed live consumer account with consumer-only onboarding.json + custom key.
+	initialOnboarding := "{\n  \"consumerOnboardingComplete\": true,\n  \"customFlag\": \"keep-me\",\n  \"previousAuthMethod\": \"\"\n}\n"
+	if err := os.MkdirAll(filepath.Dir(p.agyPaths.OnboardingFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.OnboardingFile, []byte(initialOnboarding), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tfConsumer := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.cons", RefreshToken: "1//cons", TokenType: "Bearer"},
+		AuthMethod:   AuthMethodConsumer,
+		Unified:      true,
+		IDToken:      makeJWT("sub-cons-onb", "cons@example.com"),
+		IDTokenEmail: "cons@example.com",
+	}
+	rawConsumer, err := MarshalTokenFile(tfConsumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.agyPaths.UnifiedCLITokenFile, rawConsumer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range p.agyPaths.UnifiedSessionFiles() {
+		if err := os.MkdirAll(filepath.Dir(m), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(m, []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recConsumer, err := p.CaptureLive(ctx, "consumer-main")
+	if err != nil {
+		t.Fatalf("CaptureLive consumer: %v", err)
+	}
+
+	// CaptureLive backfills onboardingComplete while keeping customFlag intact.
+	gotAfterCapture, err := os.ReadFile(p.agyPaths.OnboardingFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAfterCapture := "{\n  \"consumerOnboardingComplete\": true,\n  \"customFlag\": \"keep-me\",\n  \"onboardingComplete\": true,\n  \"previousAuthMethod\": \"\"\n}\n"
+	if string(gotAfterCapture) != wantAfterCapture {
+		t.Fatalf("CaptureLive onboarding.json =\n%s\nwant:\n%s", string(gotAfterCapture), wantAfterCapture)
+	}
+
+	// 2. Store a GCP PayGo account directly in the vault (simulating `subhop import`).
+	reg, err := p.vault.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tfPayGo := TokenFile{
+		Token:        OAuthToken{AccessToken: "ya29.paygo", RefreshToken: "1//paygo", TokenType: "Bearer"},
+		AuthMethod:   AuthMethodGCP,
+		Unified:      true,
+		IDToken:      makeJWT("sub-paygo-onb", "paygo@example.com"),
+		IDTokenEmail: "paygo@example.com",
+		ProjectID:    "onb-gcp-proj",
+		Region:       "global",
+	}
+	recPayGo, err := p.storeTokenLocked(reg, tfPayGo, "paygo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.vault.SaveRegistry(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// NeedsLocalConfigSync and Doctor detect missing enterpriseOnboardingComplete before switching.
+	needSync, needDetail := p.NeedsLocalConfigSync(ctx)
+	if !needSync || needDetail != "missing enterpriseOnboardingComplete in cache/onboarding.json" {
+		t.Fatalf("NeedsLocalConfigSync = (%v, %q), want (true, missing enterpriseOnboardingComplete)", needSync, needDetail)
+	}
+	foundOnbWarn := false
+	for _, c := range p.Doctor(ctx, reg) {
+		if c.Name == "agy.onboarding" {
+			if c.Status != "warn" {
+				t.Fatalf("expected agy.onboarding warn before sync, got %+v", c)
+			}
+			foundOnbWarn = true
+		}
+	}
+	if !foundOnbWarn {
+		t.Fatal("expected agy.onboarding check in Doctor output")
+	}
+
+	// 3. Corrupt onboarding.json before switching consumer -> PayGo: Switch must roll back ALL surfaces cleanly.
+	corruptOnboarding := "{corrupt-onboarding-json"
+	if err := os.WriteFile(p.agyPaths.OnboardingFile, []byte(corruptOnboarding), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, serr := p.Switch(ctx, recPayGo.ID, provider.SwitchOptions{}); serr == nil {
+		t.Fatal("expected Switch to fail and roll back when onboarding.json is corrupt")
+	}
+	restoredOnb, _ := os.ReadFile(p.agyPaths.OnboardingFile)
+	if string(restoredOnb) != corruptOnboarding {
+		t.Fatalf("expected corrupt onboarding.json restored on rollback, got %q", string(restoredOnb))
+	}
+	liveAfterRollback, err := p.InspectLive(ctx, reg.Accounts)
+	if err != nil || liveAfterRollback.MatchedID != recConsumer.ID {
+		t.Fatalf("expected live token rolled back to consumer, got %+v err=%v", liveAfterRollback, err)
+	}
+
+	// Restore valid consumer-only onboarding.json, then SyncLocalConfig converges both tracks and is a 0-write no-op on repeat.
+	if err := os.WriteFile(p.agyPaths.OnboardingFile, []byte(wantAfterCapture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SyncLocalConfig(ctx); err != nil {
+		t.Fatalf("SyncLocalConfig: %v", err)
+	}
+	gotSynced, err := os.ReadFile(p.agyPaths.OnboardingFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBothTracks := "{\n  \"consumerOnboardingComplete\": true,\n  \"customFlag\": \"keep-me\",\n  \"enterpriseOnboardingComplete\": true,\n  \"onboardingComplete\": true,\n  \"previousAuthMethod\": \"\"\n}\n"
+	if string(gotSynced) != wantBothTracks {
+		t.Fatalf("synced onboarding.json =\n%s\nwant:\n%s", string(gotSynced), wantBothTracks)
+	}
+	past := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(p.agyPaths.OnboardingFile, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SyncLocalConfig(ctx); err != nil {
+		t.Fatalf("second SyncLocalConfig: %v", err)
+	}
+	if st, err := os.Stat(p.agyPaths.OnboardingFile); err != nil || !st.ModTime().Equal(past) {
+		t.Fatalf("expected idempotent SyncLocalConfig to perform 0 writes, mtime=%v want=%v err=%v", st.ModTime(), past, err)
+	}
+
+	// Switch consumer -> PayGo succeeds and preserves both tracks.
+	if _, err := p.Switch(ctx, recPayGo.ID, provider.SwitchOptions{}); err != nil {
+		t.Fatalf("Switch to PayGo: %v", err)
+	}
+	regAfterSwitch, _ := p.vault.LoadRegistry()
+	for _, c := range p.Doctor(ctx, regAfterSwitch) {
+		if c.Name == "agy.onboarding" && (c.Status != "ok" || c.Detail != "onboarding tracks synced (consumer, gcp)") {
+			t.Fatalf("unexpected agy.onboarding after switch: %+v", c)
+		}
+	}
+
+	// 4. Symlinked onboarding.json is rejected by SyncOnboardingJSON and flagged as fail by Doctor.
+	if runtime.GOOS != "windows" {
+		targetFile := filepath.Join(home, "outside-onboarding.json")
+		if err := os.WriteFile(targetFile, []byte(wantBothTracks), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p.agyPaths.OnboardingFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetFile, p.agyPaths.OnboardingFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := SyncOnboardingJSON(p.agyPaths.OnboardingFile, AuthMethodGCP); err == nil {
+			t.Fatal("expected SyncOnboardingJSON to reject symlink target")
+		}
+		foundSymlinkFail := false
+		for _, c := range p.Doctor(ctx, regAfterSwitch) {
+			if c.Name == "agy.onboarding" && c.Status == "fail" {
+				foundSymlinkFail = true
+			}
+		}
+		if !foundSymlinkFail {
+			t.Fatal("expected Doctor fail on symlinked onboarding.json")
+		}
+		if err := os.Remove(p.agyPaths.OnboardingFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.agyPaths.OnboardingFile, []byte(wantBothTracks), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 5. Login seeds live onboarding.json into temp HOME and syncs new track into live onboarding.json even with Activate=false.
+	if runtime.GOOS != "windows" {
+		// Reset live onboarding to consumer-only, then run Login(GCP=true, Activate=false).
+		if err := os.WriteFile(p.agyPaths.OnboardingFile, []byte(wantAfterCapture), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seedObservedPath := filepath.Join(t.TempDir(), "observed-seed.json")
+		fakeLoginBin := filepath.Join(t.TempDir(), "fake-agy-login-onb")
+		loginScript := "#!/bin/sh\nset -e\ncp \"$HOME/.gemini/antigravity-cli/cache/onboarding.json\" \"" + seedObservedPath + "\"\ncat > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified\" <<'EOF'\n{\"token\":{\"access_token\":\"ya29.login-gcp\",\"refresh_token\":\"1//login-gcp\",\"token_type\":\"Bearer\"},\"auth_method\":\"gcp\",\"unified\":true,\"id_token_email\":\"login-gcp@example.com\"}\nEOF\n: > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session\"\n"
+		if err := os.WriteFile(fakeLoginBin, []byte(loginScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p.SetAgyBin(fakeLoginBin)
+		if _, err := p.Login(ctx, provider.LoginOptions{GCP: true, ProjectID: "login-proj", Region: "global", Alias: "login-gcp", Activate: false}); err != nil {
+			t.Fatalf("Login GCP: %v", err)
+		}
+		seededBytes, err := os.ReadFile(seedObservedPath)
+		if err != nil {
+			t.Fatalf("expected live onboarding.json seeded into isolated login temp HOME: %v", err)
+		}
+		if string(seededBytes) != wantAfterCapture {
+			t.Fatalf("seeded login onboarding.json =\n%s\nwant:\n%s", string(seededBytes), wantAfterCapture)
+		}
+		afterLoginOnb, err := os.ReadFile(p.agyPaths.OnboardingFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterLoginOnb) != wantBothTracks {
+			t.Fatalf("live onboarding.json after Login(Activate=false) =\n%s\nwant:\n%s", string(afterLoginOnb), wantBothTracks)
+		}
+
+		// 6. Isolated `subhop run agy` seeds cache/onboarding.json inside the isolated profile HOME.
+		runObservedPath := filepath.Join(t.TempDir(), "observed-run-onb.json")
+		fakeRunBin := filepath.Join(t.TempDir(), "fake-agy-run-onb")
+		runScript := "#!/bin/sh\nset -e\ncp \"$HOME/.gemini/antigravity-cli/cache/onboarding.json\" \"" + runObservedPath + "\"\n"
+		if err := os.WriteFile(fakeRunBin, []byte(runScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p.SetAgyBin(fakeRunBin)
+		exitCode, err := p.Run(ctx, recPayGo, provider.RunOptions{Args: []string{"-p", "hi"}})
+		if err != nil || exitCode != 0 {
+			t.Fatalf("Run isolated PayGo: exit=%d err=%v", exitCode, err)
+		}
+		runOnbBytes, err := os.ReadFile(runObservedPath)
+		if err != nil {
+			t.Fatalf("expected cache/onboarding.json seeded inside isolated Run profile: %v", err)
+		}
+		if string(runOnbBytes) != wantBothTracks {
+			t.Fatalf("isolated Run onboarding.json =\n%s\nwant:\n%s", string(runOnbBytes), wantBothTracks)
+		}
 	}
 }

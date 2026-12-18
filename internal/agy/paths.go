@@ -22,6 +22,7 @@ type AgyPaths struct {
 	// marker; it ignores UnifiedSessionFile (the v1.5.31 location).
 	UnifiedSessionMarker string
 	SettingsFile         string
+	OnboardingFile       string
 	InstallIDFile        string
 	IDETokenFile         string
 	JetskiTokenFile      string
@@ -55,6 +56,7 @@ func ResolveAgyPaths(home, dataDir string) AgyPaths {
 		UnifiedSessionFile:   tokenFile + "-unified-session",
 		UnifiedSessionMarker: unifiedMarker,
 		SettingsFile:         filepath.Join(cliDir, "settings.json"),
+		OnboardingFile:       filepath.Join(cliDir, "cache", "onboarding.json"),
 		InstallIDFile:        filepath.Join(cliDir, "installation_id"),
 		IDETokenFile:         filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
 		JetskiTokenFile:      filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),

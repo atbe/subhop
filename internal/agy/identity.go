@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -168,4 +169,177 @@ func CheckSettingsGCPConsistency(settingsPath string, tf TokenFile) (bool, strin
 		return false, "consumer account active but stale gcp block present in settings.json"
 	}
 	return true, "consumer settings synced (no gcp block)"
+}
+
+func resolveOnboardingTracks(authMethods []string) (wantConsumer, wantEnterprise bool) {
+	for _, m := range authMethods {
+		trimmed := strings.ToLower(strings.TrimSpace(m))
+		if trimmed == "" {
+			continue
+		}
+		switch trimmed {
+		case AuthMethodGCP, "adc", "wif", "gateway":
+			wantEnterprise = true
+		default:
+			wantConsumer = true
+		}
+	}
+	return wantConsumer, wantEnterprise
+}
+
+func jsonBoolTrue(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
+}
+
+// SyncOnboardingJSON ensures ~/.gemini/antigravity-cli/cache/onboarding.json
+// marks the onboarding and Terms of Service flags complete for every requested
+// auth track ("consumer" -> consumerOnboardingComplete + onboardingComplete,
+// "gcp" -> enterpriseOnboardingComplete) while preserving all unrelated keys.
+// It is a zero-write no-op when all requested flags are already set to true.
+func SyncOnboardingJSON(onboardingPath string, authMethods ...string) error {
+	if strings.TrimSpace(onboardingPath) == "" {
+		return nil
+	}
+	wantConsumer, wantEnterprise := resolveOnboardingTracks(authMethods)
+	if !wantConsumer && !wantEnterprise {
+		return nil
+	}
+	if err := store.CheckRegularOrAbsent(onboardingPath); err != nil {
+		return fmt.Errorf("validate agy onboarding.json: %w", err)
+	}
+
+	var doc map[string]any
+	raw, err := store.ReadFileNoFollow(onboardingPath, 1<<20)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read agy onboarding.json: %w", err)
+		}
+		doc = make(map[string]any)
+	} else if len(bytes.TrimSpace(raw)) == 0 {
+		doc = make(map[string]any)
+	} else {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("parse agy onboarding.json: %w", err)
+		}
+		if doc == nil {
+			doc = make(map[string]any)
+		}
+	}
+
+	changed := false
+	if wantConsumer {
+		if !jsonBoolTrue(doc["consumerOnboardingComplete"]) {
+			doc["consumerOnboardingComplete"] = true
+			changed = true
+		}
+		if !jsonBoolTrue(doc["onboardingComplete"]) {
+			doc["onboardingComplete"] = true
+			changed = true
+		}
+	}
+	if wantEnterprise {
+		if !jsonBoolTrue(doc["enterpriseOnboardingComplete"]) {
+			doc["enterpriseOnboardingComplete"] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode agy onboarding.json: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	return store.WriteFileAtomic(onboardingPath, encoded, 0o600)
+}
+
+// NeedsOnboardingSync performs a lock-free read-only check reporting whether
+// SyncOnboardingJSON would update onboardingPath (or surface a path/parse error).
+func NeedsOnboardingSync(onboardingPath string, authMethods ...string) (bool, string) {
+	if strings.TrimSpace(onboardingPath) == "" {
+		return false, ""
+	}
+	wantConsumer, wantEnterprise := resolveOnboardingTracks(authMethods)
+	if !wantConsumer && !wantEnterprise {
+		return false, ""
+	}
+	if err := store.CheckRegularOrAbsent(onboardingPath); err != nil {
+		return true, fmt.Sprintf("invalid onboarding.json path: %v", err)
+	}
+	raw, err := store.ReadFileNoFollow(onboardingPath, 1<<20)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, "cache/onboarding.json missing"
+		}
+		return true, fmt.Sprintf("unreadable onboarding.json: %v", err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true, "cache/onboarding.json is empty"
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return true, "corrupt cache/onboarding.json"
+	}
+	var missing []string
+	if wantConsumer && (!jsonBoolTrue(doc["consumerOnboardingComplete"]) || !jsonBoolTrue(doc["onboardingComplete"])) {
+		missing = append(missing, "consumerOnboardingComplete")
+	}
+	if wantEnterprise && !jsonBoolTrue(doc["enterpriseOnboardingComplete"]) {
+		missing = append(missing, "enterpriseOnboardingComplete")
+	}
+	if len(missing) > 0 {
+		return true, "missing " + strings.Join(missing, ", ") + " in cache/onboarding.json"
+	}
+	return false, ""
+}
+
+// CheckOnboardingConsistency returns (ok, detail) verifying cache/onboarding.json
+// satisfies Antigravity CLI's per-track IsComplete check for all authMethods so
+// cross-track switches (consumer <-> GCP PayGo) never block on Terms of Service prompts.
+func CheckOnboardingConsistency(onboardingPath string, authMethods ...string) (bool, string) {
+	if strings.TrimSpace(onboardingPath) == "" {
+		return true, "onboarding path unset"
+	}
+	wantConsumer, wantEnterprise := resolveOnboardingTracks(authMethods)
+	if !wantConsumer && !wantEnterprise {
+		return true, "no agy auth tracks registered"
+	}
+	if err := store.CheckRegularOrAbsent(onboardingPath); err != nil {
+		return false, fmt.Sprintf("invalid onboarding.json: %v", err)
+	}
+	raw, err := store.ReadFileNoFollow(onboardingPath, 1<<20)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "cache/onboarding.json missing for active/saved auth track(s)"
+		}
+		return false, fmt.Sprintf("unreadable onboarding.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return false, fmt.Sprintf("corrupt onboarding.json: %v", err)
+	}
+
+	var missing []string
+	var synced []string
+	if wantConsumer {
+		if jsonBoolTrue(doc["consumerOnboardingComplete"]) || jsonBoolTrue(doc["onboardingComplete"]) {
+			synced = append(synced, AuthMethodConsumer)
+		} else {
+			missing = append(missing, "consumerOnboardingComplete")
+		}
+	}
+	if wantEnterprise {
+		if jsonBoolTrue(doc["enterpriseOnboardingComplete"]) {
+			synced = append(synced, AuthMethodGCP)
+		} else {
+			missing = append(missing, "enterpriseOnboardingComplete")
+		}
+	}
+	if len(missing) > 0 {
+		return false, fmt.Sprintf("cache/onboarding.json missing %s (cross-track switches will prompt to accept ToS)", strings.Join(missing, ", "))
+	}
+	return true, fmt.Sprintf("onboarding tracks synced (%s)", strings.Join(synced, ", "))
 }
