@@ -4,6 +4,13 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.10.4
+
+- Sync Antigravity (`agy` v1.6+) per-track onboarding and Terms of Service flags in `~/.gemini/antigravity-cli/cache/onboarding.json` and guard reload against ToS/onboarding prompts (#22):
+  - Atomically merge `consumerOnboardingComplete` + `onboardingComplete` (consumer track) and `enterpriseOnboardingComplete` (`gcp`/`adc`/`wif`/`gateway` track) with `0600` permissions, symlink rejection, and zero-write no-op when already synced, preserving all unrelated keys (`previousAuthMethod`, `cliTheme`, etc.).
+  - Sync `cache/onboarding.json` across `CaptureLive`, `Login` (including `--no-activate` and pre-seeding temp `HOME` during `--method native`), `Switch` (same-account fast path and journaled `agy_onboarding` rollback/roll-forward recovery), isolated `subhop run agy` profiles, `subhop init`, `subhop auto tick`, and `subhop doctor --fix [--dry-run]`, plus added the `agy.onboarding` doctor check and `0600` permission target.
+  - Classified Antigravity Terms of Service and color-scheme onboarding screens in `internal/mux` as `StateOther` (`agy onboarding/terms prompt`) after exit-banner and active conversation checks, refusing shell command injection and surfacing explicit timeout blockers on stalled relaunches.
+
 ## v0.10.3
 
 - Write, journal, detect, and clear the Antigravity (`agy`) v1.5.32+ unified session marker (`~/.gemini/antigravity-unified-session`) alongside the v1.5.31 marker (`antigravity-oauth-token-unified-session`) (#21):
