@@ -4,6 +4,14 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.10.5
+
+- Fix Antigravity (`agy` v1.6+) quota-limit modal detection, verified modal dismissal, and `subhop auto` quota-fetch resilience (#23):
+  - Recognized `agy` v1.6+ quota-exhausted banners (`△`/`⚠` `You've reached your <plan> quota limit`, `argon_insufficient_credits`) and bottom `Quota limit reached` / `Add AI credits` dialogs as `StateStalled` with `ModalOpen: true`, while locating the input box above the modal, expanding narrow-terminal wrapped warning extraction, and recognizing `Orchestrator (...) · xhigh` model footers.
+  - Replaced blind Escape sleeps in `ReloadPane` with `dismissOpenModal`: polls briefly for the first Escape to clear slow TUI redraws (avoiding double-Escape Rewind triggers), retries once if still open, and refuses to send `/exit` (`ExitSent: false`) if a strict blocking modal remains open; formally verified via `specs/ReloadHandoff.tla` (`VerifyModalDismiss` + `ReloadHandoffBuggyModalExit.cfg`).
+  - Prevented active-account timeout starvation in `subhop auto tick` by prioritizing active accounts ahead of inactive accounts in `loadQuotas`, extending `auto tick` quota fetch timeout to 15s, bounding `agy usage --json` subprocess execution (half of remaining context, capped at 5s, with `cmd.WaitDelay = 200ms` so child processes cannot block pipe drain) so the remote API fallback always has budget, and using a detached 2s context with `UsageCache.ReleaseLease` on cancellation so leases never strand or record spurious error backoff.
+  - Changed failed healthy-tick pane reload suppression in `internal/autofailover` from a 24h TTL (`PaneReloadTTL`) to a 15m self-healing cooldown (`PaneReloadFailureCooldown`) while preserving `FailedAttempts` at cap and keeping the 24h TTL for successfully reloaded panes.
+
 ## v0.10.4
 
 - Sync Antigravity (`agy` v1.6+) per-track onboarding and Terms of Service flags in `~/.gemini/antigravity-cli/cache/onboarding.json` and guard reload against ToS/onboarding prompts (#22):
