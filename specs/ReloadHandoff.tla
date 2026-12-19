@@ -16,13 +16,15 @@ CONSTANTS
     PreserveWrapperFlags, \* TRUE: recognize caskroom/wrapper argv and preserve original startup flags
     StrictUUIDAndQuoting, \* TRUE: reject non-UUID / shell metacharacters before SendText
     RecoverExitedPane,    \* TRUE: recover pane after /exit on UUID wrap/miss, late exit, or relaunch fail
-    VerifyExitAndRelaunch \* TRUE: clear/retry partial /exit (`> it`), retry swallowed relaunch, persist RecoverExited
+    VerifyExitAndRelaunch,\* TRUE: clear/retry partial /exit (`> it`), retry swallowed relaunch, persist RecoverExited
+    VerifyModalDismiss    \* TRUE: verify blocking modal cleared after Escape before sending /exit
 
 PaneKinds == {
     "idle",
     "idle_quota_text",
     "stalled",
     "stalled_drawer",
+    "stalled_quota_modal",
     "busy",
     "busy_quota_text",
     "busy_subagents",
@@ -54,6 +56,7 @@ VARIABLES
     activeAccount,        \* {"A", "B"}: live account on disk
     switchInFlight,       \* BOOLEAN: concurrent `subhop use` currently mutating credentials
     step,                 \* "init" | "inspected" | "dismissed_modal" | "sent_exit" | "exited_shell" | "late_exited_pending" | "done" | "skipped" | "failed"
+    modalStuck,           \* BOOLEAN: fault injection where blocking modal stays open after Escape
     exitOutcome,          \* ExitOutcomes: fault injection for /exit
     relaunchOutcome,      \* RelaunchOutcomes: fault injection for relaunch
     exitAttempts,         \* 0..2
@@ -69,15 +72,16 @@ VARIABLES
     shellInjected,        \* BOOLEAN: safety violation flag
     orphanedExited,       \* BOOLEAN: safety violation flag (left bare shell after we exited agy)
     hijackedActiveShell,  \* BOOLEAN: safety violation flag (typed relaunch into active user shell)
-    injectedIntoBootingTUI \* BOOLEAN: safety violation flag (double-sent relaunch into booting TUI)
+    injectedIntoBootingTUI,\* BOOLEAN: safety violation flag (double-sent relaunch into booting TUI)
+    sentExitIntoModal     \* BOOLEAN: safety violation flag (sent /exit into un-dismissed blocking modal)
 
 vars == <<
     paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-    activeAccount, switchInFlight, step, exitOutcome, relaunchOutcome,
+    activeAccount, switchInFlight, step, modalStuck, exitOutcome, relaunchOutcome,
     exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
     paneRunningAgy, paneAccount, dirtyExitFragment,
     killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
-    hijackedActiveShell, injectedIntoBootingTUI
+    hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal
 >>
 
 IsAgyPane == paneKind # "other"
@@ -90,11 +94,12 @@ Init ==
     /\ forceMode \in BOOLEAN
     /\ includeIdle \in BOOLEAN
     /\ includeSelf \in BOOLEAN
-    /\ paneHasFlags = (paneKind \in {"idle", "idle_quota_text", "stalled", "stalled_drawer", "busy", "busy_quota_text", "busy_subagents", "modal", "self", "wrapper_idle"})
+    /\ paneHasFlags = (paneKind \in {"idle", "idle_quota_text", "stalled", "stalled_drawer", "stalled_quota_modal", "busy", "busy_quota_text", "busy_subagents", "modal", "self", "wrapper_idle"})
     /\ capturedFlags = FALSE
     /\ activeAccount = "A"
     /\ switchInFlight = FALSE
     /\ step = "init"
+    /\ modalStuck \in (IF paneKind \in {"modal", "stalled_quota_modal"} THEN BOOLEAN ELSE {FALSE})
     /\ exitOutcome \in ExitOutcomes
     /\ relaunchOutcome \in RelaunchOutcomes
     /\ exitAttempts = 0
@@ -111,6 +116,7 @@ Init ==
     /\ orphanedExited = FALSE
     /\ hijackedActiveShell = FALSE
     /\ injectedIntoBootingTUI = FALSE
+    /\ sentExitIntoModal = FALSE
 
 \* --- Concurrent `subhop use` mid-reload ---
 
@@ -120,22 +126,22 @@ ConcurrentSwitchStart ==
     /\ step \in {"init", "inspected", "sent_exit", "exited_shell", "late_exited_pending"}
     /\ switchInFlight' = TRUE
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, step, exitOutcome, relaunchOutcome,
+                   activeAccount, step, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
-                   hijackedActiveShell, injectedIntoBootingTUI>>
+                   hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal>>
 
 ConcurrentSwitchCommit ==
     /\ switchInFlight
     /\ switchInFlight' = FALSE
     /\ activeAccount' = "B"
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   step, exitOutcome, relaunchOutcome,
+                   step, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
-                   hijackedActiveShell, injectedIntoBootingTUI>>
+                   hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal>>
 
 \* --- Step 1: Classify pane and capture argv BEFORE sending /exit ---
 
@@ -183,11 +189,11 @@ InspectAndDecide ==
                                 ELSE paneHasFlags
             /\ UNCHANGED killedBusyOrSelf
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags,
-                   activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
+                   activeAccount, switchInFlight, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    restartedIdle, droppedFlags, shellInjected, orphanedExited,
-                   hijackedActiveShell, injectedIntoBootingTUI>>
+                   hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal>>
 
 \* --- Step 2: Interrupt busy pane (only when forceMode) or dismiss modal ---
 
@@ -197,17 +203,27 @@ InterruptOrDismiss ==
        THEN IF forceMode
             THEN \* Interrupt succeeds cleanly -> proceed to send /exit.
                  /\ step' = "dismissed_modal"
-                 /\ UNCHANGED killedBusyOrSelf
+                 /\ UNCHANGED <<killedBusyOrSelf, sentExitIntoModal>>
             ELSE \* Reached here only in buggy mode when busy_quota_text bypassed busy guard!
                  /\ killedBusyOrSelf' = TRUE
                  /\ step' = "dismissed_modal"
-       ELSE IF paneKind = "modal"
-       THEN /\ step' = "dismissed_modal"
-            /\ UNCHANGED killedBusyOrSelf
+                 /\ UNCHANGED sentExitIntoModal
+       ELSE IF paneKind \in {"modal", "stalled_quota_modal"}
+       THEN IF modalStuck
+            THEN IF VerifyModalDismiss
+                 THEN \* Safe: verified blocking modal stayed open after Escape; fail cleanly before /exit.
+                      /\ step' = "failed"
+                      /\ UNCHANGED <<killedBusyOrSelf, sentExitIntoModal>>
+                 ELSE \* Buggy: never verified modal dismissed; proceeds to send /exit into blocking modal!
+                      /\ step' = "dismissed_modal"
+                      /\ sentExitIntoModal' = TRUE
+                      /\ UNCHANGED killedBusyOrSelf
+            ELSE /\ step' = "dismissed_modal"
+                 /\ UNCHANGED <<killedBusyOrSelf, sentExitIntoModal>>
        ELSE /\ step' = "dismissed_modal"
-            /\ UNCHANGED killedBusyOrSelf
+            /\ UNCHANGED <<killedBusyOrSelf, sentExitIntoModal>>
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
+                   activeAccount, switchInFlight, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    restartedIdle, droppedFlags, shellInjected, orphanedExited,
@@ -222,11 +238,11 @@ SendExit ==
     /\ exitAttempts' = 1
     /\ step' = "sent_exit"
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
+                   activeAccount, switchInFlight, modalStuck, exitOutcome, relaunchOutcome,
                    relaunchAttempts, pendingRecover, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    droppedFlags, shellInjected, orphanedExited,
-                   hijackedActiveShell, injectedIntoBootingTUI>>
+                   hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal>>
 
 \* --- Step 4: Wait for /exit, handle dropped /exit chars, and parse conversation UUID ---
 
@@ -305,9 +321,9 @@ WaitForExit ==
                     /\ orphanedExited' = TRUE
                     /\ UNCHANGED <<exitAttempts, pendingRecover, dirtyExitFragment, shellInjected>>
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, switchInFlight, exitOutcome, relaunchOutcome, relaunchAttempts,
+                   activeAccount, switchInFlight, modalStuck, exitOutcome, relaunchOutcome, relaunchAttempts,
                    userActiveInShell, paneAccount, killedBusyOrSelf, restartedIdle, droppedFlags,
-                   hijackedActiveShell, injectedIntoBootingTUI>>
+                   hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal>>
 
 \* --- User may take over the shell before catch-up recovery runs ---
 
@@ -316,11 +332,11 @@ UserTakesOverShell ==
     /\ ~userActiveInShell
     /\ userActiveInShell' = TRUE
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, switchInFlight, step, exitOutcome, relaunchOutcome,
+                   activeAccount, switchInFlight, step, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, pendingRecover,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
-                   hijackedActiveShell, injectedIntoBootingTUI>>
+                   hijackedActiveShell, injectedIntoBootingTUI, sentExitIntoModal>>
 
 \* --- Catch-up tick recovers a pane that finished exiting after ExitTimeout ---
 
@@ -340,11 +356,11 @@ CatchUpRecoverExited ==
        ELSE /\ step' = "exited_shell"
             /\ UNCHANGED hijackedActiveShell
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
+                   activeAccount, switchInFlight, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, relaunchAttempts, userActiveInShell,
                    paneRunningAgy, paneAccount, dirtyExitFragment,
                    killedBusyOrSelf, restartedIdle, droppedFlags, shellInjected, orphanedExited,
-                   injectedIntoBootingTUI>>
+                   injectedIntoBootingTUI, sentExitIntoModal>>
 
 \* --- Step 5: Relaunch agy (waiting for any in-flight `subhop use` switch to settle first) ---
 
@@ -394,9 +410,9 @@ RelaunchAttempt ==
             /\ step' = "done"
             /\ UNCHANGED <<orphanedExited, injectedIntoBootingTUI>>
     /\ UNCHANGED <<paneKind, forceMode, includeIdle, includeSelf, paneHasFlags, capturedFlags,
-                   activeAccount, switchInFlight, exitOutcome, relaunchOutcome,
+                   activeAccount, switchInFlight, modalStuck, exitOutcome, relaunchOutcome,
                    exitAttempts, pendingRecover, userActiveInShell, dirtyExitFragment,
-                   killedBusyOrSelf, restartedIdle, shellInjected, hijackedActiveShell>>
+                   killedBusyOrSelf, restartedIdle, shellInjected, hijackedActiveShell, sentExitIntoModal>>
 
 \* Terminal stuttering step (prevents spurious finite-run deadlock in TLC/everystate).
 TerminalStutter ==
@@ -452,5 +468,9 @@ NeverInjectIntoBootingTUI ==
 \* 8. Never restart an idle (non-working) pane without --include-idle / --all.
 NeverRestartIdleWithoutFlag ==
     ~restartedIdle
+
+\* 9. Never send /exit into an un-dismissed blocking modal (e.g. quota limit dialog).
+NeverSendExitIntoBlockingModal ==
+    ~sentExitIntoModal
 
 ====

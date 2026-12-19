@@ -186,13 +186,14 @@ type Report struct {
 }
 
 var (
-	ansiPattern       = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	strictUUIDRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	convLinePattern   = regexp.MustCompile(`^\s*agy\s+--conversation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$`)
-	agyResumePrefixRe = regexp.MustCompile(`(?i)^\s*agy\s+--conversation=`)
-	activeSubagentsRe = regexp.MustCompile(`(?i)\b[1-9]\d*\s+subagent(?:\(s\)|s)?\b`)
-	horizontalRule    = strings.Repeat("─", 10)
-	brailleSpinners   = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⡿⣟⣯⣷⣾⣽⣻⢿"
+	ansiPattern              = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	strictUUIDRe             = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	convLinePattern          = regexp.MustCompile(`^\s*agy\s+--conversation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$`)
+	agyResumePrefixRe        = regexp.MustCompile(`(?i)^\s*agy\s+--conversation=`)
+	activeSubagentsRe        = regexp.MustCompile(`(?i)\b[1-9]\d*\s+subagent(?:\(s\)|s)?\b`)
+	youveReachedQuotaLimitRe = regexp.MustCompile(`(?i)\byou(?:'|\x{2019})?ve reached your\b.{0,48}\bquota limit\b`)
+	horizontalRule           = strings.Repeat("─", 10)
+	brailleSpinners          = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⡿⣟⣯⣷⣾⣽⣻⢿"
 )
 
 // Open returns a Multiplexer for kind ("auto", "rex", or "tmux").
@@ -398,15 +399,20 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 	hasSubagents := hasActiveAgySubagents(drawerLines, subagentFooter)
 
 	quotaWindow := extractAgyTrailingTurnLines(lines, box, hasInputBox)
-	hasQuotaStall := isQuotaStalled(quotaWindow)
-	hasHardQuotaStall := isHardQuotaStalled(quotaWindow)
+	quotaModalWindow := drawerLines
+	if !hasInputBox {
+		quotaModalWindow = tailSlice(lines, 16)
+	}
+	hasQuotaModal := isAgyQuotaModal(quotaModalWindow)
+	hasQuotaStall := isQuotaStalled(quotaWindow) || hasQuotaModal
+	hasHardQuotaStall := isHardQuotaStalled(quotaWindow) || hasQuotaModal
 
 	// Reject Claude Code panes that share "? for shortcuts" / horizontal rules without agy chrome.
 	if isClaudeCodeScreen(bottom) && !hasAgyHeader(tail) && !hasAgyModelIndicator(footerLines) {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "claude code pane (not agy)"}
 	}
 
-	isAgy := hasShortcuts || hasCancel || hasStrictModalClose || ((hasModalClose || hasInputBox) && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss))
+	isAgy := hasShortcuts || hasCancel || hasStrictModalClose || hasQuotaModal || ((hasModalClose || hasInputBox) && (hasModel || hasToastDismiss || hasAgyHeader(tail))) || (hasQuotaStall && (hasModel || hasInputBox || hasToastDismiss))
 
 	if !isAgy {
 		return PaneAnalysis{State: StateOther, ScreenState: StateOther, Reason: "not an agy pane"}
@@ -414,7 +420,7 @@ func ClassifyPane(pane Pane, capture string) PaneAnalysis {
 
 	var screenState PaneState
 	var reason string
-	modalOpen := hasModalClose || hasToastDismiss
+	modalOpen := hasModalClose || hasToastDismiss || hasQuotaModal
 	surveyOpen := hasFeedbackSurvey
 	backgroundBusy := false
 
@@ -536,8 +542,10 @@ func hasModelIndicator(lines []string) bool {
 	for _, line := range lines {
 		low := strings.ToLower(line)
 		if strings.Contains(low, "gemini ") ||
+			strings.Contains(low, "orchestrator (") ||
 			strings.Contains(low, "claude ") ||
 			strings.Contains(low, "gpt-") ||
+			strings.Contains(low, "· xhigh") ||
 			strings.Contains(low, "· high") ||
 			strings.Contains(low, "· medium") ||
 			strings.Contains(low, "· low") {
@@ -551,6 +559,8 @@ func hasAgyModelIndicator(lines []string) bool {
 	for _, line := range lines {
 		low := strings.ToLower(line)
 		if strings.Contains(low, "gemini ") ||
+			strings.Contains(low, "orchestrator (") ||
+			strings.Contains(low, "· xhigh") ||
 			strings.Contains(low, "· high") ||
 			strings.Contains(low, "· medium") ||
 			strings.Contains(low, "· low") {
@@ -558,6 +568,16 @@ func hasAgyModelIndicator(lines []string) bool {
 		}
 	}
 	return false
+}
+
+func isAgyQuotaModal(lines []string) bool {
+	if len(lines) == 0 || !hasAgyModalFooter(lines) {
+		return false
+	}
+	if containsAnyFold(lines, "quota limit reached", "antigravity cli  quota limit reached", "antigravity cli quota limit reached") {
+		return true
+	}
+	return containsAnyFold(lines, "add ai credits") && containsAnyFold(lines, "wait until quota resets")
 }
 
 func isClaudeCodeScreen(lines []string) bool {
@@ -620,7 +640,7 @@ func findAgyInputBox(lines []string) (agyInputBox, bool) {
 	if len(lines) < 3 {
 		return agyInputBox{}, false
 	}
-	start := len(lines) - 24
+	start := len(lines) - 36
 	if start < 0 {
 		start = 0
 	}
@@ -635,6 +655,7 @@ func findAgyInputBox(lines []string) (agyInputBox, bool) {
 	}
 
 	footerLines := filterAgyFooterLines(tailSlice(lines, 3))
+	hasStrictModal := hasAgyStrictModalFooter(footerLines)
 	hasFooter := containsAnyFold(footerLines, "? for shortcuts", "esc to cancel") || hasAgyModalFooter(footerLines) || hasModelIndicator(footerLines)
 
 	for r := len(rules) - 1; r >= 1; r-- {
@@ -644,19 +665,39 @@ func findAgyInputBox(lines []string) (agyInputBox, bool) {
 			continue
 		}
 		below := lines[bot+1:]
-		if len(below) > 16 {
+		modalBelow := hasStrictModal || isAgyQuotaModal(below)
+		maxBelow := 16
+		if modalBelow {
+			maxBelow = 24
+		}
+		if len(below) > maxBelow {
 			continue
 		}
 		if len(below) > 2 {
-			allChrome := true
-			for k, bl := range below {
-				if !isAgyBottomChromeLine(bl, len(below)-1-k, hasFooter) {
-					allChrome = false
-					break
+			if modalBelow {
+				validModal := true
+				for _, bl := range below {
+					trimmed := strings.TrimSpace(bl)
+					if isShellPromptContent(strings.TrimSpace(strings.TrimPrefix(trimmed, ">"))) ||
+						strings.Contains(trimmed, "Resume with -c") {
+						validModal = false
+						break
+					}
 				}
-			}
-			if !allChrome {
-				continue
+				if !validModal {
+					continue
+				}
+			} else {
+				allChrome := true
+				for k, bl := range below {
+					if !isAgyBottomChromeLine(bl, len(below)-1-k, hasFooter) {
+						allChrome = false
+						break
+					}
+				}
+				if !allChrome {
+					continue
+				}
 			}
 		}
 		for j := top + 1; j < bot; j++ {
@@ -780,8 +821,8 @@ func extractAgyTrailingTurnLines(lines []string, box agyInputBox, hasBox bool) [
 	if !hasBox {
 		return appendWrappedWarningLines(tailSlice(lines, 10))
 	}
-	const maxScan = 24
-	const maxContent = 8
+	const maxScan = 36
+	const maxContent = 14
 	minIdx := box.topRule - maxScan
 	if minIdx < 0 {
 		minIdx = 0
@@ -810,6 +851,14 @@ func extractAgyTrailingTurnLines(lines []string, box agyInputBox, hasBox bool) [
 	return appendWrappedWarningLines(out)
 }
 
+func isWarningBannerStart(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "⚠") || strings.HasPrefix(trimmed, "△") || strings.HasPrefix(trimmed, "▲") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(trimmed), "error:")
+}
+
 // appendWrappedWarningLines joins soft-wrapped continuation lines following a warning/error
 // banner so narrow terminals wrapping phrases like "Individual quota\nreached" still match.
 func appendWrappedWarningLines(lines []string) []string {
@@ -819,8 +868,7 @@ func appendWrappedWarningLines(lines []string) []string {
 	out := make([]string, 0, len(lines)+2)
 	out = append(out, lines...)
 	for i := 0; i < len(lines); i++ {
-		low := strings.ToLower(strings.TrimSpace(lines[i]))
-		if !strings.HasPrefix(lines[i], "⚠") && !strings.HasPrefix(low, "error:") {
+		if !isWarningBannerStart(lines[i]) {
 			continue
 		}
 		var b strings.Builder
@@ -828,8 +876,7 @@ func appendWrappedWarningLines(lines []string) []string {
 		joined := false
 		for j := i + 1; j < len(lines); j++ {
 			next := strings.TrimSpace(lines[j])
-			nextLow := strings.ToLower(next)
-			if next == "" || strings.HasPrefix(next, "⚠") || strings.HasPrefix(next, "●") || strings.HasPrefix(next, ">") || strings.HasPrefix(nextLow, "error:") {
+			if next == "" || isWarningBannerStart(next) || strings.HasPrefix(next, "●") || strings.HasPrefix(next, ">") {
 				break
 			}
 			b.WriteByte(' ')
@@ -883,7 +930,19 @@ func isSpinnerLine(line string) bool {
 	return strings.ContainsRune(brailleSpinners, first)
 }
 
+func matchesYouveReachedQuotaLimit(lines []string) bool {
+	for _, line := range lines {
+		if youveReachedQuotaLimitRe.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
 func isHardQuotaStalled(lines []string) bool {
+	if matchesYouveReachedQuotaLimit(lines) {
+		return true
+	}
 	return containsAnyFold(
 		lines,
 		"resource_exhausted",
@@ -891,6 +950,9 @@ func isHardQuotaStalled(lines []string) bool {
 		"exhausted your capacity",
 		"capacity exhausted",
 		"individual quota reached",
+		"argon_insufficient_credits",
+		"antigravity cli  quota limit reached",
+		"antigravity cli quota limit reached",
 		"error: quota exceeded",
 		"quota exhausted",
 		"out of quota",
@@ -899,6 +961,9 @@ func isHardQuotaStalled(lines []string) bool {
 }
 
 func isQuotaStalled(lines []string) bool {
+	if matchesYouveReachedQuotaLimit(lines) {
+		return true
+	}
 	return containsAnyFold(
 		lines,
 		"quota exceeded",
@@ -906,6 +971,7 @@ func isQuotaStalled(lines []string) bool {
 		"quota limit reached",
 		"quota limit exceeded",
 		"individual quota reached",
+		"argon_insufficient_credits",
 		"hit your quota",
 		"model quota exceeded",
 		"model quota exhausted",
@@ -1287,33 +1353,17 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 
 	// Step 2: Dismiss any open modal, toast, or feedback survey before typing /exit.
-	// Only retry a second Escape when a real blocking modal remains open without an
-	// active "? for shortcuts" composer footer, so a lingering toast paired with a
-	// ticking task drawer timer never triggers agy's double-Escape Rewind modal.
+	// Wait briefly for the first Escape to render before considering a second Escape
+	// (so slow TUI redraws never trigger agy's double-Escape Rewind modal), and refuse
+	// to send /exit into an un-dismissed strict blocking modal (such as the quota modal).
 	if curAnalysis.ModalOpen || curAnalysis.SurveyOpen {
-		if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
+		dismissedCap, derr := dismissOpenModal(ctx, m, pane, curCap, opts)
+		if derr != nil {
 			res.Status = StatusFailed
-			res.Error = fmt.Sprintf("dismiss modal: %v", err)
+			res.Error = derr.Error()
 			return res
 		}
-		if err := sleepCtx(ctx, opts.SettleDelay); err != nil {
-			res.Status = StatusFailed
-			res.Error = err.Error()
-			return res
-		}
-		if refreshed, rerr := m.Capture(ctx, pane.ID); rerr == nil {
-			curCap = refreshed
-			afterEsc := classifyPaneForProvider(opts.Provider, pane, curCap)
-			promptActive := normalizeMuxProvider(opts.Provider) != "codex" &&
-				containsAnyFold(filterAgyFooterLines(tailSlice(nonEmptyLines(curCap), 3)), "? for shortcuts")
-			if afterEsc.ModalOpen && !promptActive {
-				_ = m.SendKey(ctx, pane.ID, KeyEscape)
-				_ = sleepCtx(ctx, opts.SettleDelay)
-				if refreshed2, rerr2 := m.Capture(ctx, pane.ID); rerr2 == nil {
-					curCap = refreshed2
-				}
-			}
-		}
+		curCap = dismissedCap
 	}
 
 	// Step 3: Record pre-exit conversation-ID watermark and send /exit + Enter.
@@ -1510,6 +1560,94 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 			return capText, an, fmt.Errorf("busy pane did not interrupt to idle within %s", waitLimit)
 		}
 	}
+}
+
+func hasBlockingAgyModal(prov, capture string) bool {
+	if normalizeMuxProvider(prov) == "codex" {
+		return false
+	}
+	lines := nonEmptyLines(capture)
+	if hasAgyStrictModalFooter(filterAgyFooterLines(tailSlice(lines, 4))) {
+		return true
+	}
+	box, hasBox := findAgyInputBox(lines)
+	modalWindow := tailSlice(lines, 16)
+	if hasBox {
+		modalWindow = lines[box.botRule+1:]
+	}
+	return isAgyQuotaModal(modalWindow)
+}
+
+func isAgyPromptReady(prov, capture string) bool {
+	if normalizeMuxProvider(prov) == "codex" {
+		return false
+	}
+	return containsAnyFold(filterAgyFooterLines(tailSlice(nonEmptyLines(capture), 3)), "? for shortcuts")
+}
+
+func dismissOpenModal(ctx context.Context, m Multiplexer, pane Pane, curCap string, opts ReloadOptions) (string, error) {
+	modalWait := opts.ExitTimeout / 4
+	if modalWait > 2*time.Second {
+		modalWait = 2 * time.Second
+	}
+	if minWait := 2 * opts.SettleDelay; modalWait < minWait {
+		modalWait = minWait
+	}
+	pollInterval := opts.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = 25 * time.Millisecond
+	}
+
+	waitForModalClear := func(capText string) (string, PaneAnalysis, bool, error) {
+		deadline := time.Now().Add(modalWait)
+		latest := capText
+		for {
+			if refreshed, rerr := m.Capture(ctx, pane.ID); rerr == nil {
+				latest = refreshed
+			}
+			an := classifyPaneForProvider(opts.Provider, pane, latest)
+			promptActive := isAgyPromptReady(opts.Provider, latest)
+			if (!an.ModalOpen || promptActive) && !hasBlockingAgyModal(opts.Provider, latest) {
+				return latest, an, promptActive, nil
+			}
+			if !time.Now().Before(deadline) {
+				return latest, an, promptActive, nil
+			}
+			step := pollInterval
+			if rem := time.Until(deadline); rem < step {
+				step = rem
+			}
+			if step > 0 {
+				if err := sleepCtx(ctx, step); err != nil {
+					return latest, an, promptActive, err
+				}
+			}
+		}
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := m.SendKey(ctx, pane.ID, KeyEscape); err != nil {
+			return curCap, fmt.Errorf("dismiss modal: %w", err)
+		}
+		if err := sleepCtx(ctx, opts.SettleDelay); err != nil {
+			return curCap, err
+		}
+		var afterEsc PaneAnalysis
+		var promptActive bool
+		var err error
+		curCap, afterEsc, promptActive, err = waitForModalClear(curCap)
+		if err != nil {
+			return curCap, err
+		}
+		if (!afterEsc.ModalOpen || promptActive) && !hasBlockingAgyModal(opts.Provider, curCap) {
+			return curCap, nil
+		}
+	}
+
+	if hasBlockingAgyModal(opts.Provider, curCap) {
+		return curCap, fmt.Errorf("blocking modal remained open after Escape; refusing to send /exit into modal")
+	}
+	return curCap, nil
 }
 
 var agyModePlaceholders = []string{

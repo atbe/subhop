@@ -1211,3 +1211,74 @@ func TestAutoTickHealsStaleTokenClobberDuringCooldownAndBeforeRelaunch(t *testin
 		t.Fatalf("expected failed BeforeRelaunch after /exit to queue RecoverExited for block:stalled-3, pending=%+v", st7.Providers["agy"].PendingReloads)
 	}
 }
+
+func TestLoadQuotasPrioritizesActiveAccount(t *testing.T) {
+	h := newHarness(t)
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	// Put 5 inactive accounts BEFORE the active account so without active-first prioritization
+	// the active account would queue behind all 4 initial worker slots.
+	reg.Accounts = nil
+	accts := []store.AccountRecord{
+		{ID: "agy-1", Provider: "agy", Alias: "i1", Email: "i1@example.com"},
+		{ID: "agy-2", Provider: "agy", Alias: "i2", Email: "i2@example.com"},
+		{ID: "agy-3", Provider: "agy", Alias: "i3", Email: "i3@example.com"},
+		{ID: "agy-4", Provider: "agy", Alias: "i4", Email: "i4@example.com"},
+		{ID: "agy-5", Provider: "agy", Alias: "i5", Email: "i5@example.com"},
+		{ID: "agy-active", Provider: "agy", Alias: "active", Email: "active@example.com"},
+	}
+	for _, a := range accts {
+		reg.UpsertAccount(a)
+	}
+	reg.SetActive("agy", "agy-active")
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-active", Email: "active@example.com"}
+
+	// Block all inactive accounts until the active account finishes fetching; if active
+	// were queued behind the first 4 inactive accounts, this would deadlock until timeout.
+	activeDone := make(chan struct{})
+	p80 := 80.0
+	h.agy.quotaFn = func(acct store.AccountRecord) (provider.QuotaSnapshot, error) {
+		if acct.ID == "agy-active" {
+			defer close(activeDone)
+			return provider.QuotaSnapshot{
+				Provider: "agy", AccountID: acct.ID,
+				Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 80}},
+				BindingRemPct: &p80, LimitingGroup: "Gemini 5h",
+			}, nil
+		}
+		select {
+		case <-activeDone:
+		case <-time.After(2 * time.Second):
+			return provider.QuotaSnapshot{}, errors.New("active account was starved behind inactive accounts")
+		}
+		return provider.QuotaSnapshot{
+			Provider: "agy", AccountID: acct.ID,
+			Buckets:       []provider.Bucket{{ID: "gemini-5h", Group: "Gemini 5h", Window: "5h", RemainingPct: 80}},
+			BindingRemPct: &p80, LimitingGroup: "Gemini 5h",
+		}, nil
+	}
+
+	slots, _, warnings := h.app.buildSlotsWithOptions(context.Background(), reg, []provider.Provider{h.agy}, true, quotaFetchOptions{
+		AutoFetch: true,
+		AutoTick:  true,
+	})
+	if len(warnings) > 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if len(slots) != len(accts) {
+		t.Fatalf("expected %d slots, got %d", len(accts), len(slots))
+	}
+	for _, s := range slots {
+		if s.Quota == nil || s.Quota.Error != "" || s.Quota.BindingRemPct == nil {
+			t.Fatalf("slot %s failed or starved: %+v", s.Record.ID, s.Quota)
+		}
+	}
+}

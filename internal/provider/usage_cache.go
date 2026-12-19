@@ -353,6 +353,32 @@ func (c *UsageCache) RecordFailure(ctx context.Context, key, lease, errMsg strin
 	return c.saveUnlocked(doc)
 }
 
+// ReleaseLease clears an active fetch claim owned by lease without recording an error
+// or backoff (for example when the caller's context was cancelled before the request completed).
+func (c *UsageCache) ReleaseLease(ctx context.Context, key, lease string) error {
+	h, err := lock.AcquireFile(ctx, c.lockPath, cacheLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = h.Unlock() }()
+
+	doc, err := c.loadUnlocked()
+	if err != nil {
+		return err
+	}
+	entry, ok := doc.Entries[key]
+	if !ok {
+		return nil
+	}
+	if entry.ClaimOwner != lease {
+		return nil
+	}
+	entry.ClaimUntil = nil
+	entry.ClaimOwner = ""
+	doc.Entries[key] = entry
+	return c.saveUnlocked(doc)
+}
+
 // Get returns the cached QuotaSnapshot for key without mutating leases.
 func (c *UsageCache) Get(ctx context.Context, key string) (*QuotaSnapshot, bool, error) {
 	h, err := lock.AcquireFile(ctx, c.lockPath, cacheLockTimeout)
