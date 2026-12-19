@@ -462,8 +462,22 @@ func TestPaneReloadRecordsPruningAndAccountReset(t *testing.T) {
 		}
 	}
 	RecordPaneReloadFailures(&st, now.Add(5*time.Minute), "agy", "acct-2", []string{"block:flaky"})
+	if rec := st.Providers["agy"].PaneReloads["block:flaky"]; rec.FailedAttempts != MaxPendingReloadAttempts {
+		t.Fatalf("expected FailedAttempts=%d at cap (not zeroed), got %+v", MaxPendingReloadAttempts, rec)
+	}
 	if sup := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(5*time.Minute), "acct-2"); !sup["block:flaky"] {
 		t.Fatalf("block:flaky should be suppressed once MaxPendingReloadAttempts reached, got %+v", st.Providers["agy"].PaneReloads)
+	}
+	// Still suppressed within PaneReloadFailureCooldown, then expires to self-heal while successful reloads stay suppressed.
+	if sup := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(5*time.Minute+PaneReloadFailureCooldown-time.Second), "acct-2"); !sup["block:flaky"] {
+		t.Fatalf("block:flaky should remain suppressed inside PaneReloadFailureCooldown")
+	}
+	afterCooldown := ReloadedPaneIDsForAccount(st.Providers["agy"].PaneReloads, now.Add(5*time.Minute+PaneReloadFailureCooldown+time.Second), "acct-2")
+	if afterCooldown["block:flaky"] {
+		t.Fatalf("block:flaky should expire after PaneReloadFailureCooldown for automatic self-healing")
+	}
+	if !afterCooldown["block:p1"] {
+		t.Fatalf("successful reload block:p1 should remain suppressed past PaneReloadFailureCooldown until PaneReloadTTL")
 	}
 
 	// TTL expiry prunes old entries.

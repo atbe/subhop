@@ -155,6 +155,9 @@ func FetchActiveUsageCLI(ctx context.Context, agyBin, accountID string, now time
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, agyBin, "usage", "--json")
+	// Bound pipe drain after context cancellation so wrapper scripts or child
+	// processes that inherit stdout/stderr cannot hold cmd.Run past the deadline.
+	cmd.WaitDelay = 200 * time.Millisecond
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

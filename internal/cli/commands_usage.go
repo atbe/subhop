@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 const (
 	autoFetchTimeout     = 5 * time.Second
+	autoTickFetchTimeout = 15 * time.Second
 	forceRefreshTimeout  = 15 * time.Second
 	maxQuotaFetchWorkers = 4
 )
@@ -46,6 +48,7 @@ func freshnessForProvider(provName string) time.Duration {
 
 type quotaFetchOptions struct {
 	AutoFetch    bool
+	AutoTick     bool
 	ForceRefresh bool
 	ShowProgress bool
 }
@@ -143,6 +146,8 @@ func (a *App) loadQuotas(
 	timeout := autoFetchTimeout
 	if opts.ForceRefresh {
 		timeout = forceRefreshTimeout
+	} else if opts.AutoTick {
+		timeout = autoTickFetchTimeout
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -172,14 +177,39 @@ func (a *App) loadQuotas(
 		}(t)
 	}
 
-	var staggeredTasks []quotaFetchTask
+	var (
+		activeImmediate   []quotaFetchTask
+		inactiveImmediate []quotaFetchTask
+		activeStaggered   []quotaFetchTask
+		inactiveStaggered []quotaFetchTask
+	)
 	for _, task := range tasks {
 		if task.prov.Name() == "claude" || task.prov.Name() == "codex" {
-			staggeredTasks = append(staggeredTasks, task)
+			if task.isActive {
+				activeStaggered = append(activeStaggered, task)
+			} else {
+				inactiveStaggered = append(inactiveStaggered, task)
+			}
 			continue
 		}
+		if task.isActive {
+			activeImmediate = append(activeImmediate, task)
+		} else {
+			inactiveImmediate = append(inactiveImmediate, task)
+		}
+	}
+	// Prioritize active accounts ahead of inactive accounts so an active account
+	// never queues behind inactive accounts and gets starved by fetch timeout.
+	for _, task := range activeImmediate {
 		launchTask(task)
 	}
+	for _, task := range inactiveImmediate {
+		launchTask(task)
+	}
+
+	staggeredTasks := make([]quotaFetchTask, 0, len(activeStaggered)+len(inactiveStaggered))
+	staggeredTasks = append(staggeredTasks, activeStaggered...)
+	staggeredTasks = append(staggeredTasks, inactiveStaggered...)
 
 	// Stagger consecutive Claude and Codex usage requests per provider so multi-account
 	// setups never burst usage endpoints from one IP in the same millisecond.
@@ -284,12 +314,18 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 	}
 
 	snap, fetchErr := t.prov.FetchQuota(ctx, t.acct, t.isActive)
+	cacheCtx, cacheCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cacheCancel()
 	if fetchErr != nil {
 		msg := ScrubError(fetchErr)
-		is429 := strings.Contains(msg, "429") || strings.Contains(strings.ToLower(msg), "rate limit")
-		_ = a.Cache.RecordFailure(ctx, t.key, lease, msg, is429, 0)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			_ = a.Cache.ReleaseLease(cacheCtx, t.key, lease)
+		} else {
+			is429 := strings.Contains(msg, "429") || strings.Contains(strings.ToLower(msg), "rate limit")
+			_ = a.Cache.RecordFailure(cacheCtx, t.key, lease, msg, is429, 0)
+		}
 		var backoff *time.Time
-		if entry, ok, perr := a.Cache.Peek(ctx, t.key); perr == nil && ok {
+		if entry, ok, perr := a.Cache.Peek(cacheCtx, t.key); perr == nil && ok {
 			backoff = entry.BackoffUntil
 		}
 		if prev, ok := cached[t.key]; ok {
@@ -316,7 +352,7 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 		snap.BindingRemPct = rem
 		snap.LimitingGroup = grp
 	}
-	_ = a.Cache.RecordSuccess(ctx, t.key, lease, snap, t.floor)
+	_ = a.Cache.RecordSuccess(cacheCtx, t.key, lease, snap, t.floor)
 	return &snap, ""
 }
 

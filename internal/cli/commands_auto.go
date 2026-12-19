@@ -428,6 +428,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 	// Strictly obey UsageCache freshness floors and 429 backoff (ForceRefresh=false, no ToolLock held).
 	slots, liveByProv, fetchWarnings := a.buildSlotsWithOptions(ctx, reg, ps, true, quotaFetchOptions{
 		AutoFetch:    true,
+		AutoTick:     true,
 		ForceRefresh: false,
 		ShowProgress: false,
 	})

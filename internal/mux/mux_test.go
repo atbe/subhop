@@ -1950,3 +1950,170 @@ func TestAgyOnboardingTermsPromptClassificationAndReloadSafety(t *testing.T) {
 		t.Fatalf("expected relaunch command sent once (never resent into ToS TUI), got %d", relaunchSent)
 	}
 }
+
+func TestAgy16QuotaModalClassificationAndReload(t *testing.T) {
+	agy16ModalScreen := strings.Join([]string{
+		"△ You've reached your Google AI Ultra quota limit. Resets Dec 22 at 3:48 PM.",
+		"Add AI credits:",
+		"https://antigravity.google/g1-credits?utm_source=antigravity&utm_medium=web&utm_campaign=argon_insufficient_credits_add_credits&email=user%40example.com",
+		"Error ID: 004b8d74-f9bb-4330-8628-9604673ea3f1-9489",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"Antigravity CLI  quota limit reached",
+		"Quota limit reached  (Google AI Ultra)",
+		"",
+		"> Add AI credits",
+		"  Purchase top-up credits in your browser",
+		"  Switch model",
+		"  Continue with another available model (/model)",
+		"  Not now",
+		"  Wait until quota resets Dec 22 at 3:48 PM",
+		"",
+		"Keyboard: ↑/↓ Navigate  enter Select  esc Close",
+		"                                        Gemini 4 Neon · high · 1 task(s) · /tasks",
+	}, "\n")
+
+	agy16DismissedScreen := strings.Join([]string{
+		"△ You've reached your Google AI Ultra quota limit. Resets Dec 22 at 3:48 PM.",
+		"Add AI credits:",
+		"https://antigravity.google/g1-credits?utm_source=antigravity&utm_medium=web&utm_campaign=argon_insufficient_credits_add_credits&email=user%40example.com",
+		"Error ID: 004b8d74-f9bb-4330-8628-9604673ea3f1-9489",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"? for shortcuts                                 Orchestrator (Neon) · xhigh",
+	}, "\n")
+
+	narrowWrappedScreen := strings.Join([]string{
+		"△ You've reached your Google AI",
+		"Ultra quota limit. Resets Dec 22",
+		"at 3:48 PM.",
+		"Add AI credits:",
+		"https://antigravity.google/g1-credits",
+		"?utm_source=antigravity&utm_medium=web",
+		"&utm_campaign=argon_insufficient",
+		"_credits_add_credits&email=u%40ex.com",
+		"Error ID: 004b8d74-f9bb-4330-8628-9604673ea3f1-9489",
+		"────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────",
+		"? for shortcuts   Orchestrator (Neon) · xhigh",
+	}, "\n")
+
+	nonQuotaProse := strings.Join([]string{
+		"● Done! You've reached your milestone for this sprint.",
+		"────────────────────────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────────────────────────",
+		"? for shortcuts                                 Orchestrator (Neon) · xhigh",
+	}, "\n")
+
+	gotModal := ClassifyPane(Pane{ID: "block:agy16-modal", Session: "work"}, agy16ModalScreen)
+	if gotModal.State != StateStalled || gotModal.ScreenState != StateStalled || !gotModal.ModalOpen || gotModal.BackgroundBusy {
+		t.Fatalf("ClassifyPane(agy16ModalScreen) = %+v, want StateStalled with ModalOpen=true", gotModal)
+	}
+	if hasUnsentDraftInput(agy16ModalScreen) {
+		t.Fatal("agy 1.6 quota modal selection '> Add AI credits' must not be treated as an unsent user draft")
+	}
+
+	gotDismissed := ClassifyPane(Pane{ID: "block:agy16-dismissed", Session: "work"}, agy16DismissedScreen)
+	if gotDismissed.State != StateStalled || gotDismissed.ScreenState != StateStalled || gotDismissed.ModalOpen {
+		t.Fatalf("ClassifyPane(agy16DismissedScreen) = %+v, want StateStalled with ModalOpen=false", gotDismissed)
+	}
+
+	gotNarrow := ClassifyPane(Pane{ID: "block:agy16-narrow", Session: "work"}, narrowWrappedScreen)
+	if gotNarrow.State != StateStalled || gotNarrow.ScreenState != StateStalled {
+		t.Fatalf("ClassifyPane(narrowWrappedScreen) = %+v, want StateStalled", gotNarrow)
+	}
+
+	gotIdle := ClassifyPane(Pane{ID: "block:agy16-prose", Session: "work"}, nonQuotaProse)
+	if gotIdle.State != StateIdle || gotIdle.ScreenState != StateIdle || gotIdle.ModalOpen {
+		t.Fatalf("ClassifyPane(nonQuotaProse) = %+v, want StateIdle with ModalOpen=false", gotIdle)
+	}
+
+	// ReloadPane on agy 1.6 quota modal with a delayed TUI redraw must wait for the first Escape
+	// to clear the modal (never double-Escape into Rewind), then exit, extract UUID, and relaunch.
+	t.Run("delayed_modal_dismiss_single_escape", func(t *testing.T) {
+		exited := "────────────────────────────────────────\nResume with -c:\nagy --conversation=" + sampleValidUUID + "\n\nuser@host /tmp\n> $\n"
+		pane := Pane{ID: "block:agy16-reload", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {agy16ModalScreen}})
+		escCount := 0
+		fm.onKey = func(id string, key Key) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if key == KeyEscape {
+				escCount++
+				// First Capture after Esc still sees the modal (delayed TUI redraw),
+				// second Capture sees the modal dismissed.
+				fm.screens[id] = []string{agy16ModalScreen, agy16DismissedScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		fm.onText = func(id, text string) {
+			fm.mu.Lock()
+			defer fm.mu.Unlock()
+			if text == "/exit" {
+				fm.screens[id] = []string{exited}
+				fm.capIdx[id] = 0
+			} else if strings.HasPrefix(text, "agy ") {
+				fm.screens[id] = []string{sampleIdleScreen}
+				fm.capIdx[id] = 0
+			}
+		}
+		opts := fastOpts()
+		opts.InspectArgv = func(_ context.Context, _ string, _ Pane) ([]string, error) {
+			return []string{"agy", "--dangerously-skip-permissions"}, nil
+		}
+		opts.ExitTimeout = 400 * time.Millisecond
+		opts.ResumeTimeout = 400 * time.Millisecond
+		opts.PollInterval = 10 * time.Millisecond
+		opts.SettleDelay = 5 * time.Millisecond
+		opts.SendDelay = 2 * time.Millisecond
+
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusReloaded {
+			t.Fatalf("expected StatusReloaded, got %+v", res)
+		}
+		if escCount != 1 {
+			t.Fatalf("expected exactly 1 Escape key on delayed modal redraw, got %d", escCount)
+		}
+		if res.ConversationID != sampleValidUUID {
+			t.Fatalf("ConversationID = %q, want %q", res.ConversationID, sampleValidUUID)
+		}
+		if !strings.Contains(res.RelaunchCommand, "--dangerously-skip-permissions") {
+			t.Fatalf("expected preserved flags in relaunch command, got %q", res.RelaunchCommand)
+		}
+	})
+
+	// ReloadPane must refuse to send /exit into a strict blocking modal that stays open after Escape.
+	t.Run("stuck_blocking_modal_refuses_exit", func(t *testing.T) {
+		pane := Pane{ID: "block:agy16-stuck-modal", Session: "work"}
+		fm := newFakeMux("rex", []Pane{pane}, map[string][]string{pane.ID: {agy16ModalScreen}})
+		exitTyped := false
+		fm.onText = func(_ string, text string) {
+			if text == "/exit" {
+				exitTyped = true
+			}
+		}
+		opts := fastOpts()
+		opts.InspectArgv = func(_ context.Context, _ string, _ Pane) ([]string, error) {
+			return []string{"agy", "--dangerously-skip-permissions"}, nil
+		}
+		opts.ExitTimeout = 80 * time.Millisecond
+		opts.PollInterval = 5 * time.Millisecond
+		opts.SettleDelay = 2 * time.Millisecond
+		opts.SendDelay = 1 * time.Millisecond
+
+		res := ReloadPane(context.Background(), fm, pane, opts)
+		if res.Status != StatusFailed {
+			t.Fatalf("expected StatusFailed on stuck blocking modal, got %+v", res)
+		}
+		if res.ExitSent || exitTyped {
+			t.Fatalf("must never send /exit into un-dismissed blocking modal (ExitSent=%v exitTyped=%v)", res.ExitSent, exitTyped)
+		}
+		if !strings.Contains(res.Error, "blocking modal remained open") {
+			t.Fatalf("unexpected error: %q", res.Error)
+		}
+	})
+}

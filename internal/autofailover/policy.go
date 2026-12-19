@@ -12,19 +12,20 @@ import (
 )
 
 const (
-	CurrentStateSchema       = 1
-	DefaultTriggerPct        = 1.0
-	DefaultMinPct            = 5.0
-	DefaultMinGainPct        = 5.0
-	DefaultCooldown          = 5 * time.Minute
-	DefaultRateWindow        = time.Hour
-	DefaultMaxPerWindow      = 6
-	DefaultInterval          = 60 * time.Second
-	MinInterval              = 15 * time.Second
-	MaxHistoryEntries        = 50
-	PendingReloadTTL         = 2 * time.Hour
-	PaneReloadTTL            = 24 * time.Hour
-	MaxPendingReloadAttempts = 3
+	CurrentStateSchema        = 1
+	DefaultTriggerPct         = 1.0
+	DefaultMinPct             = 5.0
+	DefaultMinGainPct         = 5.0
+	DefaultCooldown           = 5 * time.Minute
+	DefaultRateWindow         = time.Hour
+	DefaultMaxPerWindow       = 6
+	DefaultInterval           = 60 * time.Second
+	MinInterval               = 15 * time.Second
+	MaxHistoryEntries         = 50
+	PendingReloadTTL          = 2 * time.Hour
+	PaneReloadTTL             = 24 * time.Hour
+	PaneReloadFailureCooldown = 15 * time.Minute
+	MaxPendingReloadAttempts  = 3
 )
 
 // Action identifies the outcome of evaluating one provider on a failover tick.
@@ -820,7 +821,11 @@ func PrunePaneReloads(records map[string]PaneReloadRecord, now time.Time, active
 		if activeID != "" && aid != activeID {
 			continue
 		}
-		if now.Sub(rec.ReloadedAt) >= PaneReloadTTL {
+		ttl := PaneReloadTTL
+		if rec.FailedAttempts > 0 {
+			ttl = PaneReloadFailureCooldown
+		}
+		if now.Sub(rec.ReloadedAt) >= ttl {
 			continue
 		}
 		if out == nil {
@@ -912,9 +917,8 @@ func RecordPaneReloadFailures(st *State, now time.Time, provName, activeID strin
 			continue
 		}
 		attempts := prev.FailedAttempts + 1
-		if attempts >= MaxPendingReloadAttempts {
-			// Reached attempt cap: mark suppressed (FailedAttempts=0) for this active account.
-			attempts = 0
+		if attempts > MaxPendingReloadAttempts {
+			attempts = MaxPendingReloadAttempts
 		}
 		pruned[pid] = PaneReloadRecord{
 			AccountID:      activeID,

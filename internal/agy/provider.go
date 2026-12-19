@@ -1434,9 +1434,27 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 	if isPayGoPlan(acct.Plan) {
 		snap, fetchErr = p.fetchPayGoHealthWithRefresh(ctx, acct.ID, now)
 	} else if isActive && p.agyBin != "" && (acct.AuthMethod != AuthMethodGCP || strings.TrimSpace(acct.Plan) != "") {
-		snap, fetchErr = FetchActiveUsageCLI(ctx, p.agyBin, acct.ID, now)
-		if fetchErr != nil {
-			// Fall back to remote API with silent access_token refresh (e.g. older agy CLI lacking `usage`).
+		// Bound the local `agy usage --json` subprocess so a slow CLI invocation
+		// leaves enough remaining context budget for the fast remote API fallback.
+		tryCLI := true
+		cliBudget := 5 * time.Second
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			rem := time.Until(deadline)
+			if rem < 2*time.Second {
+				tryCLI = false
+			} else if half := rem / 2; half < cliBudget {
+				cliBudget = half
+			}
+		}
+		if tryCLI {
+			cliCtx, cliCancel := context.WithTimeout(ctx, cliBudget)
+			snap, fetchErr = FetchActiveUsageCLI(cliCtx, p.agyBin, acct.ID, now)
+			cliCancel()
+		} else {
+			fetchErr = errors.New("insufficient remaining budget for CLI fast path")
+		}
+		if fetchErr != nil && !errors.Is(ctx.Err(), context.Canceled) {
+			// Fall back to remote API with silent access_token refresh (e.g. older or slow agy CLI).
 			remoteSnap, remoteErr := p.fetchRemoteQuotaWithRefresh(ctx, acct.ID, now)
 			if remoteErr == nil {
 				snap = remoteSnap
@@ -1457,7 +1475,24 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		p.persistAccountPlan(ctx, acct.ID, snap.Plan)
 	}
 
+	// Persist cache lease updates with a short detached timeout so an expired caller
+	// context never strands a 30s lease or drops a completed snapshot.
+	cacheCtx, cacheCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cacheCancel()
+
 	if fetchErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			_ = p.cache.ReleaseLease(cacheCtx, key, lease)
+			if prev, ok := cached[key]; ok {
+				prev.Stale = true
+				prev.Error = fetchErr.Error()
+				if isPayGoPlan(acct.Plan) || isPayGoPlan(prev.Plan) {
+					prev = sanitizePayGoSnapshot(prev)
+				}
+				return prev, fetchErr
+			}
+			return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Plan: acct.Plan, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
+		}
 		var httpErr *quotaHTTPError
 		is429 := false
 		var retryAfter time.Duration
@@ -1465,7 +1500,7 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 			is429 = true
 			retryAfter = httpErr.RetryAfter
 		}
-		_ = p.cache.RecordFailure(ctx, key, lease, fetchErr.Error(), is429, retryAfter)
+		_ = p.cache.RecordFailure(cacheCtx, key, lease, fetchErr.Error(), is429, retryAfter)
 		if prev, ok := cached[key]; ok {
 			prev.Stale = true
 			prev.Error = fetchErr.Error()
@@ -1477,7 +1512,7 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 		return provider.QuotaSnapshot{Provider: "agy", AccountID: acct.ID, Plan: acct.Plan, Error: fetchErr.Error(), FetchedAt: now}, fetchErr
 	}
 
-	_ = p.cache.RecordSuccess(ctx, key, lease, snap, floor)
+	_ = p.cache.RecordSuccess(cacheCtx, key, lease, snap, floor)
 	return snap, nil
 }
 
