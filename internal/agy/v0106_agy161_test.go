@@ -416,6 +416,19 @@ func TestAgy161SlottedKeyringSwitchCaptureDoctorAndRollback(t *testing.T) {
 		t.Fatalf("expected clean journal after rollback, got pending=%+v err=%v", pending, err)
 	}
 
+	// 4b. Idempotent rollback when a write fails and the opposite slot was already absent:
+	// rollback must NOT wedge by attempting to delete an already-absent opposite slot.
+	kr.failSet = true
+	kr.failDeleteUser = KeyringUser
+	if _, err := p.Switch(ctx, recLeg.ID, provider.SwitchOptions{}); err == nil {
+		t.Fatal("expected Switch to fail on injected keyring Set error")
+	}
+	kr.failSet = false
+	kr.failDeleteUser = ""
+	if pending, err := p.vault.PendingJournalFor("agy"); err != nil || pending != nil {
+		t.Fatalf("expected idempotent rollback to clear journal without deleting absent slot, got pending=%+v err=%v", pending, err)
+	}
+
 	// 5. Upgrade repair & Doctor check: unified session whose token sits in legacy slot.
 	_ = kr.DeleteUser(ctx, KeyringUserUnified)
 	_ = kr.SetUser(ctx, KeyringUser, rawUni)

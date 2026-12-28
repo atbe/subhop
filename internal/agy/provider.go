@@ -1217,10 +1217,17 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 				krUser = KeyringUserUnified
 				useReconciled = len(reconciledKR) > 0 && reconciledUnified
 			}
-			// Idempotent skip if keyring slot already holds the pre-switch bytes (e.g. Set failed before mutating).
-			if !useReconciled && surf.Existed && surf.BeforeFingerprint != "" {
-				if curKR, gerr := keyringGetUser(ctx, p.keyring, krUser); gerr == nil && store.SHA256Hex(curKR) == surf.BeforeFingerprint {
-					continue
+			// Idempotent skip if keyring slot already matches pre-switch state
+			// (e.g. Set failed before mutating or opposite slot was never created).
+			if !useReconciled {
+				if surf.Existed && surf.BeforeFingerprint != "" {
+					if curKR, gerr := keyringGetUser(ctx, p.keyring, krUser); gerr == nil && store.SHA256Hex(curKR) == surf.BeforeFingerprint {
+						continue
+					}
+				} else if !surf.Existed {
+					if _, gerr := keyringGetUser(ctx, p.keyring, krUser); errors.Is(gerr, ErrKeyringNotFound) {
+						continue
+					}
 				}
 			}
 			if useReconciled {
