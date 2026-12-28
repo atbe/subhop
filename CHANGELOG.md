@@ -4,6 +4,14 @@ All notable changes to `subhop` are documented here.
 
 ## Unreleased
 
+## v0.10.6
+
+- Add Antigravity CLI (`agy` v1.6.1) quota header, cache self-healing, and slotted OS keyring support (#24):
+  - Sent `X-Aicode-Account-Track: consumer` on `loadCodeAssist` and `retrieveUserQuotaSummary` for consumer accounts so unified `agy` v1.6.1 consumer tokens resolve `aicode-consumers` and `paidTier` (e.g. `Ultra`) and return canonical 5h/weekly quota buckets instead of an untracked 30+ line `All Models` per-model dump.
+  - Sent `X-Goog-User-Project` on GCP/enterprise requests when a project ID is present, updated the CLI User-Agent to `antigravity/cli/1.6.1`, and mapped `gcp-ge-ultra-tier` and `gcp-standard-tier` tier display names.
+  - Added automatic cache self-healing in `FetchQuotaWithForce` for consumer accounts carrying poisoned synthetic `All Models` / `window: "other"` cache entries from earlier `subhop` releases (respecting active backoff, persisting the newly discovered plan, and sanitizing synthetic dumps on backoff deferral or stale-error fallback).
+  - Added `SlottedKeyring` support for `agy` v1.6.1's `gemini` / `antigravity-unified` keyring slot alongside legacy `gemini` / `antigravity` across macOS Keychain, Linux Secret Service, and Windows Credential Manager, covering live capture, bidirectional switching, idempotent rollback/roll-forward journal recovery, and `subhop doctor` (`agy.unified_keyring`) checks.
+
 ## v0.10.5
 
 - Fix Antigravity (`agy` v1.6+) quota-limit modal detection, verified modal dismissal, and `subhop auto` quota-fetch resilience (#23):
