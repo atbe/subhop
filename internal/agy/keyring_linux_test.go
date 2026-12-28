@@ -47,6 +47,17 @@ func TestLinuxKeyringRoundTripAndUnavailableClassification(t *testing.T) {
 	if err := lkr.Delete(ctx); err != nil {
 		t.Fatalf("linuxKeyring.Delete: %v", err)
 	}
+	// Slotted unified user round-trip.
+	unifiedPayload := []byte(`{"token":{"access_token":"ya29.kr-uni"},"unified":true}`)
+	if err := lkr.SetUser(ctx, KeyringUserUnified, unifiedPayload); err != nil {
+		t.Fatalf("linuxKeyring.SetUser(unified): %v", err)
+	}
+	if gotUni, err := lkr.GetUser(ctx, KeyringUserUnified); err != nil || string(gotUni) != string(unifiedPayload) {
+		t.Fatalf("linuxKeyring.GetUser(unified) = %q err=%v", gotUni, err)
+	}
+	if err := lkr.DeleteUser(ctx, KeyringUserUnified); err != nil {
+		t.Fatalf("linuxKeyring.DeleteUser(unified): %v", err)
+	}
 
 	// Dead/hung D-Bus socket timeout must classify as ErrKeyringUnavailable (never ErrKeyringNotFound).
 	hangTool := filepath.Join(tmp, "secret-tool-hang")

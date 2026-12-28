@@ -23,7 +23,7 @@ import (
 const (
 	defaultDailyCloudCodeAPI = "https://daily-cloudcode-pa.googleapis.com/v1internal"
 	defaultProdCloudCodeAPI  = "https://cloudcode-pa.googleapis.com/v1internal"
-	defaultAgyCLIUserAgent   = "antigravity/cli/1.5.26"
+	defaultAgyCLIUserAgent   = "antigravity/cli/1.6.1"
 	clockSkewFloor           = 5 * time.Second
 	maxRetryAfter            = 30 * time.Minute
 	projectMemoTTL           = 24 * time.Hour
@@ -33,8 +33,10 @@ const (
 var tierDisplayMap = map[string]string{
 	"free-tier":          "Free",
 	"standard-tier":      "Standard",
+	"gcp-standard-tier":  "Standard",
 	"g1-pro-tier":        "Pro",
 	"g1-ultra-tier":      "Ultra",
+	"gcp-ge-ultra-tier":  "Ultra",
 	"g1-ultra-lite-tier": "Ultra Lite",
 }
 
@@ -251,7 +253,7 @@ func (q *quotaHTTPClient) FetchRemoteQuota(ctx context.Context, accountID string
 	}
 
 	body := map[string]any{"project": project}
-	summaryRaw, err := q.postCloud(ctx, client, authMethod, "retrieveUserQuotaSummary", access, ua, body, now)
+	summaryRaw, err := q.postCloud(ctx, client, authMethod, project, "retrieveUserQuotaSummary", access, ua, body, now)
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
 	}
@@ -282,7 +284,7 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 	q.mu.Unlock()
 
 	// Passive loadCodeAssist ONLY (never calls onboardUser).
-	respBytes, err := q.postCloud(ctx, client, tf.CanonicalAuthMethod(), "loadCodeAssist", access, ua, map[string]any{
+	respBytes, err := q.postCloud(ctx, client, tf.CanonicalAuthMethod(), strings.TrimSpace(tf.ProjectID), "loadCodeAssist", access, ua, map[string]any{
 		"metadata": map[string]any{"ideType": "ANTIGRAVITY"},
 	}, now)
 	if err != nil {
@@ -340,7 +342,7 @@ func (q *quotaHTTPClient) resolveProjectAndPlan(ctx context.Context, client *htt
 	return project, plan, nil
 }
 
-func (q *quotaHTTPClient) postCloud(ctx context.Context, client *http.Client, authMethod, method, access, ua string, payload any, now time.Time) ([]byte, error) {
+func (q *quotaHTTPClient) postCloud(ctx context.Context, client *http.Client, authMethod, quotaProject, method, access, ua string, payload any, now time.Time) ([]byte, error) {
 	base := q.dailyBase
 	if authMethod == AuthMethodGCP && q.prodBase != "" {
 		base = q.prodBase
@@ -357,6 +359,18 @@ func (q *quotaHTTPClient) postCloud(ctx context.Context, client *http.Client, au
 	req.Header.Set("Authorization", "Bearer "+access)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", ua)
+	switch authMethod {
+	case "", AuthMethodConsumer:
+		// Antigravity CLI v1.6.1 unified consumer tokens use the unified OAuth client
+		// and require X-Aicode-Account-Track: consumer so loadCodeAssist resolves
+		// paidTier/aicode-consumers and retrieveUserQuotaSummary returns canonical
+		// 5h/weekly quota groups instead of an untracked per-model dump.
+		req.Header.Set("X-Aicode-Account-Track", AuthMethodConsumer)
+	case AuthMethodGCP:
+		if qp := strings.TrimSpace(quotaProject); qp != "" && qp != "default-cli-project" {
+			req.Header.Set("X-Goog-User-Project", qp)
+		}
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

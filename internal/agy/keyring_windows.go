@@ -47,12 +47,16 @@ func newPlatformKeyring() Keyring { return &windowsKeyring{} }
 func (k *windowsKeyring) Available() bool { return true }
 func (k *windowsKeyring) IsCompact() bool { return true }
 
-func winTargetName() string {
-	return KeyringService + ":" + KeyringUser
+func winTargetName(user string) string {
+	return KeyringService + ":" + normalizeKeyringUser(user)
 }
 
-func (k *windowsKeyring) Get(_ context.Context) ([]byte, error) {
-	target, err := syscall.UTF16PtrFromString(winTargetName())
+func (k *windowsKeyring) Get(ctx context.Context) ([]byte, error) {
+	return k.GetUser(ctx, KeyringUser)
+}
+
+func (k *windowsKeyring) GetUser(_ context.Context, user string) ([]byte, error) {
+	target, err := syscall.UTF16PtrFromString(winTargetName(user))
 	if err != nil {
 		return nil, err
 	}
@@ -82,15 +86,20 @@ func (k *windowsKeyring) Get(_ context.Context) ([]byte, error) {
 	return out, nil
 }
 
-func (k *windowsKeyring) Set(_ context.Context, payload []byte) error {
+func (k *windowsKeyring) Set(ctx context.Context, payload []byte) error {
+	return k.SetUser(ctx, KeyringUser, payload)
+}
+
+func (k *windowsKeyring) SetUser(_ context.Context, user string, payload []byte) error {
 	if len(payload) > WinCredMaxBytes {
 		return fmt.Errorf("%w: %d bytes > %d", ErrWinCredTooLarge, len(payload), WinCredMaxBytes)
 	}
-	target, err := syscall.UTF16PtrFromString(winTargetName())
+	user = normalizeKeyringUser(user)
+	target, err := syscall.UTF16PtrFromString(winTargetName(user))
 	if err != nil {
 		return err
 	}
-	user, err := syscall.UTF16PtrFromString(KeyringUser)
+	userPtr, err := syscall.UTF16PtrFromString(user)
 	if err != nil {
 		return err
 	}
@@ -104,7 +113,7 @@ func (k *windowsKeyring) Set(_ context.Context, payload []byte) error {
 		CredentialBlobSize: uint32(len(payload)),
 		CredentialBlob:     blobPtr,
 		Persist:            credPersistLocalMachine,
-		UserName:           user,
+		UserName:           userPtr,
 	}
 	r1, _, e1 := procCredWriteW.Call(uintptr(unsafe.Pointer(&cred)), 0)
 	if r1 == 0 {
@@ -116,8 +125,12 @@ func (k *windowsKeyring) Set(_ context.Context, payload []byte) error {
 	return nil
 }
 
-func (k *windowsKeyring) Delete(_ context.Context) error {
-	target, err := syscall.UTF16PtrFromString(winTargetName())
+func (k *windowsKeyring) Delete(ctx context.Context) error {
+	return k.DeleteUser(ctx, KeyringUser)
+}
+
+func (k *windowsKeyring) DeleteUser(_ context.Context, user string) error {
+	target, err := syscall.UTF16PtrFromString(winTargetName(user))
 	if err != nil {
 		return err
 	}

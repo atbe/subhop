@@ -20,30 +20,45 @@ import (
 )
 
 type mockKeyring struct {
-	available   bool
-	compact     bool
-	val         []byte
-	failSet     bool
-	corruptRead bool
+	available      bool
+	compact        bool
+	val            []byte
+	slots          map[string][]byte
+	failSet        bool
+	failDeleteUser string
+	corruptRead    bool
 }
 
 func (m *mockKeyring) Available() bool { return m.available }
 func (m *mockKeyring) IsCompact() bool { return m.compact }
-func (m *mockKeyring) Get(_ context.Context) ([]byte, error) {
+func (m *mockKeyring) Get(ctx context.Context) ([]byte, error) {
+	return m.GetUser(ctx, KeyringUser)
+}
+func (m *mockKeyring) GetUser(_ context.Context, user string) ([]byte, error) {
 	if !m.available {
 		return nil, ErrKeyringUnavailable
 	}
-	if len(m.val) == 0 {
+	user = normalizeKeyringUser(user)
+	var raw []byte
+	if user == KeyringUser {
+		raw = m.val
+	} else if m.slots != nil {
+		raw = m.slots[user]
+	}
+	if len(raw) == 0 {
 		return nil, ErrKeyringNotFound
 	}
 	if m.corruptRead {
 		return []byte(`{"token":{"access_token":"wrong","refresh_token":"wrong"},"auth_method":"consumer","id_token_email":"wrong@example.com"}`), nil
 	}
-	out := make([]byte, len(m.val))
-	copy(out, m.val)
+	out := make([]byte, len(raw))
+	copy(out, raw)
 	return out, nil
 }
-func (m *mockKeyring) Set(_ context.Context, payload []byte) error {
+func (m *mockKeyring) Set(ctx context.Context, payload []byte) error {
+	return m.SetUser(ctx, KeyringUser, payload)
+}
+func (m *mockKeyring) SetUser(_ context.Context, user string, payload []byte) error {
 	if !m.available {
 		return ErrKeyringUnavailable
 	}
@@ -53,11 +68,36 @@ func (m *mockKeyring) Set(_ context.Context, payload []byte) error {
 	if m.compact && len(payload) > WinCredMaxBytes {
 		return ErrWinCredTooLarge
 	}
-	m.val = append([]byte(nil), payload...)
+	user = normalizeKeyringUser(user)
+	cp := append([]byte(nil), payload...)
+	if user == KeyringUser {
+		m.val = cp
+		return nil
+	}
+	if m.slots == nil {
+		m.slots = make(map[string][]byte)
+	}
+	m.slots[user] = cp
 	return nil
 }
-func (m *mockKeyring) Delete(_ context.Context) error {
-	m.val = nil
+func (m *mockKeyring) Delete(ctx context.Context) error {
+	return m.DeleteUser(ctx, KeyringUser)
+}
+func (m *mockKeyring) DeleteUser(_ context.Context, user string) error {
+	if !m.available {
+		return ErrKeyringUnavailable
+	}
+	user = normalizeKeyringUser(user)
+	if m.failDeleteUser != "" && m.failDeleteUser == user {
+		return errors.New("injected keyring delete failure")
+	}
+	if user == KeyringUser {
+		m.val = nil
+		return nil
+	}
+	if m.slots != nil {
+		delete(m.slots, user)
+	}
 	return nil
 }
 
