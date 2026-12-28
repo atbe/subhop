@@ -20,9 +20,16 @@ func TestLinuxKeyringRoundTripAndUnavailableClassification(t *testing.T) {
 	fakeTool := filepath.Join(tmp, "secret-tool")
 	script := "#!/bin/sh\n" +
 		"cmd=$1\n" +
-		"if [ \"$cmd\" = \"store\" ]; then cat > \"" + storeFile + "\"; exit 0; fi\n" +
-		"if [ \"$cmd\" = \"lookup\" ]; then if [ -f \"" + storeFile + "\" ]; then cat \"" + storeFile + "\"; exit 0; fi; exit 1; fi\n" +
-		"if [ \"$cmd\" = \"clear\" ]; then rm -f \"" + storeFile + "\"; exit 0; fi\n" +
+		"shift\n" +
+		"user=antigravity\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"username\" ] && [ $# -ge 2 ]; then user=$2; shift 2; continue; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"target=\"" + storeFile + ".${user}\"\n" +
+		"if [ \"$cmd\" = \"store\" ]; then cat > \"$target\"; exit 0; fi\n" +
+		"if [ \"$cmd\" = \"lookup\" ]; then if [ -f \"$target\" ]; then cat \"$target\"; exit 0; fi; exit 1; fi\n" +
+		"if [ \"$cmd\" = \"clear\" ]; then rm -f \"$target\"; exit 0; fi\n" +
 		"exit 1\n"
 	if err := os.WriteFile(fakeTool, []byte(script), 0o700); err != nil {
 		t.Fatal(err)

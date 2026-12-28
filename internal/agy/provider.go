@@ -866,6 +866,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		}
 	}
 	krPreExisted := false
+	oppositeKRExisted := false
 	targetKRUser := keyringUserForUnified(targetTF.Unified)
 	oppositeKRUser := keyringUserForUnified(!targetTF.Unified)
 	targetKRSurface := "agy_keyring"
@@ -912,6 +913,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 	if writeKeyring && slottedKeyring {
 		if kraw, kerr := keyringGetUser(ctx, p.keyring, oppositeKRUser); kerr == nil {
 			krPreExisted = true
+			oppositeKRExisted = true
 			bak, berr := p.vault.SaveBackup("journal", "agy", kraw)
 			if berr != nil {
 				return provider.SwitchResult{}, fmt.Errorf("backup %s: %w", oppositeKRSurface, berr)
@@ -991,7 +993,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		if perr != nil || !MatchesCompact(targetTF, rbTF) {
 			return provider.SwitchResult{}, rollback(fmt.Errorf("%s readback did not match target account", targetKRSurface))
 		}
-		if slottedKeyring {
+		if slottedKeyring && oppositeKRExisted {
 			if derr := keyringDeleteUser(ctx, p.keyring, oppositeKRUser); derr != nil && !errors.Is(derr, ErrKeyringNotFound) && !errors.Is(derr, ErrKeyringUnavailable) {
 				return provider.SwitchResult{}, rollback(fmt.Errorf("clear %s: %w", oppositeKRSurface, derr))
 			}

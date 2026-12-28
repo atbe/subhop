@@ -74,8 +74,22 @@ func writeFakeSecretTool(t *testing.T, dir string) (modeFile, dataFile string) {
 
 	script := `#!/bin/sh
 cmd="$1"
+shift
+user="antigravity"
+while [ $# -gt 0 ]; do
+  if [ "$1" = "username" ] && [ $# -ge 2 ]; then
+    user="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
 mode=$(cat "` + modeFile + `" 2>/dev/null || echo "ok")
-data="` + dataFile + `"
+if [ "$user" = "antigravity" ]; then
+  data="` + dataFile + `"
+else
+  data="` + dataFile + `.${user}"
+fi
 
 case "$mode" in
   dbus_no_service)
