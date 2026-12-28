@@ -51,12 +51,17 @@ func isDarwinKeyringUnavailable(stderr string, cctx context.Context) bool {
 }
 
 func (k *darwinKeyring) Get(ctx context.Context) ([]byte, error) {
+	return k.GetUser(ctx, KeyringUser)
+}
+
+func (k *darwinKeyring) GetUser(ctx context.Context, user string) ([]byte, error) {
 	if !k.Available() {
 		return nil, ErrKeyringUnavailable
 	}
+	user = normalizeKeyringUser(user)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, k.bin, "find-generic-password", "-s", KeyringService, "-a", KeyringUser, "-w")
+	cmd := exec.CommandContext(cctx, k.bin, "find-generic-password", "-s", KeyringService, "-a", user, "-w")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -78,14 +83,22 @@ func (k *darwinKeyring) Get(ctx context.Context) ([]byte, error) {
 }
 
 func (k *darwinKeyring) Set(ctx context.Context, payload []byte) error {
+	return k.SetUser(ctx, KeyringUser, payload)
+}
+
+func (k *darwinKeyring) SetUser(ctx context.Context, user string, payload []byte) error {
 	if !k.Available() {
 		return ErrKeyringUnavailable
+	}
+	user = normalizeKeyringUser(user)
+	if strings.ContainsAny(user, " \t\r\n\"'") {
+		return fmt.Errorf("invalid macos keychain account name %q", user)
 	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	// Pass secret strictly via `security -i` stdin using hex (-X) so secrets never appear in argv.
 	hexVal := hex.EncodeToString(payload)
-	script := fmt.Sprintf("add-generic-password -U -s %s -a %s -X %s\n", KeyringService, KeyringUser, hexVal)
+	script := fmt.Sprintf("add-generic-password -U -s %s -a %s -X %s\n", KeyringService, user, hexVal)
 	cmd := exec.CommandContext(cctx, k.bin, "-i")
 	cmd.Stdin = strings.NewReader(script)
 	var stderr bytes.Buffer
@@ -104,12 +117,17 @@ func (k *darwinKeyring) Set(ctx context.Context, payload []byte) error {
 }
 
 func (k *darwinKeyring) Delete(ctx context.Context) error {
+	return k.DeleteUser(ctx, KeyringUser)
+}
+
+func (k *darwinKeyring) DeleteUser(ctx context.Context, user string) error {
 	if !k.Available() {
 		return ErrKeyringUnavailable
 	}
+	user = normalizeKeyringUser(user)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, k.bin, "delete-generic-password", "-s", KeyringService, "-a", KeyringUser)
+	cmd := exec.CommandContext(cctx, k.bin, "delete-generic-password", "-s", KeyringService, "-a", user)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

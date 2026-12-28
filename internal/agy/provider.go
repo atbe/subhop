@@ -192,7 +192,20 @@ func pathExistsNoFollow(path string) bool {
 	return err == nil
 }
 
-func (p *Provider) liveSurfaceMatchesUnified(wantUnified bool) bool {
+func sameTokenIdentity(a, b TokenFile) bool {
+	if MatchesCompact(a, b) {
+		return true
+	}
+	if sa, sb := a.Subject(), b.Subject(); sa != "" && sb != "" {
+		return sa == sb && a.CanonicalAuthMethod() == b.CanonicalAuthMethod()
+	}
+	if ea, eb := a.Email(), b.Email(); ea != "" && eb != "" {
+		return strings.EqualFold(ea, eb) && a.CanonicalAuthMethod() == b.CanonicalAuthMethod()
+	}
+	return false
+}
+
+func (p *Provider) liveSurfaceMatchesUnified(ctx context.Context, wantUnified bool) bool {
 	hasLegacy := pathExistsNoFollow(p.agyPaths.CLITokenFile)
 	hasUnified := pathExistsNoFollow(p.agyPaths.UnifiedCLITokenFile)
 	markers := p.agyPaths.UnifiedSessionFiles()
@@ -203,23 +216,28 @@ func (p *Provider) liveSurfaceMatchesUnified(wantUnified bool) bool {
 		}
 	}
 	if wantUnified {
-		return len(markers) > 0 && present == len(markers) && hasUnified && !hasLegacy
+		if len(markers) == 0 || present != len(markers) || !hasUnified || hasLegacy {
+			return false
+		}
+	} else {
+		if present != 0 || hasUnified {
+			return false
+		}
 	}
-	return present == 0 && !hasUnified
+	if p.useKeyring() {
+		if _, slotted := p.keyring.(SlottedKeyring); slotted {
+			oppositeUser := keyringUserForUnified(!wantUnified)
+			if _, err := keyringGetUser(ctx, p.keyring, oppositeUser); err == nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string, drift bool, found bool, err error) {
 	var krTF, fileTF TokenFile
 	var krOK, fileOK bool
-
-	if p.useKeyring() {
-		if raw, kerr := p.keyring.Get(ctx); kerr == nil {
-			if parsed, perr := ParseTokenFile(raw); perr == nil {
-				krTF = parsed
-				krOK = true
-			}
-		}
-	}
 
 	unifiedActive, err := p.agyPaths.UnifiedSessionActive()
 	if err != nil {
@@ -248,6 +266,38 @@ func (p *Provider) readLiveRaw(ctx context.Context) (tf TokenFile, source string
 			}
 		} else if !errors.Is(ferr, os.ErrNotExist) {
 			return TokenFile{}, "", false, false, ferr
+		}
+	}
+
+	if p.useKeyring() {
+		if unifiedActive {
+			if raw, kerr := keyringGetUser(ctx, p.keyring, KeyringUserUnified); kerr == nil {
+				if parsed, perr := ParseTokenFile(raw); perr == nil {
+					krTF = parsed
+					krOK = true
+				}
+			} else if errors.Is(kerr, ErrKeyringNotFound) {
+				// Compatibility fallback for unified tokens written to the legacy
+				// keyring slot by older agy or subhop releases. Only accept the
+				// legacy slot when no unified file exists or it refers to the same
+				// account, so a stale legacy account cannot mask an active unified file.
+				if raw, lerr := keyringGetUser(ctx, p.keyring, KeyringUser); lerr == nil {
+					if parsed, perr := ParseTokenFile(raw); perr == nil {
+						parsed.Unified = true
+						if !fileOK || sameTokenIdentity(fileTF, parsed) {
+							krTF = parsed
+							krOK = true
+						}
+					}
+				}
+			}
+		} else {
+			if raw, kerr := keyringGetUser(ctx, p.keyring, KeyringUser); kerr == nil {
+				if parsed, perr := ParseTokenFile(raw); perr == nil {
+					krTF = parsed
+					krOK = true
+				}
+			}
 		}
 	}
 
@@ -636,7 +686,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		}
 	}
 	if outgoingID == targetID && !drift && !opts.Force && liveFound && !liveTF.IsWiped() &&
-		liveTF.Unified == targetTF.Unified && p.liveSurfaceMatchesUnified(targetTF.Unified) {
+		liveTF.Unified == targetTF.Unified && p.liveSurfaceMatchesUnified(ctx, targetTF.Unified) {
 		// Benign idempotent no-op.
 		if !opts.DryRun {
 			reg.SetActive("agy", targetID)
@@ -816,15 +866,29 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		}
 	}
 	krPreExisted := false
+	oppositeKRExisted := false
+	targetKRUser := keyringUserForUnified(targetTF.Unified)
+	oppositeKRUser := keyringUserForUnified(!targetTF.Unified)
+	targetKRSurface := "agy_keyring"
+	oppositeKRSurface := "agy_unified_keyring"
+	if targetTF.Unified {
+		targetKRSurface = "agy_unified_keyring"
+		oppositeKRSurface = "agy_keyring"
+	}
+	_, slottedKeyring := p.keyring.(SlottedKeyring)
+	if !slottedKeyring {
+		targetKRUser = KeyringUser
+		targetKRSurface = "agy_keyring"
+	}
 	if writeKeyring {
-		if kraw, kerr := p.keyring.Get(ctx); kerr == nil {
+		if kraw, kerr := keyringGetUser(ctx, p.keyring, targetKRUser); kerr == nil {
 			krPreExisted = true
 			bak, berr := p.vault.SaveBackup("journal", "agy", kraw)
 			if berr != nil {
-				return provider.SwitchResult{}, fmt.Errorf("backup agy_keyring: %w", berr)
+				return provider.SwitchResult{}, fmt.Errorf("backup %s: %w", targetKRSurface, berr)
 			}
 			surfaces = append(surfaces, store.SurfaceJournal{
-				Surface:                  "agy_keyring",
+				Surface:                  targetKRSurface,
 				Existed:                  true,
 				BackupPath:               bak,
 				BeforeFingerprint:        store.SHA256Hex(kraw),
@@ -835,7 +899,7 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			res.Warnings = append(res.Warnings, "OS keyring unavailable; falling back to file-only storage")
 		} else if errors.Is(kerr, ErrKeyringNotFound) {
 			surfaces = append(surfaces, store.SurfaceJournal{
-				Surface:                  "agy_keyring",
+				Surface:                  targetKRSurface,
 				Existed:                  false,
 				ExpectedAfterFingerprint: store.SHA256Hex(keyringBytes),
 			})
@@ -843,7 +907,30 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 			writeKeyring = false
 			res.Warnings = append(res.Warnings, fmt.Sprintf("OS keyring read failed (%v); falling back to file-only storage", kerr))
 		} else {
-			return provider.SwitchResult{}, fmt.Errorf("read agy keyring before switch: %w", kerr)
+			return provider.SwitchResult{}, fmt.Errorf("read %s before switch: %w", targetKRSurface, kerr)
+		}
+	}
+	if writeKeyring && slottedKeyring {
+		if kraw, kerr := keyringGetUser(ctx, p.keyring, oppositeKRUser); kerr == nil {
+			krPreExisted = true
+			oppositeKRExisted = true
+			bak, berr := p.vault.SaveBackup("journal", "agy", kraw)
+			if berr != nil {
+				return provider.SwitchResult{}, fmt.Errorf("backup %s: %w", oppositeKRSurface, berr)
+			}
+			surfaces = append(surfaces, store.SurfaceJournal{
+				Surface:           oppositeKRSurface,
+				Existed:           true,
+				BackupPath:        bak,
+				BeforeFingerprint: store.SHA256Hex(kraw),
+			})
+		} else if errors.Is(kerr, ErrKeyringNotFound) {
+			surfaces = append(surfaces, store.SurfaceJournal{
+				Surface: oppositeKRSurface,
+				Existed: false,
+			})
+		} else if !errors.Is(kerr, ErrKeyringUnavailable) && p.storageMode() != "auto" {
+			return provider.SwitchResult{}, fmt.Errorf("read %s before switch: %w", oppositeKRSurface, kerr)
 		}
 	}
 	for _, mirror := range mirrors {
@@ -886,25 +973,30 @@ func (p *Provider) Switch(ctx context.Context, targetID string, opts provider.Sw
 		return provider.RedactError(cause, targetTF.Secrets()...)
 	}
 
-	// 1. Write OS keyring (when active) + readback verification.
+	// 1. Write OS keyring (when active) + readback verification + clear opposite slot.
 	if writeKeyring {
-		if err := p.keyring.Set(ctx, keyringBytes); err != nil {
+		if err := keyringSetUser(ctx, p.keyring, targetKRUser, keyringBytes); err != nil {
 			if errors.Is(err, ErrKeyringUnavailable) && p.storageMode() == "auto" && !krPreExisted {
 				writeKeyring = false
 				res.Warnings = append(res.Warnings, "OS keyring unavailable; falling back to file-only storage")
 			} else {
-				return provider.SwitchResult{}, rollback(fmt.Errorf("write agy keyring: %w", err))
+				return provider.SwitchResult{}, rollback(fmt.Errorf("write %s: %w", targetKRSurface, err))
 			}
 		}
 	}
 	if writeKeyring {
-		readback, rerr := p.keyring.Get(ctx)
+		readback, rerr := keyringGetUser(ctx, p.keyring, targetKRUser)
 		if rerr != nil {
-			return provider.SwitchResult{}, rollback(fmt.Errorf("verify agy keyring readback: %w", rerr))
+			return provider.SwitchResult{}, rollback(fmt.Errorf("verify %s readback: %w", targetKRSurface, rerr))
 		}
 		rbTF, perr := ParseTokenFile(readback)
 		if perr != nil || !MatchesCompact(targetTF, rbTF) {
-			return provider.SwitchResult{}, rollback(errors.New("agy keyring readback did not match target account"))
+			return provider.SwitchResult{}, rollback(fmt.Errorf("%s readback did not match target account", targetKRSurface))
+		}
+		if slottedKeyring && oppositeKRExisted {
+			if derr := keyringDeleteUser(ctx, p.keyring, oppositeKRUser); derr != nil && !errors.Is(derr, ErrKeyringNotFound) && !errors.Is(derr, ErrKeyringUnavailable) {
+				return provider.SwitchResult{}, rollback(fmt.Errorf("clear %s: %w", oppositeKRSurface, derr))
+			}
 		}
 	}
 
@@ -1115,32 +1207,45 @@ func (p *Provider) recoverJournalLocked(ctx context.Context, entry store.Journal
 			restoreFileSurface(surf, reconciledFull)
 		case "agy_unified_session", "agy_install_id", "agy_settings", "agy_onboarding":
 			restoreFileSurface(surf, nil)
-		case "agy_keyring":
+		case "agy_keyring", "agy_unified_keyring":
 			if !p.useKeyring() {
 				continue
 			}
-			// Idempotent skip if keyring already holds the pre-switch bytes (e.g. Set failed before mutating).
-			if len(reconciledKR) == 0 && surf.Existed && surf.BeforeFingerprint != "" {
-				if curKR, gerr := p.keyring.Get(ctx); gerr == nil && store.SHA256Hex(curKR) == surf.BeforeFingerprint {
-					continue
+			krUser := KeyringUser
+			useReconciled := len(reconciledKR) > 0 && !reconciledUnified
+			if surf.Surface == "agy_unified_keyring" {
+				krUser = KeyringUserUnified
+				useReconciled = len(reconciledKR) > 0 && reconciledUnified
+			}
+			// Idempotent skip if keyring slot already matches pre-switch state
+			// (e.g. Set failed before mutating or opposite slot was never created).
+			if !useReconciled {
+				if surf.Existed && surf.BeforeFingerprint != "" {
+					if curKR, gerr := keyringGetUser(ctx, p.keyring, krUser); gerr == nil && store.SHA256Hex(curKR) == surf.BeforeFingerprint {
+						continue
+					}
+				} else if !surf.Existed {
+					if _, gerr := keyringGetUser(ctx, p.keyring, krUser); errors.Is(gerr, ErrKeyringNotFound) {
+						continue
+					}
 				}
 			}
-			if len(reconciledKR) > 0 {
-				if err := p.keyring.Set(ctx, reconciledKR); err != nil && !errors.Is(err, ErrKeyringUnavailable) {
-					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
+			if useReconciled {
+				if err := keyringSetUser(ctx, p.keyring, krUser, reconciledKR); err != nil && !errors.Is(err, ErrKeyringUnavailable) {
+					restoreErrs = append(restoreErrs, fmt.Errorf("restore %s: %w", surf.Surface, err))
 				}
 			} else if surf.Existed && surf.BackupPath != "" {
 				raw, err := p.vault.ReadBackup(surf.BackupPath)
 				if err != nil {
-					restoreErrs = append(restoreErrs, fmt.Errorf("read backup for agy_keyring: %w", err))
+					restoreErrs = append(restoreErrs, fmt.Errorf("read backup for %s: %w", surf.Surface, err))
 					continue
 				}
-				if err := p.keyring.Set(ctx, raw); err != nil && !errors.Is(err, ErrKeyringUnavailable) {
-					restoreErrs = append(restoreErrs, fmt.Errorf("restore agy_keyring: %w", err))
+				if err := keyringSetUser(ctx, p.keyring, krUser, raw); err != nil && !errors.Is(err, ErrKeyringUnavailable) {
+					restoreErrs = append(restoreErrs, fmt.Errorf("restore %s: %w", surf.Surface, err))
 				}
 			} else if !surf.Existed {
-				if err := p.keyring.Delete(ctx); err != nil && !errors.Is(err, ErrKeyringNotFound) && !errors.Is(err, ErrKeyringUnavailable) {
-					restoreErrs = append(restoreErrs, fmt.Errorf("clear agy_keyring: %w", err))
+				if err := keyringDeleteUser(ctx, p.keyring, krUser); err != nil && !errors.Is(err, ErrKeyringNotFound) && !errors.Is(err, ErrKeyringUnavailable) {
+					restoreErrs = append(restoreErrs, fmt.Errorf("clear %s: %w", surf.Surface, err))
 				}
 			}
 		}
@@ -1198,11 +1303,25 @@ func (p *Provider) liveMatchesJournalTarget(ctx context.Context, entry store.Jou
 				return false
 			}
 			matchedAny = true
-		case "agy_keyring":
-			if surf.ExpectedAfterFingerprint == "" || !p.useKeyring() {
+		case "agy_keyring", "agy_unified_keyring":
+			if !p.useKeyring() {
 				continue
 			}
-			raw, err := p.keyring.Get(ctx)
+			krUser := KeyringUser
+			if surf.Surface == "agy_unified_keyring" {
+				krUser = KeyringUserUnified
+			}
+			if surf.ExpectedAfterFingerprint == "" {
+				_, err := keyringGetUser(ctx, p.keyring, krUser)
+				if err == nil {
+					return false
+				}
+				if !errors.Is(err, ErrKeyringNotFound) && !errors.Is(err, ErrKeyringUnavailable) {
+					return false
+				}
+				continue
+			}
+			raw, err := keyringGetUser(ctx, p.keyring, krUser)
 			if err != nil {
 				if errors.Is(err, ErrKeyringUnavailable) {
 					continue
@@ -1375,6 +1494,35 @@ func (p *Provider) freshnessFloor() time.Duration {
 	return floor
 }
 
+// isPoisonedConsumerSnapshot reports whether a cached consumer snapshot only
+// contains synthetic untracked per-model buckets (all Window == "other", e.g.
+// "All Models" from an agy v1.6.1 unified consumer token fetched before subhop
+// sent X-Aicode-Account-Track: consumer).
+func isPoisonedConsumerSnapshot(snap *provider.QuotaSnapshot) bool {
+	if snap == nil || len(snap.Buckets) == 0 {
+		return false
+	}
+	for _, b := range snap.Buckets {
+		if b.Window != "other" {
+			return false
+		}
+	}
+	return len(snap.Buckets) > 4 || strings.EqualFold(strings.TrimSpace(snap.Buckets[0].Group), "All Models")
+}
+
+func sanitizePoisonedConsumerSnapshot(acct store.AccountRecord, snap provider.QuotaSnapshot) provider.QuotaSnapshot {
+	if (strings.TrimSpace(acct.AuthMethod) == "" || acct.AuthMethod == AuthMethodConsumer) && isPoisonedConsumerSnapshot(&snap) {
+		snap.Buckets = nil
+		snap.BindingRemPct = nil
+		snap.LimitingGroup = ""
+		snap.Stale = true
+		if strings.TrimSpace(snap.Error) == "" {
+			snap.Error = "cached untracked model dump awaiting refresh"
+		}
+	}
+	return snap
+}
+
 // FetchQuotaWithForce allows callers to bypass the freshness and backoff floors on explicit refresh.
 func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRecord, isActive, force bool) (provider.QuotaSnapshot, error) {
 	key := provider.CacheKey("agy", acct.ID)
@@ -1390,6 +1538,16 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 			reserveForce = true
 		}
 	}
+	if !reserveForce && (strings.TrimSpace(acct.AuthMethod) == "" || acct.AuthMethod == AuthMethodConsumer) {
+		// Upgrade path: a cache entry written before X-Aicode-Account-Track: consumer
+		// support has synthetic "All Models" per-model buckets (all Window == "other").
+		// Force one immediate refresh unless backoff is currently active.
+		if entry, ok, peekErr := p.cache.Peek(ctx, key); peekErr == nil && ok &&
+			isPoisonedConsumerSnapshot(entry.LastGood) &&
+			(entry.BackoffUntil == nil || !p.clock().Before(*entry.BackoffUntil)) {
+			reserveForce = true
+		}
+	}
 	toFetch, cached, lease, err := p.cache.Reserve(ctx, []string{key}, floor, reserveForce)
 	if err != nil {
 		return provider.QuotaSnapshot{}, err
@@ -1399,6 +1557,8 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 			snap.Source = "cache"
 			if isPayGoPlan(acct.Plan) || isPayGoPlan(snap.Plan) {
 				snap = sanitizePayGoSnapshot(snap)
+			} else {
+				snap = sanitizePoisonedConsumerSnapshot(acct, snap)
 			}
 			return snap, nil
 		}
@@ -1488,6 +1648,8 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 				prev.Error = fetchErr.Error()
 				if isPayGoPlan(acct.Plan) || isPayGoPlan(prev.Plan) {
 					prev = sanitizePayGoSnapshot(prev)
+				} else {
+					prev = sanitizePoisonedConsumerSnapshot(acct, prev)
 				}
 				return prev, fetchErr
 			}
@@ -1506,6 +1668,8 @@ func (p *Provider) FetchQuotaWithForce(ctx context.Context, acct store.AccountRe
 			prev.Error = fetchErr.Error()
 			if isPayGoPlan(acct.Plan) || isPayGoPlan(prev.Plan) {
 				prev = sanitizePayGoSnapshot(prev)
+			} else {
+				prev = sanitizePoisonedConsumerSnapshot(acct, prev)
 			}
 			return prev, fetchErr
 		}
@@ -1900,6 +2064,31 @@ func (p *Provider) Doctor(ctx context.Context, reg *store.Registry) []provider.D
 				Status: "ok",
 				Detail: fmt.Sprintf("live source=%s (no drift)", src),
 			})
+		}
+		if p.useKeyring() {
+			if _, slotted := p.keyring.(SlottedKeyring); slotted {
+				if unifiedActive, uerr := p.agyPaths.UnifiedSessionActive(); uerr == nil {
+					if unifiedActive {
+						if _, kerr := keyringGetUser(ctx, p.keyring, KeyringUserUnified); errors.Is(kerr, ErrKeyringNotFound) {
+							if _, lerr := keyringGetUser(ctx, p.keyring, KeyringUser); lerr == nil {
+								checks = append(checks, provider.DoctorCheck{
+									Name:        "agy.unified_keyring",
+									Status:      "warn",
+									Detail:      "unified session active with token in legacy keyring slot instead of gemini/antigravity-unified",
+									Remediation: "run `subhop use --provider agy <account>` to migrate to the unified keyring slot",
+								})
+							}
+						}
+					} else if _, kerr := keyringGetUser(ctx, p.keyring, KeyringUserUnified); kerr == nil {
+						checks = append(checks, provider.DoctorCheck{
+							Name:        "agy.unified_keyring",
+							Status:      "warn",
+							Detail:      "orphaned OS keyring slot gemini/antigravity-unified present during legacy session",
+							Remediation: "run `subhop use --provider agy <account>` to clean up stale keyring slots",
+						})
+					}
+				}
+			}
 		}
 		if tf.IsExpired(p.clock()) {
 			status := "warn"

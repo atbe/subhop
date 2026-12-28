@@ -64,12 +64,17 @@ func isLinuxKeyringUnavailable(stderr string) bool {
 }
 
 func (k *linuxKeyring) Get(ctx context.Context) ([]byte, error) {
+	return k.GetUser(ctx, KeyringUser)
+}
+
+func (k *linuxKeyring) GetUser(ctx context.Context, user string) ([]byte, error) {
 	if !k.Available() {
 		return nil, ErrKeyringUnavailable
 	}
+	user = normalizeKeyringUser(user)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, k.bin, "lookup", "service", KeyringService, "username", KeyringUser)
+	cmd := exec.CommandContext(cctx, k.bin, "lookup", "service", KeyringService, "username", user)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -94,14 +99,19 @@ func (k *linuxKeyring) Get(ctx context.Context) ([]byte, error) {
 }
 
 func (k *linuxKeyring) Set(ctx context.Context, payload []byte) error {
+	return k.SetUser(ctx, KeyringUser, payload)
+}
+
+func (k *linuxKeyring) SetUser(ctx context.Context, user string, payload []byte) error {
 	if !k.Available() {
 		return ErrKeyringUnavailable
 	}
+	user = normalizeKeyringUser(user)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	// Pass secret strictly via stdin (never argv).
-	label := fmt.Sprintf("Password for '%s' on '%s'", KeyringUser, KeyringService)
-	cmd := exec.CommandContext(cctx, k.bin, "store", "--label="+label, "service", KeyringService, "username", KeyringUser)
+	label := fmt.Sprintf("Password for '%s' on '%s'", user, KeyringService)
+	cmd := exec.CommandContext(cctx, k.bin, "store", "--label="+label, "service", KeyringService, "username", user)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -122,12 +132,17 @@ func (k *linuxKeyring) Set(ctx context.Context, payload []byte) error {
 }
 
 func (k *linuxKeyring) Delete(ctx context.Context) error {
+	return k.DeleteUser(ctx, KeyringUser)
+}
+
+func (k *linuxKeyring) DeleteUser(ctx context.Context, user string) error {
 	if !k.Available() {
 		return ErrKeyringUnavailable
 	}
+	user = normalizeKeyringUser(user)
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, k.bin, "clear", "service", KeyringService, "username", KeyringUser)
+	cmd := exec.CommandContext(cctx, k.bin, "clear", "service", KeyringService, "username", user)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

@@ -20,9 +20,16 @@ func TestLinuxKeyringRoundTripAndUnavailableClassification(t *testing.T) {
 	fakeTool := filepath.Join(tmp, "secret-tool")
 	script := "#!/bin/sh\n" +
 		"cmd=$1\n" +
-		"if [ \"$cmd\" = \"store\" ]; then cat > \"" + storeFile + "\"; exit 0; fi\n" +
-		"if [ \"$cmd\" = \"lookup\" ]; then if [ -f \"" + storeFile + "\" ]; then cat \"" + storeFile + "\"; exit 0; fi; exit 1; fi\n" +
-		"if [ \"$cmd\" = \"clear\" ]; then rm -f \"" + storeFile + "\"; exit 0; fi\n" +
+		"shift\n" +
+		"user=antigravity\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"username\" ] && [ $# -ge 2 ]; then user=$2; shift 2; continue; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"target=\"" + storeFile + ".${user}\"\n" +
+		"if [ \"$cmd\" = \"store\" ]; then cat > \"$target\"; exit 0; fi\n" +
+		"if [ \"$cmd\" = \"lookup\" ]; then if [ -f \"$target\" ]; then cat \"$target\"; exit 0; fi; exit 1; fi\n" +
+		"if [ \"$cmd\" = \"clear\" ]; then rm -f \"$target\"; exit 0; fi\n" +
 		"exit 1\n"
 	if err := os.WriteFile(fakeTool, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -46,6 +53,17 @@ func TestLinuxKeyringRoundTripAndUnavailableClassification(t *testing.T) {
 	}
 	if err := lkr.Delete(ctx); err != nil {
 		t.Fatalf("linuxKeyring.Delete: %v", err)
+	}
+	// Slotted unified user round-trip.
+	unifiedPayload := []byte(`{"token":{"access_token":"ya29.kr-uni"},"unified":true}`)
+	if err := lkr.SetUser(ctx, KeyringUserUnified, unifiedPayload); err != nil {
+		t.Fatalf("linuxKeyring.SetUser(unified): %v", err)
+	}
+	if gotUni, err := lkr.GetUser(ctx, KeyringUserUnified); err != nil || string(gotUni) != string(unifiedPayload) {
+		t.Fatalf("linuxKeyring.GetUser(unified) = %q err=%v", gotUni, err)
+	}
+	if err := lkr.DeleteUser(ctx, KeyringUserUnified); err != nil {
+		t.Fatalf("linuxKeyring.DeleteUser(unified): %v", err)
 	}
 
 	// Dead/hung D-Bus socket timeout must classify as ErrKeyringUnavailable (never ErrKeyringNotFound).

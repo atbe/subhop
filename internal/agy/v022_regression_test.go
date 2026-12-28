@@ -301,12 +301,17 @@ func TestExtractExecTargetAndUnwrapHomebrewEnvPrefixWrapper(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	wantRealBin, err := filepath.EvalSymlinks(realBin)
+	if err != nil {
+		wantRealBin = realBin
+	}
+
 	got, err := unwrapExecutable(wrapper)
 	if err != nil {
 		t.Fatalf("unwrapExecutable: %v", err)
 	}
-	if got != realBin {
-		t.Fatalf("expected unwrapped Homebrew target %q, got %q", realBin, got)
+	if got != wantRealBin {
+		t.Fatalf("expected unwrapped Homebrew target %q, got %q", wantRealBin, got)
 	}
 
 	// Relative path with leading env assignment also resolves cleanly.
@@ -319,7 +324,7 @@ func TestExtractExecTargetAndUnwrapHomebrewEnvPrefixWrapper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unwrapExecutable relative: %v", err)
 	}
-	if gotRel != realBin {
-		t.Fatalf("expected relative target %q, got %q", realBin, gotRel)
+	if gotRel != wantRealBin {
+		t.Fatalf("expected relative target %q, got %q", wantRealBin, gotRel)
 	}
 }
