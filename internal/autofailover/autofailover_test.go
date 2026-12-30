@@ -328,8 +328,8 @@ func TestRenderUnitsAndServiceLifecycle(t *testing.T) {
 	if !strings.Contains(plist, "<integer>45</integer>") || !strings.Contains(plist, "&amp; data") {
 		t.Fatalf("unexpected launchd plist:\n%s", plist)
 	}
-	if !strings.Contains(plist, "<key>ProcessType</key>\n  <string>Standard</string>") {
-		t.Fatalf("expected ProcessType=Standard in launchd plist to avoid Background QoS throttling:\n%s", plist)
+	if !strings.Contains(plist, "<key>ProcessType</key>\n  <string>Interactive</string>") {
+		t.Fatalf("expected ProcessType=Interactive in launchd plist to avoid launchd CPU/IO throttling:\n%s", plist)
 	}
 
 	var calls []string
