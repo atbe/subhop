@@ -22,6 +22,7 @@ const (
 	defaultSettleDelay   = 200 * time.Millisecond
 	defaultSendDelay     = 120 * time.Millisecond
 	maxReloadConcurrency = 4
+	maxScanConcurrency   = 12
 )
 
 // Key represents a named terminal key press sent through a multiplexer.
@@ -122,6 +123,7 @@ type RecoveryHint struct {
 type ReloadOptions struct {
 	Provider           string // "agy" (default) or "codex"
 	Session            string
+	Panes              []Pane // optional pre-discovered panes snapshot; skips m.ListPanes when non-nil
 	PaneIDs            []string
 	ExcludePaneIDs     map[string]bool
 	Force              bool
@@ -243,7 +245,7 @@ func detectAuto(ctx context.Context, getenv func(string) string) (Multiplexer, e
 
 	if rexErr == nil {
 		r := NewRex(rexBin, getenv)
-		if panes, err := r.ListPanes(probeCtx, ""); err == nil && len(panes) > 0 {
+		if r.HasLiveSessions(probeCtx) {
 			return r, nil
 		}
 	}
@@ -1073,9 +1075,17 @@ func ReloadAll(ctx context.Context, m Multiplexer, opts ReloadOptions) (Report, 
 		return Report{}, errors.New("multiplexer is required")
 	}
 	opts = opts.normalized()
-	panes, err := m.ListPanes(ctx, strings.TrimSpace(opts.Session))
-	if err != nil {
-		return Report{}, err
+	var (
+		panes []Pane
+		err   error
+	)
+	if opts.Panes != nil {
+		panes = opts.Panes
+	} else {
+		panes, err = m.ListPanes(ctx, strings.TrimSpace(opts.Session))
+		if err != nil {
+			return Report{}, err
+		}
 	}
 
 	selected, err := filterPanes(dedupePanes(panes), opts.PaneIDs)
@@ -1103,15 +1113,16 @@ func ReloadAll(ctx context.Context, m Multiplexer, opts ReloadOptions) (Report, 
 		return report, nil
 	}
 
-	sem := make(chan struct{}, maxReloadConcurrency)
+	scanSem := make(chan struct{}, maxScanConcurrency)
+	reloadSem := make(chan struct{}, maxReloadConcurrency)
 	var wg sync.WaitGroup
 	for i, p := range selected {
 		wg.Add(1)
 		go func(idx int, pane Pane) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			report.Results[idx] = ReloadPane(ctx, m, pane, opts)
+			scanSem <- struct{}{}
+			defer func() { <-scanSem }()
+			report.Results[idx] = reloadPane(ctx, m, pane, opts, reloadSem)
 		}(i, p)
 	}
 	wg.Wait()
@@ -1206,8 +1217,21 @@ func paneIDMatches(fullID, query string) bool {
 	return false
 }
 
+func isPaneNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return (strings.Contains(low, "block target") && strings.Contains(low, "not found")) ||
+		strings.Contains(low, "can't find pane")
+}
+
 // ReloadPane runs the safe agy reload state machine on a single pane.
-func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOptions) (res PaneResult) {
+func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOptions) PaneResult {
+	return reloadPane(ctx, m, pane, opts, nil)
+}
+
+func reloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOptions, reloadSem chan struct{}) (res PaneResult) {
 	start := time.Now()
 	opts = opts.normalized()
 
@@ -1239,6 +1263,11 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	initialCap, err := m.Capture(ctx, pane.ID)
 	if err != nil {
 		res.State = StateOther
+		if isPaneNotFoundError(err) {
+			res.Status = StatusSkipped
+			res.Reason = "pane closed before capture"
+			return res
+		}
 		res.Status = StatusFailed
 		res.Error = fmt.Sprintf("capture pane: %v", err)
 		return res
@@ -1250,6 +1279,16 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	if analysis.ScreenState == StateOther {
 		hint, hasHint := opts.RecoveryHints[pane.ID]
 		if (hasHint || opts.ResumeExited) && (!pane.IsSelf || opts.IncludeSelf) {
+			if reloadSem != nil {
+				select {
+				case reloadSem <- struct{}{}:
+					defer func() { <-reloadSem }()
+				case <-ctx.Done():
+					res.Status = StatusFailed
+					res.Error = ctx.Err().Error()
+					return res
+				}
+			}
 			if recovered, ok := tryRecoverExitedPane(ctx, m, pane, initialCap, analysis, hint, opts); ok {
 				return recovered
 			}
@@ -1278,6 +1317,18 @@ func ReloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		res.Status = StatusSkipped
 		res.Reason = opts.Provider + " pane is busy (pass --force or --all to interrupt and reload)"
 		return res
+	}
+	// Bound concurrent process inspections and terminal reload mutations to maxReloadConcurrency
+	// while read-only capture scanning runs at higher concurrency.
+	if reloadSem != nil {
+		select {
+		case reloadSem <- struct{}{}:
+			defer func() { <-reloadSem }()
+		case <-ctx.Done():
+			res.Status = StatusFailed
+			res.Error = ctx.Err().Error()
+			return res
+		}
 	}
 	// Capture original process argv BEFORE sending /exit (or for dry-run preview)
 	// so every startup flag is preserved.

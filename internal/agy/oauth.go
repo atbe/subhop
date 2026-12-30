@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/atbe/subhop/internal/provider"
@@ -48,9 +49,35 @@ var (
 		"a2ddedc84850a9c48b7e01d61700848083bf0e10fb8d6c99c496803e8b48ced0": true,
 	}
 
-	reGoogleClientID     = regexp.MustCompile(`[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com`)
-	reGoogleClientSecret = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{16,64}`)
+	reGoogleClientID         = regexp.MustCompile(`[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com`)
+	reGoogleClientSecret     = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{16,64}`)
+	googleClientIDSuffix     = []byte(".apps.googleusercontent.com")
+	googleClientSecretPrefix = []byte("GOCSPX-")
+
+	oauthScanCacheMu  sync.Mutex
+	oauthScanCache    = make(map[oauthScanCacheKey]oauthScanCacheEntry)
+	oauthScanInflight = make(map[oauthScanCacheKey]*oauthScanFlight)
 )
+
+const minCachedBinaryBytes = 64 * 1024
+
+type oauthScanCacheKey struct {
+	path        string
+	size        int64
+	modUnixNano int64
+	isGCP       bool
+}
+
+type oauthScanCacheEntry struct {
+	client OAuthClient
+	err    error
+}
+
+type oauthScanFlight struct {
+	done   chan struct{}
+	client OAuthClient
+	err    error
+}
 
 // ErrClientDiscovery indicates OAuth client credentials could not be discovered.
 var ErrClientDiscovery = errors.New("agy OAuth client discovery failed")
@@ -96,10 +123,56 @@ func DiscoverOAuthClient(agyBin, authMethod string) (OAuthClient, error) {
 	if err != nil {
 		return OAuthClient{}, fmt.Errorf("%w: %w", ErrClientDiscovery, err)
 	}
-	if isGCP {
-		return scanBinaryForClient(resolved, gcpClientIDHashes, gcpClientSecretHashes)
+	var (
+		cacheKey oauthScanCacheKey
+		canCache bool
+		flight   *oauthScanFlight
+	)
+	if info, statErr := os.Stat(resolved); statErr == nil && info.Mode().IsRegular() && info.Size() > minCachedBinaryBytes {
+		cacheKey = oauthScanCacheKey{
+			path:        resolved,
+			size:        info.Size(),
+			modUnixNano: info.ModTime().UnixNano(),
+			isGCP:       isGCP,
+		}
+		canCache = true
+		oauthScanCacheMu.Lock()
+		if cached, hit := oauthScanCache[cacheKey]; hit {
+			oauthScanCacheMu.Unlock()
+			return cached.client, cached.err
+		}
+		if existing, running := oauthScanInflight[cacheKey]; running {
+			oauthScanCacheMu.Unlock()
+			<-existing.done
+			return existing.client, existing.err
+		}
+		flight = &oauthScanFlight{done: make(chan struct{})}
+		oauthScanInflight[cacheKey] = flight
+		oauthScanCacheMu.Unlock()
 	}
-	return scanBinaryForClient(resolved, consumerClientIDHashes, consumerClientSecretHashes)
+
+	var (
+		client  OAuthClient
+		scanErr error
+	)
+	if isGCP {
+		client, scanErr = scanBinaryForClient(resolved, gcpClientIDHashes, gcpClientSecretHashes)
+	} else {
+		client, scanErr = scanBinaryForClient(resolved, consumerClientIDHashes, consumerClientSecretHashes)
+	}
+	if canCache {
+		flight.client = client
+		flight.err = scanErr
+		oauthScanCacheMu.Lock()
+		delete(oauthScanInflight, cacheKey)
+		if len(oauthScanCache) >= 32 {
+			oauthScanCache = make(map[oauthScanCacheKey]oauthScanCacheEntry)
+		}
+		oauthScanCache[cacheKey] = oauthScanCacheEntry{client: client, err: scanErr}
+		oauthScanCacheMu.Unlock()
+		close(flight.done)
+	}
+	return client, scanErr
 }
 
 func unwrapExecutable(path string) (string, error) {
@@ -286,7 +359,7 @@ func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool)
 		copy(buf, carry)
 		n, readErr := f.Read(buf[len(carry) : len(carry)+chunkSize])
 		window := buf[:len(carry)+n]
-		if foundID == "" {
+		if foundID == "" && bytes.Contains(window, googleClientIDSuffix) {
 			for _, m := range reGoogleClientID.FindAll(window, -1) {
 				if matched := matchClientIDHash(m, idHashes); matched != "" {
 					foundID = matched
@@ -294,7 +367,7 @@ func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool)
 				}
 			}
 		}
-		if foundSecret == "" {
+		if foundSecret == "" && bytes.Contains(window, googleClientSecretPrefix) {
 			for _, m := range reGoogleClientSecret.FindAll(window, -1) {
 				if matched := matchClientSecretHash(m, secretHashes); matched != "" {
 					foundSecret = matched

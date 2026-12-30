@@ -2,11 +2,13 @@ package mux
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -743,5 +745,126 @@ echo "captured-ok"
 	// Call 1 tried --unwrap, Call 2 retried without --unwrap, Call 3 skipped --unwrap directly.
 	if len(lines) != 3 || !strings.Contains(lines[0], "--unwrap") || strings.Contains(lines[2], "--unwrap") {
 		t.Fatalf("unexpected rex capture fallback sequence: %v", lines)
+	}
+}
+
+type preloadedCountingMux struct {
+	*fakeMux
+	listCalls int32
+	notFound  map[string]bool
+}
+
+func (m *preloadedCountingMux) ListPanes(ctx context.Context, sessionFilter string) ([]Pane, error) {
+	atomic.AddInt32(&m.listCalls, 1)
+	return m.fakeMux.ListPanes(ctx, sessionFilter)
+}
+
+func (m *preloadedCountingMux) Capture(ctx context.Context, paneID string) (string, error) {
+	if m.notFound[paneID] {
+		return "", fmt.Errorf("rex capture %s: exit status 3: Error: block target %q not found", paneID, paneID)
+	}
+	return m.fakeMux.Capture(ctx, paneID)
+}
+
+func TestReloadAllPreloadedPanesClosedBlockSkippedAndAgy165Modal(t *testing.T) {
+	agy165Modal := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"> ok anything else left for custom domain?",
+		"",
+		"⚠ You've reached your Google AI Ultra quota limit. Resets 9:28 PM.",
+		"You are subscribed to the best Google AI plan.",
+		"Add AI credits:",
+		"https://antigravity.google/g1-credits?utm_source=antigravity&utm_campaign=argon_insufficient_credits_add_credits",
+		"Error ID: 166fd553-79a6-4014-86ac-755e0905ed1d-2385",
+		"",
+		"────────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────────────────────────",
+		"Antigravity CLI  quota limit reached",
+		"Quota limit reached  (Google AI Ultra)",
+		"You are subscribed to the best Google AI plan.",
+		"",
+		"> Add AI credits",
+		"  Purchase top-up credits in your browser",
+		"  Switch model",
+		"  Continue with another available model (/model)",
+		"  Not now",
+		"  Wait until quota resets 9:28 PM",
+		"",
+		"Keyboard: ↑/↓ Navigate  enter Select  esc Close",
+	}, "\n")
+
+	an := classifyPaneForProvider("agy", Pane{ID: "block:modal-165"}, agy165Modal)
+	if an.State != StateStalled || !an.ModalOpen {
+		t.Fatalf("expected agy 1.6.5 quota modal to classify as stalled+modal, got %+v", an)
+	}
+
+	preloaded := []Pane{
+		{ID: "block:gone", Session: "s1", Label: "shell"},
+		{ID: "block:modal-165", Session: "s1", Label: "shell"},
+	}
+	m := &preloadedCountingMux{
+		fakeMux: newFakeMux("rex", preloaded, map[string][]string{
+			"block:modal-165": {agy165Modal},
+		}),
+		notFound: map[string]bool{"block:gone": true},
+	}
+
+	rep, err := ReloadAll(context.Background(), m, ReloadOptions{
+		Provider: "agy",
+		Panes:    preloaded,
+		DryRun:   true,
+		InspectArgv: func(_ context.Context, _ string, _ Pane) ([]string, error) {
+			return []string{"agy", "--model", "gemini-4-neon"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReloadAll: %v", err)
+	}
+	if got := atomic.LoadInt32(&m.listCalls); got != 0 {
+		t.Fatalf("expected preloaded Panes to skip ListPanes, got %d calls", got)
+	}
+	if rep.Summary.Failed != 0 || rep.Summary.Skipped != 1 || rep.Summary.WouldReload != 1 {
+		t.Fatalf("expected closed block skipped and modal would_reload, got summary=%+v results=%+v", rep.Summary, rep.Results)
+	}
+	if rep.Results[0].Status != StatusSkipped || !strings.Contains(rep.Results[0].Reason, "closed before capture") {
+		t.Fatalf("expected closed block skip reason, got %+v", rep.Results[0])
+	}
+}
+
+func TestRexListPanesConcurrentPreservesSessionOrderAndHasLiveSessions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test double requires unix sh")
+	}
+	dir := t.TempDir()
+	fakeRex := filepath.Join(dir, "rex")
+	script := `#!/bin/sh
+if [ "$1" = "ls" ]; then
+  echo '{"sessions":[{"session_id":"s1","label":"alpha"},{"session_id":"s2","label":"beta"},{"session_id":"s3","label":"gamma"}]}'
+  exit 0
+fi
+if [ "$1" = "block" ] && [ "$2" = "ls" ]; then
+  case "$4" in
+    s1) sleep 0.05; echo '{"blocks":[{"block_id":"block:1","label":"a","creator_name":"terminal"}]}' ;;
+    s2) echo '{"blocks":[{"block_id":"block:2","label":"b","creator_name":"terminal"}]}' ;;
+    s3) echo '{"blocks":[{"block_id":"block:3","label":"c","creator_name":"terminal"}]}' ;;
+  esac
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(fakeRex, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRex(fakeRex, func(string) string { return "" })
+	if !r.HasLiveSessions(context.Background()) {
+		t.Fatalf("expected HasLiveSessions=true")
+	}
+	panes, err := r.ListPanes(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ListPanes: %v", err)
+	}
+	if len(panes) != 3 || panes[0].ID != "block:1" || panes[1].ID != "block:2" || panes[2].ID != "block:3" {
+		t.Fatalf("expected deterministic session order [block:1 block:2 block:3], got %+v", panes)
 	}
 }

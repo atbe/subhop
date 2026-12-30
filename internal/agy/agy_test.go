@@ -1020,3 +1020,40 @@ func TestFetchQuotaAutoRefreshPersistsAndActiveCLIFallback(t *testing.T) {
 		t.Fatalf("unexpected active fallback snap: %+v", snapActive)
 	}
 }
+
+func TestDiscoverOAuthClientCachesLargeBinaryAcrossConcurrentCalls(t *testing.T) {
+	t.Setenv("SUBHOP_AGY_CLIENT_ID", "")
+	t.Setenv("SUBHOP_AGY_CLIENT_SECRET", "")
+	t.Setenv("SUBHOP_AGY_GCP_CLIENT_ID", "")
+	t.Setenv("SUBHOP_AGY_GCP_CLIENT_SECRET", "")
+
+	// Build a >64 KiB synthetic binary with no matching fingerprints so negative
+	// discovery results are also cached and coalesced across concurrent workers.
+	binPath := filepath.Join(t.TempDir(), "fake-antigravity")
+	payload := make([]byte, 128*1024)
+	copy(payload[1024:], "1234567890-abcdef1234567890.apps.googleusercontent.com")
+	copy(payload[65536:], "GOCSPX-NotARealSecretJustATestFixture12345")
+	if err := os.WriteFile(binPath, payload, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 6
+	errs := make(chan error, workers)
+	for range workers {
+		go func() {
+			_, err := DiscoverOAuthClient(binPath, AuthMethodGCP)
+			errs <- err
+		}()
+	}
+	for range workers {
+		err := <-errs
+		if !errors.Is(err, ErrClientDiscovery) {
+			t.Fatalf("expected ErrClientDiscovery, got %v", err)
+		}
+	}
+
+	// Second pass hits the in-process cache cleanly.
+	if _, err := DiscoverOAuthClient(binPath, AuthMethodGCP); !errors.Is(err, ErrClientDiscovery) {
+		t.Fatalf("expected cached ErrClientDiscovery, got %v", err)
+	}
+}

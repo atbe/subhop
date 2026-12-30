@@ -615,6 +615,35 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			}
 			activeHealthy := dec.Action == autofailover.ActionHoldHealthy && activeID != "" &&
 				((dec.ActivePct != nil && *dec.ActivePct > pol.TriggerPct) || activePayPerTokenHealthy)
+			var (
+				sharedMux       mux.Multiplexer
+				sharedPanes     []mux.Pane
+				sharedMuxLoaded bool
+				sharedMuxErr    error
+			)
+			loadSharedMuxPanes := func() (mux.Multiplexer, []mux.Pane, error) {
+				if sharedMuxLoaded {
+					return sharedMux, sharedPanes, sharedMuxErr
+				}
+				sharedMuxLoaded = true
+				m, merr := a.openMux(ctx, opts.MuxKind)
+				if merr != nil {
+					sharedMuxErr = merr
+					return nil, nil, merr
+				}
+				panes, lerr := m.ListPanes(ctx, "")
+				if lerr != nil {
+					sharedMuxErr = lerr
+					return nil, nil, lerr
+				}
+				if panes == nil {
+					panes = []mux.Pane{}
+				}
+				sharedMux = m
+				sharedPanes = panes
+				return sharedMux, sharedPanes, nil
+			}
+
 			var drainedAttemptedIDs map[string]bool
 			prevPending := st.Providers[p.Name()].PendingReloads
 			if len(prevPending) > 0 {
@@ -647,7 +676,19 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 						}
 						drainedAttemptedIDs[item.PaneID] = true
 					}
-					rOut, remaining, exhaustedIDs, catchUpErr := a.drainPendingReloads(ctx, p.Name(), activeID, staleSourceIDs, toDrain, opts, recoverOnly)
+					dm, dpanes, dmErr := loadSharedMuxPanes()
+					var (
+						rOut         *reloadOutcome
+						remaining    []autofailover.PendingReload
+						exhaustedIDs []string
+						catchUpErr   error
+					)
+					if dmErr != nil {
+						remaining = toDrain
+						catchUpErr = dmErr
+					} else {
+						rOut, remaining, exhaustedIDs, catchUpErr = a.drainPendingReloads(ctx, p.Name(), activeID, staleSourceIDs, toDrain, opts, recoverOnly, dm, dpanes)
+					}
 					if catchUpErr != nil {
 						if !isNoMuxAvailableError(catchUpErr) {
 							out.ReloadError = ScrubError(catchUpErr)
@@ -695,19 +736,30 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 					}
 					excludeIDs[pid] = true
 				}
-				stalledOut, stalledErr := a.executeReload(ctx, reloadRequest{
-					Provider:         p.Name(),
-					ExpectedActiveID: activeID,
-					StaleSourceIDs:   staleSourceIDs,
-					MuxKind:          opts.MuxKind,
-					ExcludePaneIDs:   excludeIDs,
-					Force:            false,
-					IncludeIdle:      false,
-					IncludeSelf:      false,
-					Prompt:           opts.Prompt,
-					NoPrompt:         opts.NoPrompt,
-					DryRun:           false,
-				})
+				sm, spanes, smErr := loadSharedMuxPanes()
+				var (
+					stalledOut reloadOutcome
+					stalledErr error
+				)
+				if smErr != nil {
+					stalledErr = smErr
+				} else {
+					stalledOut, stalledErr = a.executeReload(ctx, reloadRequest{
+						Provider:         p.Name(),
+						ExpectedActiveID: activeID,
+						StaleSourceIDs:   staleSourceIDs,
+						MuxKind:          opts.MuxKind,
+						Mux:              sm,
+						Panes:            spanes,
+						ExcludePaneIDs:   excludeIDs,
+						Force:            false,
+						IncludeIdle:      false,
+						IncludeSelf:      false,
+						Prompt:           opts.Prompt,
+						NoPrompt:         opts.NoPrompt,
+						DryRun:           false,
+					})
+				}
 				if stalledErr != nil {
 					if !isNoMuxAvailableError(stalledErr) && out.ReloadError == "" {
 						out.ReloadError = ScrubError(stalledErr)
@@ -1077,14 +1129,22 @@ func (a *App) drainPendingReloads(
 	pending []autofailover.PendingReload,
 	opts autoTickOptions,
 	recoverOnly bool,
+	m mux.Multiplexer,
+	livePanes []mux.Pane,
 ) (*reloadOutcome, []autofailover.PendingReload, []string, error) {
-	m, err := a.openMux(ctx, opts.MuxKind)
-	if err != nil {
-		return nil, pending, nil, err
+	if m == nil {
+		var err error
+		m, err = a.openMux(ctx, opts.MuxKind)
+		if err != nil {
+			return nil, pending, nil, err
+		}
 	}
-	livePanes, err := m.ListPanes(ctx, "")
-	if err != nil {
-		return nil, pending, nil, err
+	if livePanes == nil {
+		var err error
+		livePanes, err = m.ListPanes(ctx, "")
+		if err != nil {
+			return nil, pending, nil, err
+		}
 	}
 	liveSet := make(map[string]bool, len(livePanes))
 	for _, lp := range livePanes {
@@ -1115,6 +1175,8 @@ func (a *App) drainPendingReloads(
 		ExpectedActiveID:   activeID,
 		StaleSourceIDs:     staleSourceIDs,
 		MuxKind:            opts.MuxKind,
+		Mux:                m,
+		Panes:              livePanes,
 		PaneIDs:            liveIDs,
 		Force:              false,
 		IncludeIdlePaneIDs: idleDrainIDs,
@@ -1699,8 +1761,11 @@ func (a *App) cmdAutoUninstall(ctx context.Context, g GlobalFlags, args []string
 func (a *App) printAutoTickReport(g GlobalFlags, rep autoTickReport) {
 	pal := makePalette(a.useColor(g))
 	prefix := ""
+	if rep.Daemon && !rep.At.IsZero() {
+		prefix = "[" + rep.At.Local().Format(time.RFC3339) + "] "
+	}
 	if rep.DryRun {
-		prefix = "[dry-run] "
+		prefix += "[dry-run] "
 	}
 	if rep.Note != "" && len(rep.Providers) == 0 {
 		_, _ = fmt.Fprintf(a.Stdout, "%s%s\n", prefix, rep.Note)
