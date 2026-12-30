@@ -186,8 +186,11 @@ func RenderLaunchdPlist(cfg ServiceConfig) string {
 	fmt.Fprintf(&b, "  <integer>%d</integer>\n", sec)
 	b.WriteString("  <key>RunAtLoad</key>\n")
 	b.WriteString("  <true/>\n")
+	// ProcessType=Standard is equivalent to unset on macOS launchd and still
+	// applies CPU/IO throttling (PRI 20, jetsam thread limit 32), which stretches
+	// ~1s multiplexer ticks to 25s+. Interactive matches normal user-app QoS.
 	b.WriteString("  <key>ProcessType</key>\n")
-	b.WriteString("  <string>Standard</string>\n")
+	b.WriteString("  <string>Interactive</string>\n")
 	if strings.TrimSpace(cfg.PathEnv) != "" || strings.TrimSpace(cfg.SubhopHome) != "" {
 		b.WriteString("  <key>EnvironmentVariables</key>\n")
 		b.WriteString("  <dict>\n")
