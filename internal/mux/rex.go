@@ -101,7 +101,23 @@ func NewRex(bin string, getenv func(string) string) *Rex {
 	return &Rex{Bin: bin, Getenv: getenv}
 }
 
+const maxRexListConcurrency = 8
+
 func (r *Rex) Name() string { return "rex" }
+
+// HasLiveSessions reports whether rex currently has at least one active session
+// using a single `rex ls --json` call (avoiding per-session `block ls` fanout during auto-detection).
+func (r *Rex) HasLiveSessions(ctx context.Context) bool {
+	out, err := r.run(ctx, nil, "ls", "--json")
+	if err != nil {
+		return false
+	}
+	var resp rexSessionsResponse
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return false
+	}
+	return len(resp.Sessions) > 0
+}
 
 type rexSessionsResponse struct {
 	Sessions []rexSession `json:"sessions"`
@@ -137,45 +153,77 @@ func (r *Rex) ListPanes(ctx context.Context, sessionFilter string) ([]Pane, erro
 	selfBlock := strings.TrimSpace(r.Getenv("REX_BLOCK"))
 	filter := strings.TrimSpace(sessionFilter)
 
-	var panes []Pane
-	matchedSession := false
+	matched := make([]rexSession, 0, len(resp.Sessions))
 	for _, sess := range resp.Sessions {
 		if filter != "" && sess.Label != filter && sess.SessionID != filter {
 			continue
 		}
-		matchedSession = true
-
-		sessionArg := sess.SessionID
-		if sessionArg == "" {
-			sessionArg = sess.Label
-		}
-		bout, berr := r.run(ctx, nil, "block", "ls", "-s", sessionArg, "--json", "--short=false")
-		if berr != nil {
-			return nil, fmt.Errorf("rex block ls (%s): %w", sess.Label, berr)
-		}
-		var bresp rexBlocksResponse
-		if err := json.Unmarshal(bout, &bresp); err != nil {
-			return nil, fmt.Errorf("parse rex block ls json (%s): %w", sess.Label, err)
-		}
-		for _, blk := range bresp.Blocks {
-			if !isRexTerminalBlock(blk) {
-				continue
-			}
-			r.recordBlockSession(blk.BlockID, sessionArg)
-			isSelf := selfBlock != "" && paneIDMatches(blk.BlockID, selfBlock)
-			panes = append(panes, Pane{
-				ID:        blk.BlockID,
-				Session:   sess.Label,
-				SessionID: sess.SessionID,
-				Window:    blk.WindowID,
-				Label:     blk.Label,
-				IsSelf:    isSelf,
-			})
-		}
+		matched = append(matched, sess)
 	}
 
-	if filter != "" && !matchedSession {
+	if filter != "" && len(matched) == 0 {
 		return nil, fmt.Errorf("rex session %q not found", filter)
+	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+
+	type sessionResult struct {
+		panes []Pane
+		err   error
+	}
+	results := make([]sessionResult, len(matched))
+
+	sem := make(chan struct{}, maxRexListConcurrency)
+	var wg sync.WaitGroup
+	for i, sess := range matched {
+		wg.Add(1)
+		go func(idx int, s rexSession) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			sessionArg := s.SessionID
+			if sessionArg == "" {
+				sessionArg = s.Label
+			}
+			bout, berr := r.run(ctx, nil, "block", "ls", "-s", sessionArg, "--json", "--short=false")
+			if berr != nil {
+				results[idx].err = fmt.Errorf("rex block ls (%s): %w", s.Label, berr)
+				return
+			}
+			var bresp rexBlocksResponse
+			if uerr := json.Unmarshal(bout, &bresp); uerr != nil {
+				results[idx].err = fmt.Errorf("parse rex block ls json (%s): %w", s.Label, uerr)
+				return
+			}
+			sessPanes := make([]Pane, 0, len(bresp.Blocks))
+			for _, blk := range bresp.Blocks {
+				if !isRexTerminalBlock(blk) {
+					continue
+				}
+				r.recordBlockSession(blk.BlockID, sessionArg)
+				isSelf := selfBlock != "" && paneIDMatches(blk.BlockID, selfBlock)
+				sessPanes = append(sessPanes, Pane{
+					ID:        blk.BlockID,
+					Session:   s.Label,
+					SessionID: s.SessionID,
+					Window:    blk.WindowID,
+					Label:     blk.Label,
+					IsSelf:    isSelf,
+				})
+			}
+			results[idx].panes = sessPanes
+		}(i, sess)
+	}
+	wg.Wait()
+
+	var panes []Pane
+	for _, sr := range results {
+		if sr.err != nil {
+			return nil, sr.err
+		}
+		panes = append(panes, sr.panes...)
 	}
 	return panes, nil
 }

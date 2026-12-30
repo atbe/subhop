@@ -186,6 +186,8 @@ func RenderLaunchdPlist(cfg ServiceConfig) string {
 	fmt.Fprintf(&b, "  <integer>%d</integer>\n", sec)
 	b.WriteString("  <key>RunAtLoad</key>\n")
 	b.WriteString("  <true/>\n")
+	b.WriteString("  <key>ProcessType</key>\n")
+	b.WriteString("  <string>Standard</string>\n")
 	if strings.TrimSpace(cfg.PathEnv) != "" || strings.TrimSpace(cfg.SubhopHome) != "" {
 		b.WriteString("  <key>EnvironmentVariables</key>\n")
 		b.WriteString("  <dict>\n")

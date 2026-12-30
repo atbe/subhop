@@ -1282,3 +1282,64 @@ func TestLoadQuotasPrioritizesActiveAccount(t *testing.T) {
 		}
 	}
 }
+
+type countingListMux struct {
+	*cliFakeMux
+	listCalls int
+}
+
+func (c *countingListMux) ListPanes(ctx context.Context, sessionFilter string) ([]mux.Pane, error) {
+	c.listCalls++
+	return c.cliFakeMux.ListPanes(ctx, sessionFilter)
+}
+
+func TestAutoHealthyTickListsPanesOnceAcrossDeferredAndStalledCatchUp(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	h.app.Paths.UsageCache = ""
+	h.app.Cache = nil
+	h.agy.live = provider.LiveIdentity{Found: true, MatchedID: "agy-2", Email: "b@example.com"}
+	reg, err := h.app.Vault.LoadRegistry()
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	reg.SetActive("agy", "agy-2")
+	if err := h.app.Vault.SaveRegistry(reg); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	if code, out, errOut := h.run("auto", "on"); code != 0 {
+		t.Fatalf("auto on failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Pre-populate a pending deferred busy pane on active account agy-2 while another pane is quota-stalled.
+	st := autofailover.NewState()
+	autofailover.QueuePendingReloadItems(&st, h.now.Add(-2*time.Minute), "agy", "agy-2", []autofailover.PendingReload{
+		{PaneID: "block:busy-1", TargetID: "agy-2", QueuedAt: h.now.Add(-2 * time.Minute), AllowIdleDrain: true},
+	})
+	if err := autofailover.SaveState(h.app.Paths.AutoState, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	fm := newCLIFakeMux()
+	attachFakeMux(h, fm)
+	cm := &countingListMux{cliFakeMux: fm}
+	openCalls := 0
+	h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) {
+		openCalls++
+		return cm, nil
+	}
+
+	code, out, errOut := h.run("auto", "tick", "--daemon", "--provider", "agy")
+	if code != 0 {
+		t.Fatalf("auto tick failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if openCalls != 1 {
+		t.Fatalf("expected openMux called once across deferred drain + stalled catch-up, got %d", openCalls)
+	}
+	if cm.listCalls != 1 {
+		t.Fatalf("expected ListPanes called once across deferred drain + stalled catch-up, got %d", cm.listCalls)
+	}
+	if !strings.Contains(out, "Auto-reloaded agy:") || !strings.HasPrefix(out, "[") {
+		t.Fatalf("expected timestamped daemon reload log line, got %q", out)
+	}
+}

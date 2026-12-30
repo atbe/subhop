@@ -31,6 +31,8 @@ type reloadRequest struct {
 	ExpectedActiveID   string
 	StaleSourceIDs     map[string]bool
 	MuxKind            string
+	Mux                mux.Multiplexer
+	Panes              []mux.Pane
 	Session            string
 	PaneIDs            []string
 	ExcludePaneIDs     map[string]bool
@@ -79,14 +81,19 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy, codex, or claude)", prov)
 	}
 
-	m, err := a.openMux(ctx, req.MuxKind)
-	if err != nil {
-		return reloadOutcome{}, err
+	m := req.Mux
+	if m == nil {
+		var err error
+		m, err = a.openMux(ctx, req.MuxKind)
+		if err != nil {
+			return reloadOutcome{}, err
+		}
 	}
 
 	opts := a.ReloadDefaults
 	opts.Provider = prov
 	opts.Session = strings.TrimSpace(req.Session)
+	opts.Panes = req.Panes
 	opts.PaneIDs = req.PaneIDs
 	opts.ExcludePaneIDs = req.ExcludePaneIDs
 	opts.Force = req.Force
