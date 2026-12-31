@@ -50,7 +50,6 @@ var (
 	}
 
 	reGoogleClientID         = regexp.MustCompile(`[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com`)
-	reGoogleClientSecret     = regexp.MustCompile(`GOCSPX-[A-Za-z0-9_-]{16,64}`)
 	googleClientIDSuffix     = []byte(".apps.googleusercontent.com")
 	googleClientSecretPrefix = []byte("GOCSPX-")
 
@@ -368,11 +367,8 @@ func scanBinaryForClient(binPath string, idHashes, secretHashes map[string]bool)
 			}
 		}
 		if foundSecret == "" && bytes.Contains(window, googleClientSecretPrefix) {
-			for _, m := range reGoogleClientSecret.FindAll(window, -1) {
-				if matched := matchClientSecretHash(m, secretHashes); matched != "" {
-					foundSecret = matched
-					break
-				}
+			if matched := findSecretInWindow(window, secretHashes); matched != "" {
+				foundSecret = matched
 			}
 		}
 		if foundID != "" && foundSecret != "" {
@@ -415,6 +411,46 @@ func matchClientIDHash(m []byte, idHashes map[string]bool) string {
 		}
 	}
 	return ""
+}
+
+// findSecretInWindow scans every GOCSPX- occurrence in window (advancing by the
+// prefix length so back-to-back .rodata secrets without NUL separators are never
+// swallowed inside an earlier greedy match) and checks each candidate against secretHashes.
+func findSecretInWindow(window []byte, secretHashes map[string]bool) string {
+	const (
+		minSecretLen = len("GOCSPX-") + 16
+		maxSecretLen = len("GOCSPX-") + 64
+	)
+	pos := 0
+	for pos < len(window) {
+		idx := bytes.Index(window[pos:], googleClientSecretPrefix)
+		if idx < 0 {
+			return ""
+		}
+		start := pos + idx
+		end := start + len(googleClientSecretPrefix)
+		limit := start + maxSecretLen
+		if limit > len(window) {
+			limit = len(window)
+		}
+		for end < limit && isGoogleSecretChar(window[end]) {
+			end++
+		}
+		if end-start >= minSecretLen {
+			if matched := matchClientSecretHash(window[start:end], secretHashes); matched != "" {
+				return matched
+			}
+		}
+		pos = start + len(googleClientSecretPrefix)
+	}
+	return ""
+}
+
+func isGoogleSecretChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '_' || c == '-'
 }
 
 // matchClientSecretHash checks GOCSPX- prefixes of m against secretHashes so

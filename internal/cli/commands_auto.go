@@ -36,6 +36,8 @@ type autoTickOptions struct {
 	Reload                bool
 	IncludeAPIKey         bool
 	IncludeAPIKeyExplicit bool
+	Include3P             bool
+	Include3PExplicit     bool
 	MuxKind               string
 	Prompt                string
 	NoPrompt              bool
@@ -117,6 +119,7 @@ func (a *App) defaultAutoTickOptions(s config.Settings) autoTickOptions {
 		MaxPerHour:    s.AutoMaxSwitchesPerHour,
 		Reload:        s.AutoFailoverReload,
 		IncludeAPIKey: s.AutoIncludeAPIKey,
+		Include3P:     s.AutoInclude3P,
 		MuxKind:       "auto",
 		Prompt:        mux.DefaultContinuationPrompt,
 	}
@@ -206,7 +209,7 @@ Examples:
   subhop auto tick --dry-run
   subhop auto tick --provider agy --trigger-pct 1 --min-pct 5
   subhop auto run --interval 60s --provider agy,claude
-  subhop auto install --interval 60s --provider agy
+  subhop auto install --interval 60s --provider all --include-3p
   subhop auto off
 `)
 }
@@ -223,6 +226,7 @@ type autoCommonFlags struct {
 	reload        *bool
 	noReload      *bool
 	includeAPIKey *bool
+	include3P     *bool
 	muxKind       *string
 	prompt        *string
 	noPrompt      *bool
@@ -245,6 +249,7 @@ func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickO
 	cf.maxPerHour = fs.Int("max-per-hour", defaults.MaxPerHour, "maximum automatic switches per provider in a rolling 1h window")
 	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex multiplexer panes after switching")
 	cf.noReload = fs.Bool("no-reload", false, "skip reloading multiplexer panes after switching")
+	cf.include3P = fs.Bool("include-3p", defaults.Include3P, "on agy, also auto-switch when 3p (Claude/GPT) quota runs out")
 	cf.includeAPIKey = fs.Bool("include-api-key", defaults.IncludeAPIKey, "allow pay-per-token API-key fallback when no OAuth account is eligible (auto-returns to OAuth on recovery)")
 	cf.muxKind = fs.String("mux", defaults.MuxKind, "multiplexer backend for reload (auto|rex|tmux)")
 	cf.prompt = fs.String("prompt", defaults.Prompt, "continuation prompt sent after reload resume")
@@ -323,6 +328,10 @@ func (a *App) buildAutoTickOptions(fs *flag.FlagSet, cf *autoCommonFlags, base a
 	if flagWasSet(fs, "include-api-key") {
 		opts.IncludeAPIKey = *cf.includeAPIKey
 		opts.IncludeAPIKeyExplicit = true
+	}
+	if flagWasSet(fs, "include-3p") {
+		opts.Include3P = *cf.include3P
+		opts.Include3PExplicit = true
 	}
 	opts.MuxKind = strings.TrimSpace(*cf.muxKind)
 	opts.Prompt = *cf.prompt
@@ -438,6 +447,10 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 	if !opts.IncludeAPIKeyExplicit {
 		includeAPIKey = latestCfg.AutoIncludeAPIKey
 	}
+	include3P := opts.Include3P
+	if !opts.Include3PExplicit {
+		include3P = latestCfg.AutoInclude3P
+	}
 
 	pol := autofailover.Policy{
 		Enabled:              true,
@@ -450,6 +463,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 		RateWindow:           autofailover.DefaultRateWindow,
 		MaxSwitchesPerWindow: opts.MaxPerHour,
 		IncludeAPIKey:        includeAPIKey,
+		Include3P:            include3P,
 	}
 
 	stateDirty := false
@@ -1415,6 +1429,7 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 					RateWindow:           autofailover.DefaultRateWindow,
 					MaxSwitchesPerWindow: opts.MaxPerHour,
 					IncludeAPIKey:        opts.IncludeAPIKey,
+					Include3P:            opts.Include3P,
 				}
 				for _, p := range ps {
 					accts, quotasByID := providerAccountsAndQuotas(p.Name(), reg, slots)
@@ -1453,6 +1468,7 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 				"interval_sec":         settings.AutoIntervalSec,
 				"auto_failover_reload": settings.AutoFailoverReload,
 				"auto_include_api_key": settings.AutoIncludeAPIKey,
+				"auto_include_3p":      settings.AutoInclude3P,
 			},
 			"service":        svcStatus,
 			"providers":      previews,
@@ -1489,8 +1505,8 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 	_, _ = fmt.Fprintln(a.Stdout)
 	_, _ = fmt.Fprintf(a.Stdout, "  Thresholds: trigger<=%d%%, min>=%d%%, gain>=%d%%\n",
 		settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoMinGainPct)
-	_, _ = fmt.Fprintf(a.Stdout, "  Guards:     cooldown=%ds, max=%d/hr, interval=%ds, reload=%v, include-api-key=%v\n",
-		settings.AutoCooldownSec, settings.AutoMaxSwitchesPerHour, settings.AutoIntervalSec, settings.AutoFailoverReload, settings.AutoIncludeAPIKey)
+	_, _ = fmt.Fprintf(a.Stdout, "  Guards:     cooldown=%ds, max=%d/hr, interval=%ds, reload=%v, include-3p=%v, include-api-key=%v\n",
+		settings.AutoCooldownSec, settings.AutoMaxSwitchesPerHour, settings.AutoIntervalSec, settings.AutoFailoverReload, settings.AutoInclude3P, settings.AutoIncludeAPIKey)
 
 	if len(previews) > 0 {
 		_, _ = fmt.Fprintln(a.Stdout)
@@ -1510,8 +1526,11 @@ func (a *App) cmdAutoStatus(ctx context.Context, g GlobalFlags, args []string) i
 				activeStr = "(none)"
 			}
 			extra := ""
+			if d.LimitingGroup != "" {
+				extra += fmt.Sprintf(" [limiting: %s]", d.LimitingGroup)
+			}
 			if pending := autofailover.PrunePendingReloads(st.Providers[d.Provider].PendingReloads, a.now(), d.ActiveID); len(pending) > 0 {
-				extra = fmt.Sprintf(" [pending reload: %d]", len(pending))
+				extra += fmt.Sprintf(" [pending reload: %d]", len(pending))
 			}
 			_, _ = fmt.Fprintf(a.Stdout, "  %-7s active=%-22s rem=%-4s action=%s (%s)%s\n",
 				d.Provider, activeStr, pctStr, d.Action, d.Reason, extra)
@@ -1688,6 +1707,9 @@ func (a *App) cmdAutoInstall(ctx context.Context, g GlobalFlags, args []string) 
 	}
 	if flagWasSet(fs, "include-api-key") {
 		stored.AutoIncludeAPIKey = opts.IncludeAPIKey
+	}
+	if flagWasSet(fs, "include-3p") {
+		stored.AutoInclude3P = opts.Include3P
 	}
 	stored.AutoIntervalSec = int(intervalFlag.Seconds())
 	serr := config.SaveSettings(a.Paths.ConfigFile, stored)

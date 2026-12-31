@@ -55,6 +55,7 @@ type Policy struct {
 	RateWindow           time.Duration
 	MaxSwitchesPerWindow int
 	IncludeAPIKey        bool
+	Include3P            bool
 }
 
 // Normalized returns a defensive copy of Policy with safe defaults applied.
@@ -293,14 +294,7 @@ func Evaluate(
 				others = append(others, acct)
 			}
 		}
-		bestOAuth := rank.SelectBest(provName, others, quotas, "", rank.Options{
-			Strategy:      pol.Strategy,
-			Bucket:        pol.Bucket,
-			MinPct:        returnFloor,
-			HasMin:        true,
-			MinInclusive:  true,
-			IncludeAPIKey: false,
-		})
+		bestOAuth := selectBestOAuthForPolicy(provName, others, quotas, pol, returnFloor)
 		if !bestOAuth.Found || bestOAuth.Best == nil || bestOAuth.Best.RemainingPct == nil || !bestOAuth.Best.Healthy {
 			dec.Action = ActionHoldHealthy
 			dec.Reason = fmt.Sprintf("on %s fallback %s; waiting for OAuth recovery (>= %.0f%% remaining)", kindLabel, dec.ActiveDesc, returnFloor)
@@ -339,7 +333,7 @@ func Evaluate(
 		return dec
 	}
 
-	activePct, limGrp, avail, availReason := activeEffectiveRemaining(activeRec, quotas, pol.Bucket)
+	activePct, limGrp, avail, availReason := activeEffectiveRemainingForPolicy(activeRec, quotas, pol)
 	if !avail {
 		dec.Action = ActionHoldActiveUnavailable
 		dec.Reason = availReason
@@ -392,30 +386,44 @@ func Evaluate(
 		return dec
 	}
 
-	// When effectiveFloor > 100, no OAuth account can satisfy >= effectiveFloor
-	// (remaining quota is bounded at 100%). Restrict SelectBest to API-key
-	// candidates so rank.SelectBest does not clamp MinPct to 100 and return an
-	// OAuth account that hysteresis would immediately reject.
-	searchAccounts := others
-	if effectiveFloor > 100 {
-		searchAccounts = make([]store.AccountRecord, 0, len(others))
-		for _, acct := range others {
-			if rank.IsAPIKeyAccount(acct) {
-				searchAccounts = append(searchAccounts, acct)
+	var (
+		bestRes         rank.Result
+		holdHint        string
+		unknownCheckBkt = effectiveSearchBucket(provName, accounts, quotas, pol)
+	)
+	if isAgyDualBucketMode(provName, pol) {
+		bestRes, holdHint = selectAgyDualBucketCandidate(activeRec, others, quotas, pol, effectiveFloor, limGrp)
+		unknownCheckBkt = ""
+	} else {
+		// When effectiveFloor > 100, no OAuth account can satisfy >= effectiveFloor
+		// (remaining quota is bounded at 100%). Restrict SelectBest to API-key
+		// candidates so rank.SelectBest does not clamp MinPct to 100 and return an
+		// OAuth account that hysteresis would immediately reject.
+		searchAccounts := others
+		if effectiveFloor > 100 {
+			searchAccounts = make([]store.AccountRecord, 0, len(others))
+			for _, acct := range others {
+				if rank.IsAPIKeyAccount(acct) {
+					searchAccounts = append(searchAccounts, acct)
+				}
 			}
 		}
+		bestRes = rank.SelectBest(provName, searchAccounts, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        unknownCheckBkt,
+			MinPct:        effectiveFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: pol.IncludeAPIKey,
+		})
 	}
-	bestRes := rank.SelectBest(provName, searchAccounts, quotas, "", rank.Options{
-		Strategy:      pol.Strategy,
-		Bucket:        pol.Bucket,
-		MinPct:        effectiveFloor,
-		HasMin:        true,
-		MinInclusive:  true,
-		IncludeAPIKey: pol.IncludeAPIKey,
-	})
 	if !bestRes.Found || bestRes.Best == nil {
 		dec.Action = ActionHoldNoCandidate
-		dec.Reason = fmt.Sprintf("no eligible backup account with >= %.0f%% remaining (%s)", effectiveFloor, bestRes.Reason)
+		if holdHint != "" {
+			dec.Reason = holdHint
+		} else {
+			dec.Reason = fmt.Sprintf("no eligible backup account with >= %.0f%% remaining (%s)", effectiveFloor, bestRes.Reason)
+		}
 		return dec
 	}
 
@@ -429,7 +437,7 @@ func Evaluate(
 		targetLabel := payPerTokenLabel(target.Record)
 		// Fail closed before starting pay-per-token billing if any enabled,
 		// non-quarantined OAuth backup has unknown/errored/stale quota.
-		if unknownDesc, hasUnknown := findUnknownOAuthBackup(others, quotas, pol.Bucket); hasUnknown {
+		if unknownDesc, hasUnknown := findUnknownOAuthBackup(others, quotas, unknownCheckBkt); hasUnknown {
 			dec.Action = ActionHoldNoCandidate
 			dec.Reason = fmt.Sprintf("holding before paid %s fallback: OAuth backup %s quota is unavailable or stale", targetLabel, unknownDesc)
 			return dec
@@ -510,7 +518,7 @@ func ShouldHealStaleTokenDrift(
 		return false, ""
 	}
 
-	livePct, _, liveAvail, _ := activeEffectiveRemaining(liveRec, quotas, pol.Bucket)
+	livePct, _, liveAvail, _ := activeEffectiveRemainingForPolicy(liveRec, quotas, pol)
 	if !liveAvail || livePct > pol.TriggerPct {
 		return false, ""
 	}
@@ -526,21 +534,20 @@ func ShouldHealStaleTokenDrift(
 		// Never heal back to paid pay-per-token billing when another OAuth account
 		// is already healthy and eligible; let Evaluate switch straight to OAuth.
 		returnFloor := math.Max(pol.MinPct, pol.TriggerPct+pol.MinGainPct)
-		bestOAuth := rank.SelectBest(vaultRec.Provider, accounts, quotas, liveID, rank.Options{
-			Strategy:      pol.Strategy,
-			Bucket:        pol.Bucket,
-			MinPct:        returnFloor,
-			HasMin:        true,
-			MinInclusive:  true,
-			IncludeAPIKey: false,
-		})
+		oauthOthers := make([]store.AccountRecord, 0, len(accounts))
+		for _, acct := range accounts {
+			if acct.ID != liveID && !rank.IsAPIKeyAccount(acct) {
+				oauthOthers = append(oauthOthers, acct)
+			}
+		}
+		bestOAuth := selectBestOAuthForPolicy(vaultRec.Provider, oauthOthers, quotas, pol, returnFloor)
 		if bestOAuth.Found && bestOAuth.Best != nil && bestOAuth.Best.RemainingPct != nil && bestOAuth.Best.Healthy && bestOAuth.Best.Record.ID != liveID {
 			return false, ""
 		}
 		return true, fmt.Sprintf("live %s (%.0f%% <= %.0f%%) clobbered active vault %s account %s",
 			displayAccount(liveRec), livePct, pol.TriggerPct, payPerTokenLabel(vaultRec), displayAccount(vaultRec))
 	}
-	vaultPct, _, vaultAvail, _ := activeEffectiveRemaining(vaultRec, quotas, pol.Bucket)
+	vaultPct, _, vaultAvail, _ := activeEffectiveRemainingForPolicy(vaultRec, quotas, pol)
 	if !vaultAvail || vaultPct <= pol.TriggerPct {
 		return false, ""
 	}
@@ -585,7 +592,7 @@ func ShouldHealKeyringFileDrift(
 			return true, fmt.Sprintf("token file drifted from keyring for active vault %s account %s",
 				payPerTokenLabel(acct), displayAccount(acct))
 		}
-		vaultPct, _, vaultAvail, _ := activeEffectiveRemaining(acct, quotas, pol.Bucket)
+		vaultPct, _, vaultAvail, _ := activeEffectiveRemainingForPolicy(acct, quotas, pol)
 		if !vaultAvail || vaultPct <= pol.TriggerPct {
 			return false, ""
 		}
@@ -605,7 +612,7 @@ func ExhaustedAccountIDs(
 	pol := policy.Normalized()
 	out := make(map[string]bool)
 	for _, acct := range accounts {
-		rem, _, avail, _ := activeEffectiveRemaining(acct, quotas, pol.Bucket)
+		rem, _, avail, _ := activeEffectiveRemainingForPolicy(acct, quotas, pol)
 		if avail && rem <= pol.TriggerPct {
 			out[acct.ID] = true
 		}
@@ -953,6 +960,356 @@ func ReloadedPaneIDsForAccount(records map[string]PaneReloadRecord, now time.Tim
 		}
 	}
 	return out
+}
+
+func isAgyDualBucketMode(provName string, pol Policy) bool {
+	return strings.EqualFold(strings.TrimSpace(provName), "agy") &&
+		pol.Include3P &&
+		(pol.Bucket == "" || pol.Bucket == "gemini")
+}
+
+func isAgyDefaultGeminiMode(provName string, pol Policy) bool {
+	return strings.EqualFold(strings.TrimSpace(provName), "agy") &&
+		!pol.Include3P &&
+		pol.Bucket == ""
+}
+
+func effectiveSearchBucket(provName string, accounts []store.AccountRecord, quotas map[string]provider.QuotaSnapshot, pol Policy) string {
+	if isAgyDefaultGeminiMode(provName, pol) {
+		for _, acct := range accounts {
+			if q, ok := quotas[acct.ID]; ok && len(rank.FilterBuckets(q.Buckets, "gemini")) > 0 {
+				return "gemini"
+			}
+		}
+		return ""
+	}
+	return pol.Bucket
+}
+
+func activeEffectiveRemainingForPolicy(
+	acct store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	pol Policy,
+) (pct float64, limGrp string, ok bool, reason string) {
+	if isAgyDualBucketMode(acct.Provider, pol) {
+		return activeEffectiveRemaining(acct, quotas, "")
+	}
+	if isAgyDefaultGeminiMode(acct.Provider, pol) {
+		if q, found := quotas[acct.ID]; found && len(rank.FilterBuckets(q.Buckets, "gemini")) > 0 {
+			return activeEffectiveRemaining(acct, quotas, "gemini")
+		}
+		return activeEffectiveRemaining(acct, quotas, "")
+	}
+	return activeEffectiveRemaining(acct, quotas, pol.Bucket)
+}
+
+func snapshotBucketRemaining(acct store.AccountRecord, quotas map[string]provider.QuotaSnapshot, bucket string) (float64, bool) {
+	q, found := quotas[acct.ID]
+	if !found || rank.IsAuthError(q.Error) {
+		return 0, false
+	}
+	buckets := rank.FilterBuckets(q.Buckets, bucket)
+	if len(buckets) == 0 {
+		return 0, false
+	}
+	remPtr, _ := provider.ComputeBinding(buckets)
+	if remPtr == nil {
+		return 0, false
+	}
+	return *remPtr, true
+}
+
+func filterAccountsWithBucketAbove(accounts []store.AccountRecord, quotas map[string]provider.QuotaSnapshot, bucket string, threshold float64) []store.AccountRecord {
+	var out []store.AccountRecord
+	for _, acct := range accounts {
+		rem, ok := snapshotBucketRemaining(acct, quotas, bucket)
+		if ok && rem > threshold {
+			out = append(out, acct)
+		}
+	}
+	return out
+}
+
+func betterRankResult(a, b rank.Result) rank.Result {
+	if !a.Found || a.Best == nil {
+		return b
+	}
+	if !b.Found || b.Best == nil {
+		return a
+	}
+	if a.Best.Healthy != b.Best.Healthy {
+		if a.Best.Healthy {
+			return a
+		}
+		return b
+	}
+	aRem, bRem := 0.0, 0.0
+	if a.Best.RemainingPct != nil {
+		aRem = *a.Best.RemainingPct
+	}
+	if b.Best.RemainingPct != nil {
+		bRem = *b.Best.RemainingPct
+	}
+	if bRem > aRem {
+		return b
+	}
+	return a
+}
+
+// selectBestOAuthForPolicy picks the best eligible OAuth account for returning from a
+// pay-per-token account (or checking whether drift heal should yield to an OAuth switch).
+// In agy dual-bucket mode, only accounts healthy on both buckets (min > TriggerPct with at
+// least one bucket >= minFloor) qualify so returning never immediately bounces back.
+func selectBestOAuthForPolicy(
+	provName string,
+	oauthAccounts []store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	pol Policy,
+	minFloor float64,
+) rank.Result {
+	if !isAgyDualBucketMode(provName, pol) {
+		bkt := effectiveSearchBucket(provName, oauthAccounts, quotas, pol)
+		return rank.SelectBest(provName, oauthAccounts, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        bkt,
+			MinPct:        minFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: false,
+		})
+	}
+	tier1 := rank.SelectBest(provName, oauthAccounts, quotas, "", rank.Options{
+		Strategy:      pol.Strategy,
+		Bucket:        "",
+		MinPct:        minFloor,
+		HasMin:        true,
+		MinInclusive:  true,
+		IncludeAPIKey: false,
+	})
+	if tier1.Found && tier1.Best != nil && tier1.Best.Healthy {
+		return tier1
+	}
+	gemAbove := filterAccountsWithBucketAbove(oauthAccounts, quotas, "3p", pol.TriggerPct)
+	tier2Gem := rank.SelectBest(provName, gemAbove, quotas, "", rank.Options{
+		Strategy:      pol.Strategy,
+		Bucket:        "gemini",
+		MinPct:        minFloor,
+		HasMin:        true,
+		MinInclusive:  true,
+		IncludeAPIKey: false,
+	})
+	tpAbove := filterAccountsWithBucketAbove(oauthAccounts, quotas, "gemini", pol.TriggerPct)
+	tier23P := rank.SelectBest(provName, tpAbove, quotas, "", rank.Options{
+		Strategy:      pol.Strategy,
+		Bucket:        "3p",
+		MinPct:        minFloor,
+		HasMin:        true,
+		MinInclusive:  true,
+		IncludeAPIKey: false,
+	})
+	bestTier2 := betterRankResult(tier2Gem, tier23P)
+	if bestTier2.Found && bestTier2.Best != nil && bestTier2.Best.Healthy {
+		return bestTier2
+	}
+	return tier1
+}
+
+// selectAgyDualBucketCandidate selects the best backup for agy when Include3P is enabled.
+// It strictly increases the count of healthy buckets (0->2, 1->2, or 0->1) so dual-bucket
+// watching never strands partial-bucket headroom (e.g. 97% Gemini / 4.5% 3p) and never
+// ping-pongs between two complementary single-bucket accounts (e.g. 97%/0% <-> 0%/100%).
+func selectAgyDualBucketCandidate(
+	activeRec store.AccountRecord,
+	others []store.AccountRecord,
+	quotas map[string]provider.QuotaSnapshot,
+	pol Policy,
+	effectiveFloor float64,
+	limGrp string,
+) (rank.Result, string) {
+	gemActive, hasGem := snapshotBucketRemaining(activeRec, quotas, "gemini")
+	tpActive, has3P := snapshotBucketRemaining(activeRec, quotas, "3p")
+	if !hasGem || !has3P {
+		searchAccounts := others
+		if effectiveFloor > 100 {
+			searchAccounts = make([]store.AccountRecord, 0, len(others))
+			for _, acct := range others {
+				if rank.IsAPIKeyAccount(acct) {
+					searchAccounts = append(searchAccounts, acct)
+				}
+			}
+		}
+		return rank.SelectBest("agy", searchAccounts, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        "",
+			MinPct:        effectiveFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: pol.IncludeAPIKey,
+		}), ""
+	}
+
+	oauthOthers := make([]store.AccountRecord, 0, len(others))
+	apiKeyOthers := make([]store.AccountRecord, 0, len(others))
+	for _, acct := range others {
+		if rank.IsAPIKeyAccount(acct) {
+			apiKeyOthers = append(apiKeyOthers, acct)
+		} else {
+			oauthOthers = append(oauthOthers, acct)
+		}
+	}
+
+	gemExhausted := gemActive <= pol.TriggerPct
+	tpExhausted := tpActive <= pol.TriggerPct
+	bothExhausted := gemExhausted && tpExhausted
+
+	if effectiveFloor <= 100 {
+		var staleFallback rank.Result
+
+		// Tier 1: dual-healthy OAuth accounts (both gemini and 3p >= effectiveFloor).
+		tier1 := rank.SelectBest("agy", oauthOthers, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        "",
+			MinPct:        effectiveFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: false,
+		})
+		if tier1.Found && tier1.Best != nil {
+			if tier1.Best.Healthy {
+				return tier1, ""
+			}
+			staleFallback = tier1
+		}
+
+		// Tier 2: OAuth accounts where the exhausted bucket >= effectiveFloor and the
+		// companion bucket is strictly above TriggerPct (so next tick is healthy with zero ping-pong).
+		var tier2 rank.Result
+		if bothExhausted {
+			gemCands := filterAccountsWithBucketAbove(oauthOthers, quotas, "3p", pol.TriggerPct)
+			t2Gem := rank.SelectBest("agy", gemCands, quotas, "", rank.Options{
+				Strategy:      pol.Strategy,
+				Bucket:        "gemini",
+				MinPct:        effectiveFloor,
+				HasMin:        true,
+				MinInclusive:  true,
+				IncludeAPIKey: false,
+			})
+			tpCands := filterAccountsWithBucketAbove(oauthOthers, quotas, "gemini", pol.TriggerPct)
+			t23P := rank.SelectBest("agy", tpCands, quotas, "", rank.Options{
+				Strategy:      pol.Strategy,
+				Bucket:        "3p",
+				MinPct:        effectiveFloor,
+				HasMin:        true,
+				MinInclusive:  true,
+				IncludeAPIKey: false,
+			})
+			tier2 = betterRankResult(t2Gem, t23P)
+		} else {
+			exhaustedBkt, otherBkt := "gemini", "3p"
+			if tpExhausted {
+				exhaustedBkt, otherBkt = "3p", "gemini"
+			}
+			t2Cands := filterAccountsWithBucketAbove(oauthOthers, quotas, otherBkt, pol.TriggerPct)
+			tier2 = rank.SelectBest("agy", t2Cands, quotas, "", rank.Options{
+				Strategy:      pol.Strategy,
+				Bucket:        exhaustedBkt,
+				MinPct:        effectiveFloor,
+				HasMin:        true,
+				MinInclusive:  true,
+				IncludeAPIKey: false,
+			})
+		}
+		if tier2.Found && tier2.Best != nil {
+			if tier2.Best.Healthy {
+				return tier2, ""
+			}
+			if !staleFallback.Found {
+				staleFallback = tier2
+			}
+		}
+
+		// Tier 3: single-bucket OAuth rescue ONLY when active is exhausted on BOTH
+		// gemini and 3p (strictly increases healthy-bucket count 0 -> 1, preventing oscillation).
+		if bothExhausted {
+			t3Gem := rank.SelectBest("agy", oauthOthers, quotas, "", rank.Options{
+				Strategy:      pol.Strategy,
+				Bucket:        "gemini",
+				MinPct:        effectiveFloor,
+				HasMin:        true,
+				MinInclusive:  true,
+				IncludeAPIKey: false,
+			})
+			t33P := rank.SelectBest("agy", oauthOthers, quotas, "", rank.Options{
+				Strategy:      pol.Strategy,
+				Bucket:        "3p",
+				MinPct:        effectiveFloor,
+				HasMin:        true,
+				MinInclusive:  true,
+				IncludeAPIKey: false,
+			})
+			bestT3 := betterRankResult(t3Gem, t33P)
+			if bestT3.Found && bestT3.Best != nil {
+				if bestT3.Best.Healthy {
+					return bestT3, ""
+				}
+				if !staleFallback.Found {
+					staleFallback = bestT3
+				}
+			}
+		}
+
+		if staleFallback.Found && staleFallback.Best != nil {
+			return staleFallback, ""
+		}
+	}
+
+	// Tier 4: opt-in pay-per-token (PayGo / API-key) fallback.
+	if pol.IncludeAPIKey && len(apiKeyOthers) > 0 {
+		tier4 := rank.SelectBest("agy", apiKeyOthers, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        "",
+			MinPct:        effectiveFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: true,
+		})
+		if tier4.Found && tier4.Best != nil {
+			return tier4, ""
+		}
+	}
+
+	// Provide an actionable hold hint when a single-bucket backup exists on the exhausted
+	// bucket while active still retains headroom on the companion bucket.
+	if !bothExhausted && effectiveFloor <= 100 {
+		exhaustedBkt, otherBkt, otherActivePct := "gemini", "3p", tpActive
+		if tpExhausted {
+			exhaustedBkt, otherBkt, otherActivePct = "3p", "gemini", gemActive
+		}
+		singleOnly := rank.SelectBest("agy", oauthOthers, quotas, "", rank.Options{
+			Strategy:      pol.Strategy,
+			Bucket:        exhaustedBkt,
+			MinPct:        effectiveFloor,
+			HasMin:        true,
+			MinInclusive:  true,
+			IncludeAPIKey: false,
+		})
+		if singleOnly.Found && singleOnly.Best != nil {
+			grpLabel := limGrp
+			if grpLabel == "" {
+				grpLabel = exhaustedBkt
+			}
+			return rank.Result{Provider: "agy", Strategy: pol.Strategy, MinPct: effectiveFloor},
+				fmt.Sprintf("no dual-healthy backup for %s (active still has %.0f%% on %s; holding to avoid ping-pong; pass --bucket %s to switch on %s only)",
+					grpLabel, otherActivePct, otherBkt, exhaustedBkt, exhaustedBkt)
+		}
+	}
+
+	return rank.Result{
+		Provider: "agy",
+		Strategy: pol.Strategy,
+		MinPct:   effectiveFloor,
+		Reason:   fmt.Sprintf("no eligible account above %.0f%% remaining", effectiveFloor),
+	}, ""
 }
 
 func activeEffectiveRemaining(

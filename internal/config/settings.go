@@ -45,6 +45,7 @@ type Settings struct {
 	AutoIntervalSec        int    `json:"auto_interval_sec"`
 	AutoFailoverReload     bool   `json:"auto_failover_reload"`
 	AutoIncludeAPIKey      bool   `json:"auto_include_api_key,omitempty"`
+	AutoInclude3P          bool   `json:"auto_include_3p,omitempty"`
 }
 
 // DefaultSettings returns safe baseline settings.
@@ -198,6 +199,9 @@ func (s Settings) Normalize() Settings {
 	}
 	if v, ok := envBool(os.Getenv("SUBHOP_AUTO_INCLUDE_API_KEY")); ok {
 		s.AutoIncludeAPIKey = v
+	}
+	if v, ok := envBool(os.Getenv("SUBHOP_AUTO_INCLUDE_3P")); ok {
+		s.AutoInclude3P = v
 	}
 	if layout := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_LAYOUT"))); layout != "" {
 		switch layout {

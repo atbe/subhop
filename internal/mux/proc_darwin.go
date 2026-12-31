@@ -193,34 +193,25 @@ func parseDarwinPSLine(line string) (int, int, string, string, bool) {
 }
 
 // splitDarwinArgs splits macOS ps args output while reassembling space-bearing
-// values passed to known value flags (e.g. --add-dir /Users/me/My Project) up to
-// the next flag token so paths with spaces are not corrupted.
+// values passed to path/settings flags (e.g. --add-dir /Users/me/My Project) up
+// to the next flag token so paths with spaces are not corrupted. Single-token
+// enum/identifier flags (--model, --effort, --mode, --sandbox, etc.) and prompt
+// flags (-i, -p, --prompt-interactive, --print) are never merged so unquoted ps
+// prompt text cannot swallow flags or mimic a bounded argv element.
 func splitDarwinArgs(s string) []string {
 	tokens := strings.Fields(s)
 	if len(tokens) <= 1 {
 		return tokens
 	}
 	valueFlagWithSpacePath := map[string]bool{
-		"--add-dir":          true,
-		"--settings":         true,
-		"--agent":            true,
-		"--model":            true,
-		"--mode":             true,
-		"--effort":           true,
-		"--project":          true,
-		"--mcp-config":       true,
-		"--system-prompt":    true,
-		"--append-sysprompt": true,
-		"--cd":               true,
-		"-C":                 true,
-		"--profile":          true,
-		"-p":                 true,
-		"--config":           true,
-		"-c":                 true,
-		"--sandbox":          true,
-		"-s":                 true,
-		"--ask-for-approval": true,
-		"-a":                 true,
+		"--add-dir":    true,
+		"--cd":         true,
+		"-C":           true,
+		"--log-file":   true,
+		"--plugin-dir": true,
+		"--debug-file": true,
+		"--settings":   true,
+		"--mcp-config": true,
 	}
 	out := make([]string, 0, len(tokens))
 	for i := 0; i < len(tokens); i++ {
@@ -230,6 +221,10 @@ func splitDarwinArgs(s string) []string {
 			var parts []string
 			j := i + 1
 			for j < len(tokens) && !strings.HasPrefix(tokens[j], "-") {
+				if j > i+1 && (strings.EqualFold(tokens[j], "resume") || strings.EqualFold(tokens[j], "fork")) &&
+					j+1 < len(tokens) && (IsValidUUID(tokens[j+1]) || strings.HasPrefix(tokens[j+1], "-")) {
+					break
+				}
 				parts = append(parts, tokens[j])
 				j++
 			}

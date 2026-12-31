@@ -1343,3 +1343,117 @@ func TestAutoHealthyTickListsPanesOnceAcrossDeferredAndStalledCatchUp(t *testing
 		t.Fatalf("expected timestamped daemon reload log line, got %q", out)
 	}
 }
+
+func TestAutoInclude3PConfigEnvInstallAndTick(t *testing.T) {
+	h := newHarness(t)
+	seedAutoAccounts(t, h)
+	h.app.ExecutablePath = func() (string, error) {
+		return filepath.Join(h.dir, "subhop"), nil
+	}
+	h.app.OpenMux = func(_ context.Context, _ string) (mux.Multiplexer, error) {
+		return nil, errors.New("no supported terminal multiplexer found")
+	}
+	h.app.ServiceRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && len(args) >= 2 && args[1] == "is-active" {
+			return []byte("active\n"), nil
+		}
+		if name == "launchctl" && len(args) >= 1 && args[0] == "print" {
+			return []byte("state = running\n"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	p0 := 0.0
+	p65 := 65.0
+	h.agy.quotas = map[string]provider.QuotaSnapshot{
+		"agy-1": {
+			Provider: "agy", AccountID: "agy-1",
+			Buckets: []provider.Bucket{
+				{ID: "gemini-pro", Group: "Gemini Pro", Window: "5h", RemainingPct: 97},
+				{ID: "3p", Group: "Claude and GPT", Window: "5h", RemainingPct: 0},
+			},
+			BindingRemPct: &p0, LimitingGroup: "Claude and GPT",
+		},
+		"agy-2": {
+			Provider: "agy", AccountID: "agy-2",
+			Buckets: []provider.Bucket{
+				{ID: "gemini-pro", Group: "Gemini Pro", Window: "5h", RemainingPct: 65},
+				{ID: "3p", Group: "Claude and GPT", Window: "5h", RemainingPct: 100},
+			},
+			BindingRemPct: &p65, LimitingGroup: "Gemini Pro",
+		},
+	}
+
+	// 1. Default (auto_include_3p=false): agy-1 (97% Gemini / 0% 3p) holds healthy.
+	code, out, errOut := h.run("--json", "auto", "tick", "--provider", "agy", "--dry-run")
+	if code != 0 {
+		t.Fatalf("default dry-run failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var repDefault autoTickReport
+	if err := json.Unmarshal([]byte(out), &repDefault); err != nil {
+		t.Fatalf("decode default dry-run: %v (%s)", err, out)
+	}
+	if len(repDefault.Providers) != 1 || repDefault.Providers[0].Decision.Action != autofailover.ActionHoldHealthy {
+		t.Fatalf("expected hold_healthy when auto_include_3p=false, got %+v", repDefault.Providers)
+	}
+
+	// 2. Explicit --include-3p flag switches agy-1 -> agy-2 on 3p exhaustion.
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy", "--include-3p", "--dry-run")
+	if code != 0 {
+		t.Fatalf("include-3p dry-run failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var rep3P autoTickReport
+	if err := json.Unmarshal([]byte(out), &rep3P); err != nil {
+		t.Fatalf("decode include-3p dry-run: %v (%s)", err, out)
+	}
+	if len(rep3P.Providers) != 1 || !rep3P.Providers[0].Decision.ShouldSwitch || rep3P.Providers[0].Decision.TargetID != "agy-2" {
+		t.Fatalf("expected dry-run switch to agy-2 with --include-3p, got %+v", rep3P.Providers)
+	}
+
+	// 3. Config round-trip and auto status surfacing.
+	if c, o, e := h.run("auto", "on"); c != 0 {
+		t.Fatalf("auto on failed: code=%d out=%s err=%s", c, o, e)
+	}
+	if c, o, e := h.run("config", "set", "auto_include_3p", "true"); c != 0 {
+		t.Fatalf("config set auto_include_3p failed: code=%d out=%s err=%s", c, o, e)
+	}
+	if c, o, e := h.run("config", "get", "auto_include_3p"); c != 0 || strings.TrimSpace(o) != "true" {
+		t.Fatalf("config get auto_include_3p = %q (code=%d err=%s), want true", strings.TrimSpace(o), c, e)
+	}
+	code, statusJSON, errOut := h.run("--json", "auto", "status")
+	if code != 0 || !strings.Contains(statusJSON, `"auto_include_3p": true`) {
+		t.Fatalf("auto status json missing auto_include_3p=true: code=%d out=%s err=%s", code, statusJSON, errOut)
+	}
+	code, statusText, errOut := h.run("auto", "status")
+	if code != 0 || !strings.Contains(statusText, "include-3p=true") || !strings.Contains(statusText, "[limiting: Claude and GPT]") {
+		t.Fatalf("auto status text missing include-3p or limiting group: code=%d out=%s err=%s", code, statusText, errOut)
+	}
+
+	// 4. Env override SUBHOP_AUTO_INCLUDE_3P=0 overrides config true.
+	t.Setenv("SUBHOP_AUTO_INCLUDE_3P", "0")
+	code, out, errOut = h.run("--json", "auto", "tick", "--provider", "agy", "--dry-run")
+	if code != 0 {
+		t.Fatalf("env override dry-run failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	var repEnvOff autoTickReport
+	if err := json.Unmarshal([]byte(out), &repEnvOff); err != nil {
+		t.Fatalf("decode env override dry-run: %v (%s)", err, out)
+	}
+	if len(repEnvOff.Providers) != 1 || repEnvOff.Providers[0].Decision.Action != autofailover.ActionHoldHealthy {
+		t.Fatalf("expected SUBHOP_AUTO_INCLUDE_3P=0 to hold healthy, got %+v", repEnvOff.Providers)
+	}
+	t.Setenv("SUBHOP_AUTO_INCLUDE_3P", "")
+
+	// 5. `subhop auto install --provider all --include-3p` persists auto_include_3p=true.
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		if c, o, e := h.run("config", "set", "auto_include_3p", "false"); c != 0 {
+			t.Fatalf("reset auto_include_3p failed: code=%d out=%s err=%s", c, o, e)
+		}
+		if c, o, e := h.run("auto", "install", "--provider", "all", "--interval", "20s", "--include-3p"); c != 0 {
+			t.Fatalf("auto install --include-3p failed: code=%d out=%s err=%s", c, o, e)
+		}
+		if c, o, e := h.run("config", "get", "auto_include_3p"); c != 0 || strings.TrimSpace(o) != "true" {
+			t.Fatalf("expected auto install --include-3p to persist true, got %q (code=%d err=%s)", strings.TrimSpace(o), c, e)
+		}
+	}
+}

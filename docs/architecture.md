@@ -127,6 +127,7 @@ type Settings struct {
     AgyDesktopSync         bool   `json:"agy_desktop_sync,omitempty"`   // default false (opt-in)
     ClaudeAutoApproveMoves bool   `json:"claude_auto_approve_moves"`    // default true for Claude ~/.claude.json approvedAccountMoves + settings.json switch-dialog suppression env vars
     AutoIncludeAPIKey      bool   `json:"auto_include_api_key,omitempty"` // default false (opt-in last-resort API-key fallback + auto-return to OAuth)
+    AutoInclude3P          bool   `json:"auto_include_3p,omitempty"`      // default false (opt-in agy dual-bucket failover including 3p Claude/GPT)
     ShareHistoryOnRun      bool   `json:"share_history_on_run"`         // default true for `claude` run
     RotateThreshold   int    `json:"rotate_threshold_pct"`         // default 10 (% remaining)
     MinBackupQuota    int    `json:"min_backup_quota_pct"`         // default 25 (% remaining)
