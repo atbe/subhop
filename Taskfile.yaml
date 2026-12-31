@@ -83,11 +83,15 @@ tasks:
           echo "everystate not installed (https://github.com/mattzcarey/everystate); skipping TLA+ check"
           exit 0
         fi
+        EVERYSTATE_WORKERS="${EVERYSTATE_WORKERS:-4}"
+        run_es() {
+          $EVERYSTATE -workers "$EVERYSTATE_WORKERS" "$@"
+        }
         check_buggy() {
           spec="$1"
           cfg="$2"
           set +e
-          $EVERYSTATE -config "$cfg" "$spec" >/dev/null
+          run_es -config "$cfg" "$spec" >/dev/null
           rc=$?
           set -e
           if [ "$rc" -ne 12 ]; then
@@ -103,7 +107,7 @@ tasks:
           specs/SwitchProtocolBuggyTakeover.cfg; do
           check_buggy specs/SwitchProtocol.tla "$cfg"
         done
-        $EVERYSTATE -config specs/SwitchProtocol.cfg specs/SwitchProtocol.tla
+        run_es -config specs/SwitchProtocol.cfg specs/SwitchProtocol.tla
 
         for cfg in \
           specs/KeyringFallbackAndRecoveryBuggyRollback.cfg \
@@ -111,7 +115,7 @@ tasks:
           specs/KeyringFallbackAndRecoveryBuggyAutoDegrade.cfg; do
           check_buggy specs/KeyringFallbackAndRecovery.tla "$cfg"
         done
-        $EVERYSTATE -config specs/KeyringFallbackAndRecovery.cfg specs/KeyringFallbackAndRecovery.tla
+        run_es -config specs/KeyringFallbackAndRecovery.cfg specs/KeyringFallbackAndRecovery.tla
 
         for cfg in \
           specs/ReloadHandoffBuggyKillBusyOrSelf.cfg \
@@ -123,14 +127,14 @@ tasks:
           specs/ReloadHandoffBuggyModalExit.cfg; do
           check_buggy specs/ReloadHandoff.tla "$cfg"
         done
-        $EVERYSTATE -config specs/ReloadHandoff.cfg specs/ReloadHandoff.tla
+        run_es -config specs/ReloadHandoff.cfg specs/ReloadHandoff.tla
 
         for cfg in \
           specs/LiveTokenReconcileBuggyNoReconcile.cfg \
           specs/LiveTokenReconcileBuggyCancelQuarantine.cfg; do
           check_buggy specs/LiveTokenReconcile.tla "$cfg"
         done
-        $EVERYSTATE -config specs/LiveTokenReconcile.cfg specs/LiveTokenReconcile.tla
+        run_es -config specs/LiveTokenReconcile.cfg specs/LiveTokenReconcile.tla
 
         for cfg in \
           specs/BestSelectionBuggyDisabled.cfg \
@@ -140,7 +144,7 @@ tasks:
           specs/BestSelectionBuggyAPIKey.cfg; do
           check_buggy specs/BestSelection.tla "$cfg"
         done
-        $EVERYSTATE -config specs/BestSelection.cfg specs/BestSelection.tla
+        run_es -config specs/BestSelection.cfg specs/BestSelection.tla
 
         for cfg in \
           specs/AutoFailoverBuggyCooldown.cfg \
@@ -151,7 +155,7 @@ tasks:
           specs/AutoFailoverBuggyHealOverwritesHealthy.cfg; do
           check_buggy specs/AutoFailover.tla "$cfg"
         done
-        $EVERYSTATE -config specs/AutoFailover.cfg specs/AutoFailover.tla
+        run_es -config specs/AutoFailover.cfg specs/AutoFailover.tla
 
         for cfg in \
           specs/APIKeyFailoverBuggyOptIn.cfg \
@@ -160,7 +164,7 @@ tasks:
           specs/APIKeyFailoverBuggyStrandedReturn.cfg; do
           check_buggy specs/APIKeyFailover.tla "$cfg"
         done
-        $EVERYSTATE -config specs/APIKeyFailover.cfg specs/APIKeyFailover.tla
+        run_es -config specs/APIKeyFailover.cfg specs/APIKeyFailover.tla
 
   build:
     desc: Build subhop for the current platform
