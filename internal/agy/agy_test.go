@@ -539,6 +539,26 @@ func TestOAuthDiscoveryRefreshAndIsolatedLogin(t *testing.T) {
 		t.Fatalf("DiscoverOAuthClient wrapper scan: %+v err=%v", found, err)
 	}
 
+	// 2b. Dynamic PATH shim (e.g. ~/.local/bin/agy Python/Node shim without hardcoded exec)
+	// placed ahead of the Homebrew wrapper on PATH must still unwrap to realBin.
+	if runtime.GOOS != "windows" {
+		t.Run("dynamic PATH shim unwrap", func(t *testing.T) {
+			shimDir := filepath.Join(tmp, "shim-bin")
+			brewDir := filepath.Join(tmp, "brew-bin")
+			_ = os.MkdirAll(shimDir, 0o700)
+			_ = os.MkdirAll(brewDir, 0o700)
+			shimPath := filepath.Join(shimDir, "agy")
+			brewWrapper := filepath.Join(brewDir, "agy")
+			_ = os.WriteFile(shimPath, []byte("#!/usr/bin/env python3\nimport os, sys\n# dynamic PATH shim\n"), 0o700)
+			_ = os.WriteFile(brewWrapper, []byte("#!/bin/sh\nexec \""+realBin+"\" \"$@\"\n"), 0o700)
+			t.Setenv("PATH", shimDir+string(os.PathListSeparator)+brewDir)
+			foundShim, shimErr := DiscoverOAuthClient(shimPath, AuthMethodConsumer)
+			if shimErr != nil || foundShim.ClientID != fakeID || foundShim.ClientSecret != fakeSec {
+				t.Fatalf("DiscoverOAuthClient dynamic PATH shim scan: %+v err=%v", foundShim, shimErr)
+			}
+		})
+	}
+
 	// 3. RefreshAccessToken preserves refresh_token when omitted and scrubs secrets on error.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ok" {

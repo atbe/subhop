@@ -27,7 +27,7 @@ import (
 
 const (
 	defaultTokenEndpoint = "https://oauth2.googleapis.com/token"
-	maxWrapperHops       = 3
+	maxWrapperHops       = 6
 	maxWrapperBytes      = 4096
 )
 
@@ -175,11 +175,19 @@ func DiscoverOAuthClient(agyBin, authMethod string) (OAuthClient, error) {
 }
 
 func unwrapExecutable(path string) (string, error) {
+	origBase := filepath.Base(path)
 	cur := path
+	var visited []os.FileInfo
 	for range maxWrapperHops {
+		if st, err := os.Stat(cur); err == nil {
+			visited = append(visited, st)
+		}
 		realPath, err := filepath.EvalSymlinks(cur)
 		if err == nil {
 			cur = realPath
+			if st, statErr := os.Stat(cur); statErr == nil && !sameVisitedFile(st, visited) {
+				visited = append(visited, st)
+			}
 		}
 		f, err := os.Open(cur)
 		if err != nil {
@@ -193,12 +201,61 @@ func unwrapExecutable(path string) (string, error) {
 			return cur, nil
 		}
 		next := extractExecTarget(string(head), filepath.Dir(cur))
+		if next != "" {
+			if st, statErr := os.Stat(next); statErr == nil && sameVisitedFile(st, visited) {
+				next = ""
+			}
+		}
+		if next == "" {
+			next = findNextExecutableInPATH(origBase, visited)
+		}
 		if next == "" || next == cur {
 			return cur, nil
 		}
 		cur = next
 	}
 	return cur, nil
+}
+
+func sameVisitedFile(fi os.FileInfo, visited []os.FileInfo) bool {
+	if fi == nil {
+		return false
+	}
+	for _, seen := range visited {
+		if os.SameFile(fi, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func findNextExecutableInPATH(name string, visited []os.FileInfo) string {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		return ""
+	}
+	dirs := filepath.SplitList(os.Getenv("PATH"))
+	if runtime.GOOS != "windows" && (name == "agy" || name == "antigravity") {
+		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin")
+	}
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		st, err := os.Stat(cand)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+			continue
+		}
+		if sameVisitedFile(st, visited) {
+			continue
+		}
+		return cand
+	}
+	return ""
 }
 
 func extractExecTarget(script, baseDir string) string {
