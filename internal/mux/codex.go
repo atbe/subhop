@@ -208,13 +208,28 @@ func ValidateCodexReloadArgv(origArgv []string) error {
 		effective = unwrapped
 	}
 	args := effective[1:]
+	sawSubcmd := false
+	sawSessionID := false
 	for i := 0; i < len(args); i++ {
-		arg := args[i]
+		arg := strings.TrimSpace(args[i])
+		if arg == "" {
+			continue
+		}
 		if arg == "--" {
 			break
 		}
 		if !strings.HasPrefix(arg, "-") {
-			continue
+			if !sawSubcmd && (strings.EqualFold(arg, "resume") || strings.EqualFold(arg, "fork")) {
+				sawSubcmd = true
+				continue
+			}
+			if sawSubcmd && !sawSessionID && IsValidUUID(arg) {
+				sawSessionID = true
+				continue
+			}
+			// First non-subcommand positional begins the user prompt; stop scanning
+			// so flag-like words inside an unquoted ps prompt are never validated as CLI flags.
+			break
 		}
 		if eqIdx := strings.IndexByte(arg, '='); eqIdx > 0 {
 			flagName := arg[:eqIdx]
@@ -235,6 +250,20 @@ func ValidateCodexReloadArgv(origArgv []string) error {
 		return errors.New("codex argv contains non-allowlisted or potentially secret flag (" + arg + "); refusing unsafe replay")
 	}
 	return nil
+}
+
+func isKnownCodexFlagToken(tok string) bool {
+	if !strings.HasPrefix(tok, "-") || tok == "-" {
+		return false
+	}
+	if tok == "--" {
+		return true
+	}
+	name := tok
+	if eqIdx := strings.IndexByte(tok, '='); eqIdx > 0 {
+		name = tok[:eqIdx]
+	}
+	return codexSafeBoolFlags[name] || codexSafeValueFlags[name] || codexValueFlags[name] || codexStrippedBoolFlags[name] || codexStrippedValueFlags[name]
 }
 
 // PreserveCodexArgs extracts the codex executable and allowlisted non-secret startup flags
@@ -261,8 +290,13 @@ func PreserveCodexArgs(origArgv []string) (bin string, preserved []string) {
 	}
 
 	args := effective[1:]
+	sawSubcmd := false
+	sawSessionID := false
 	for i := 0; i < len(args); i++ {
-		arg := args[i]
+		arg := sanitizeArgControlChars(strings.TrimSpace(args[i]))
+		if arg == "" {
+			continue
+		}
 		if arg == "--" {
 			// Positional prompt after -- is intentionally dropped on resume.
 			break
@@ -271,29 +305,52 @@ func PreserveCodexArgs(origArgv []string) (bin string, preserved []string) {
 			if eqIdx := strings.IndexByte(arg, '='); eqIdx > 0 {
 				flagName := arg[:eqIdx]
 				if codexSafeValueFlags[flagName] {
-					preserved = append(preserved, sanitizeArgControlChars(arg))
+					preserved = append(preserved, arg)
 				}
 				continue
 			}
 			if codexSafeBoolFlags[arg] {
-				preserved = append(preserved, sanitizeArgControlChars(arg))
+				preserved = append(preserved, arg)
 				continue
 			}
 			if codexSafeValueFlags[arg] {
-				preserved = append(preserved, sanitizeArgControlChars(arg))
-				if i+1 < len(args) {
-					i++
-					preserved = append(preserved, sanitizeArgControlChars(args[i]))
+				if i+1 >= len(args) {
+					continue
 				}
+				next := sanitizeArgControlChars(args[i+1])
+				if isKnownCodexFlagToken(strings.TrimSpace(next)) {
+					continue
+				}
+				preserved = append(preserved, arg, next)
+				i++
+				continue
+			}
+			if codexStrippedBoolFlags[arg] {
 				continue
 			}
 			// Skip stripped or non-allowlisted value flags along with their argument so values never leak.
 			if (codexStrippedValueFlags[arg] || codexValueFlags[arg]) && i+1 < len(args) {
 				i++
+				continue
+			}
+			// Unknown flag without '=': consume a single non-flag value token if present
+			// so unknown value flags do not truncate subsequent allowlisted flags.
+			if i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+				i++
 			}
 			continue
 		}
-		// Drop bare positional tokens (`resume`, previous session UUID, initial prompt).
+		// Allow resume/fork subcommand and optional session UUID; any other positional
+		// token starts the user prompt so stop scanning to block prompt-to-flag injection.
+		if !sawSubcmd && (strings.EqualFold(arg, "resume") || strings.EqualFold(arg, "fork")) {
+			sawSubcmd = true
+			continue
+		}
+		if sawSubcmd && !sawSessionID && IsValidUUID(arg) {
+			sawSessionID = true
+			continue
+		}
+		break
 	}
 	return bin, preserved
 }
@@ -327,8 +384,10 @@ func ExtractCodexArgvConversationID(origArgv []string) (string, bool) {
 		if !sawResume {
 			if strings.EqualFold(arg, "resume") {
 				sawResume = true
+				continue
 			}
-			continue
+			// First positional token is a prompt or another subcommand, not `resume`.
+			return "", false
 		}
 		if IsValidUUID(arg) {
 			return arg, true

@@ -894,13 +894,15 @@ func TestParseQuotaSummaryGroupsDisplayNameAndBucketID(t *testing.T) {
 
 func TestScanBinaryForClientHandlesConcatenatedRodata(t *testing.T) {
 	fakeID := "123456789012-" + strings.Repeat("a", 32) + ".apps.google" + "usercontent.com"
+	otherSec := "GOCSPX" + "-" + strings.Repeat("Y", 28)
 	fakeSec := "GOCSPX" + "-" + strings.Repeat("X", 28)
-	if len(fakeSec) != 35 {
-		t.Fatalf("test setup error: fakeSec len=%d", len(fakeSec))
+	if len(fakeSec) != 35 || len(otherSec) != 35 {
+		t.Fatalf("test setup error: fakeSec len=%d otherSec len=%d", len(fakeSec), len(otherSec))
 	}
 
-	// Simulate non-NUL-terminated Go/Rust .rodata where adjacent strings touch both tokens.
-	blob := []byte("prefix999" + fakeID + "suffix" + fakeSec + "NextRodataSymbol_123")
+	// Simulate non-NUL-terminated Go .rodata where adjacent strings touch both tokens
+	// AND two 35-byte GOCSPX- secrets are packed immediately back-to-back (as in agy 1.6.7).
+	blob := []byte("prefix999" + fakeID + "suffix" + otherSec + fakeSec + "NextRodataSymbol_123")
 	binPath := filepath.Join(t.TempDir(), "fake-agy-bin")
 	if err := os.WriteFile(binPath, blob, 0o700); err != nil {
 		t.Fatal(err)

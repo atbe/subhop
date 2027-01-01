@@ -845,3 +845,204 @@ func TestEvaluateAgyGCPPayGoFailoverAndDriftHeal(t *testing.T) {
 		t.Fatalf("expected no stale drift heal overwriting live paygo")
 	}
 }
+
+func makeAgyDualSnap(id string, geminiPct, thirdPartyPct float64, errMsg string) provider.QuotaSnapshot {
+	buckets := []provider.Bucket{
+		{ID: "gemini-pro", Group: "Gemini Pro", Window: "5h", RemainingPct: geminiPct},
+		{ID: "3p", Group: "Claude and GPT", Window: "5h", RemainingPct: thirdPartyPct},
+	}
+	rem, grp := provider.ComputeBinding(buckets)
+	return provider.QuotaSnapshot{
+		Provider:      "agy",
+		AccountID:     id,
+		Buckets:       buckets,
+		BindingRemPct: rem,
+		LimitingGroup: grp,
+		Error:         errMsg,
+	}
+}
+
+func TestEvaluateAgyInclude3PDualBucket(t *testing.T) {
+	now := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
+	accts := []store.AccountRecord{
+		{ID: "a1", Provider: "agy", Alias: "one", Email: "one@example.com", AuthMethod: "consumer", Plan: "Ultra"},
+		{ID: "a2", Provider: "agy", Alias: "two", Email: "two@example.com", AuthMethod: "consumer", Plan: "Ultra"},
+		{ID: "a3", Provider: "agy", Alias: "three", Email: "three@example.com", AuthMethod: "consumer", Plan: "Ultra"},
+	}
+	basePol := Policy{
+		Enabled:              true,
+		Strategy:             rank.StrategyMostHeadroom,
+		TriggerPct:           1,
+		MinPct:               5,
+		MinGainPct:           5,
+		Cooldown:             5 * time.Minute,
+		RateWindow:           time.Hour,
+		MaxSwitchesPerWindow: 6,
+	}
+
+	t.Run("default Include3P=false ignores 3p exhaustion and unlocks high-gemini low-3p backup", func(t *testing.T) {
+		qHold := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 97, 0, ""),
+			"a2": makeAgyDualSnap("a2", 65, 100, ""),
+			"a3": makeAgyDualSnap("a3", 0, 100, ""),
+		}
+		dec := Evaluate(now, "agy", accts, qHold, "a1", ProviderState{}, basePol)
+		if dec.ShouldSwitch || dec.Action != ActionHoldHealthy {
+			t.Fatalf("expected hold on healthy Gemini despite 3p=0%% when Include3P=false, got %+v", dec)
+		}
+
+		// When Gemini hits 0%, a2 (97% Gemini / 4.5% 3p) must be eligible instead of locked out by min(97,4.5)<5%.
+		qSwitch := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 0, 100, ""),
+			"a2": makeAgyDualSnap("a2", 97, 4.5, ""),
+			"a3": makeAgyDualSnap("a3", 0, 100, ""),
+		}
+		dec2 := Evaluate(now, "agy", accts, qSwitch, "a1", ProviderState{}, basePol)
+		if !dec2.ShouldSwitch || dec2.TargetID != "a2" || dec2.TargetPct == nil || *dec2.TargetPct != 97 {
+			t.Fatalf("expected switch to a2 (97%% Gemini) when Include3P=false, got %+v", dec2)
+		}
+	})
+
+	t.Run("Include3P=true Tier 1 switches on 3p exhaustion to dual-healthy backup", func(t *testing.T) {
+		pol := basePol
+		pol.Include3P = true
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 97, 0, ""),
+			"a2": makeAgyDualSnap("a2", 65, 100, ""),
+			"a3": makeAgyDualSnap("a3", 0, 100, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.TargetID != "a2" || dec.LimitingGroup != "Claude and GPT" {
+			t.Fatalf("expected Tier 1 switch to dual-healthy a2 on 3p exhaustion, got %+v", dec)
+		}
+	})
+
+	t.Run("Include3P=true Tier 2 unlocks 97/4.5 backup with zero ping-pong on next tick", func(t *testing.T) {
+		pol := basePol
+		pol.Include3P = true
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 0, 100, ""),
+			"a2": makeAgyDualSnap("a2", 97, 4.5, ""),
+			"a3": makeAgyDualSnap("a3", 0, 100, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.TargetID != "a2" {
+			t.Fatalf("expected Tier 2 switch to a2 (97%% Gemini / 4.5%% 3p), got %+v", dec)
+		}
+		// Next tick after cooldown on a2 holds healthy because min(97, 4.5) = 4.5 > 1% trigger.
+		decNext := Evaluate(now.Add(10*time.Minute), "agy", accts, q, "a2", ProviderState{}, pol)
+		if decNext.ShouldSwitch || decNext.Action != ActionHoldHealthy {
+			t.Fatalf("expected a2 to hold healthy on next tick (zero ping-pong), got %+v", decNext)
+		}
+	})
+
+	t.Run("Include3P=true Tier 3 rescues both-exhausted active to single-bucket backup with zero ping-pong", func(t *testing.T) {
+		pol := basePol
+		pol.Include3P = true
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 0, 0, ""),
+			"a2": makeAgyDualSnap("a2", 0, 100, ""),
+			"a3": makeAgyDualSnap("a3", 80, 0, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.TargetID != "a2" {
+			t.Fatalf("expected Tier 3 rescue to a2 (0%% Gemini / 100%% 3p), got %+v", dec)
+		}
+		// Next tick on a2 (0/100) must NOT ping-pong to a3 (80/0).
+		decNext := Evaluate(now.Add(10*time.Minute), "agy", accts, q, "a2", ProviderState{}, pol)
+		if decNext.ShouldSwitch || decNext.Action != ActionHoldNoCandidate || !strings.Contains(decNext.Reason, "--bucket gemini") {
+			t.Fatalf("expected anti-ping-pong hold on a2 with --bucket gemini hint, got %+v", decNext)
+		}
+	})
+
+	t.Run("Include3P=true holds with actionable hint when only opposite single-bucket backup exists", func(t *testing.T) {
+		pol := basePol
+		pol.Include3P = true
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 97, 0, ""),
+			"a2": makeAgyDualSnap("a2", 0, 100, ""),
+			"a3": makeAgyDualSnap("a3", 0, 0, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, pol)
+		if dec.ShouldSwitch || dec.Action != ActionHoldNoCandidate || !strings.Contains(dec.Reason, "--bucket 3p") {
+			t.Fatalf("expected hold with --bucket 3p hint, got %+v", dec)
+		}
+	})
+
+	t.Run("Include3P=true prefers fresh Tier 2 over stale Tier 1 backup", func(t *testing.T) {
+		pol := basePol
+		pol.Include3P = true
+		staleT1 := makeAgyDualSnap("a2", 80, 80, "429 rate limited")
+		staleT1.Stale = true
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 0, 100, ""),
+			"a2": staleT1,
+			"a3": makeAgyDualSnap("a3", 97, 4.5, ""),
+		}
+		dec := Evaluate(now, "agy", accts, q, "a1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.TargetID != "a3" {
+			t.Fatalf("expected fresh Tier 2 a3 over stale Tier 1 a2, got %+v", dec)
+		}
+	})
+
+	t.Run("Include3P=true PayGo fallback and safe auto-return", func(t *testing.T) {
+		pol := basePol
+		pol.Include3P = true
+		pol.IncludeAPIKey = true
+		withPayGo := append(append([]store.AccountRecord(nil), accts[:2]...),
+			store.AccountRecord{ID: "paygo", Provider: "agy", Alias: "paygo", Email: "work@example.com", AuthMethod: "gcp", Plan: "paygo", ProjectID: "proj-1"},
+		)
+		// Active a1 (97/0) with only single-bucket a2 (0/100) falls over to PayGo when IncludeAPIKey=true.
+		qPay := map[string]provider.QuotaSnapshot{
+			"a1":    makeAgyDualSnap("a1", 97, 0, ""),
+			"a2":    makeAgyDualSnap("a2", 0, 100, ""),
+			"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+		}
+		dec := Evaluate(now, "agy", withPayGo, qPay, "a1", ProviderState{}, pol)
+		if !dec.ShouldSwitch || dec.TargetID != "paygo" || !dec.TargetIsAPIKey {
+			t.Fatalf("expected PayGo fallback when no dual-healthy OAuth backup exists, got %+v", dec)
+		}
+		// Must NOT return from PayGo to single-bucket a2 (0/100) because next tick would bounce back.
+		old := now.Add(-10 * time.Minute)
+		decStay := Evaluate(now, "agy", withPayGo, qPay, "paygo", ProviderState{LastSwitchAt: &old, LastToID: "paygo"}, pol)
+		if decStay.ShouldSwitch || decStay.Action != ActionHoldHealthy {
+			t.Fatalf("expected hold on PayGo when only single-bucket OAuth exists, got %+v", decStay)
+		}
+		// Returns from PayGo once an OAuth account reaches Tier 2 (97% Gemini / 4.5% 3p).
+		qRec := map[string]provider.QuotaSnapshot{
+			"a1":    makeAgyDualSnap("a1", 97, 4.5, ""),
+			"a2":    makeAgyDualSnap("a2", 0, 100, ""),
+			"paygo": {Provider: "agy", AccountID: "paygo", Plan: "paygo", Source: "paygo"},
+		}
+		decBack := Evaluate(now, "agy", withPayGo, qRec, "paygo", ProviderState{LastSwitchAt: &old, LastToID: "paygo"}, pol)
+		if !decBack.ShouldSwitch || decBack.TargetID != "a1" || decBack.TargetIsAPIKey {
+			t.Fatalf("expected auto-return from PayGo to Tier 2 a1 (97%%/4.5%%), got %+v", decBack)
+		}
+	})
+
+	t.Run("ShouldHealStaleTokenDrift and ExhaustedAccountIDs honor Include3P", func(t *testing.T) {
+		q := map[string]provider.QuotaSnapshot{
+			"a1": makeAgyDualSnap("a1", 97, 0, ""),
+			"a2": makeAgyDualSnap("a2", 65, 100, ""),
+			"a3": makeAgyDualSnap("a3", 0, 100, ""),
+		}
+		// Include3P=false: a1 (97% Gemini / 0% 3p) is healthy, only a3 is exhausted.
+		exOff := ExhaustedAccountIDs(accts, q, basePol)
+		if exOff["a1"] || exOff["a2"] || !exOff["a3"] {
+			t.Fatalf("unexpected ExhaustedAccountIDs (Include3P=false): %+v", exOff)
+		}
+		if heal, _ := ShouldHealStaleTokenDrift(accts, q, "a1", "a2", basePol); heal {
+			t.Fatalf("expected no drift heal for healthy-Gemini a1 when Include3P=false")
+		}
+		// Include3P=true: a1 (0% 3p) IS exhausted, so drift heal restores dual-healthy a2.
+		polOn := basePol
+		polOn.Include3P = true
+		exOn := ExhaustedAccountIDs(accts, q, polOn)
+		if !exOn["a1"] || exOn["a2"] || !exOn["a3"] {
+			t.Fatalf("unexpected ExhaustedAccountIDs (Include3P=true): %+v", exOn)
+		}
+		if heal, _ := ShouldHealStaleTokenDrift(accts, q, "a1", "a2", polOn); !heal {
+			t.Fatalf("expected drift heal for 3p-exhausted a1 when Include3P=true")
+		}
+	})
+}

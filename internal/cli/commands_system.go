@@ -961,6 +961,7 @@ func configKeyList() []string {
 		"auto_interval_sec",
 		"auto_failover_reload",
 		"auto_include_api_key",
+		"auto_include_3p",
 	}
 }
 
@@ -1028,6 +1029,8 @@ func canonicalConfigKey(raw string) (string, error) {
 		return "auto_failover_reload", nil
 	case "auto_include_api_key":
 		return "auto_include_api_key", nil
+	case "auto_include_3p":
+		return "auto_include_3p", nil
 	default:
 		return "", fmt.Errorf("unknown config key %q (valid keys: %s)", raw, strings.Join(configKeyList(), ", "))
 	}
@@ -1095,6 +1098,8 @@ func getConfigValue(s config.Settings, key string) (any, string) {
 		return s.AutoFailoverReload, strconv.FormatBool(s.AutoFailoverReload)
 	case "auto_include_api_key":
 		return s.AutoIncludeAPIKey, strconv.FormatBool(s.AutoIncludeAPIKey)
+	case "auto_include_3p":
+		return s.AutoInclude3P, strconv.FormatBool(s.AutoInclude3P)
 	default:
 		return nil, ""
 	}
@@ -1332,6 +1337,12 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 			return err
 		}
 		s.AutoIncludeAPIKey = b
+	case "auto_include_3p":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return err
+		}
+		s.AutoInclude3P = b
 	default:
 		return fmt.Errorf("unknown config key %q", key)
 	}
@@ -1471,8 +1482,8 @@ func (a *App) cmdConfig(ctx context.Context, g GlobalFlags, args []string) int {
 	_, _ = fmt.Fprintf(a.Stdout, "Agy desktop sync: %v\n", settings.AgyDesktopSync)
 	_, _ = fmt.Fprintf(a.Stdout, "Claude moves:     %v\n", settings.ClaudeAutoApproveMoves)
 	_, _ = fmt.Fprintf(a.Stdout, "Auto reload:      %v\n", settings.AutoReload)
-	_, _ = fmt.Fprintf(a.Stdout, "Auto failover:    %v (trigger<=%d%%, min>=%d%%, cooldown=%ds, reload=%v, include-api-key=%v)\n",
-		settings.AutoFailover, settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoCooldownSec, settings.AutoFailoverReload, settings.AutoIncludeAPIKey)
+	_, _ = fmt.Fprintf(a.Stdout, "Auto failover:    %v (trigger<=%d%%, min>=%d%%, cooldown=%ds, reload=%v, include-3p=%v, include-api-key=%v)\n",
+		settings.AutoFailover, settings.AutoTriggerPct, settings.AutoMinPct, settings.AutoCooldownSec, settings.AutoFailoverReload, settings.AutoInclude3P, settings.AutoIncludeAPIKey)
 	_, _ = fmt.Fprintf(a.Stdout, "Default strategy: %s\n", strategyLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "TUI view:         layout=%s, tab=%s, sort=%s\n", layoutLabel, tabLabel, sortLabel)
 	_, _ = fmt.Fprintf(a.Stdout, "Warn threshold:   %s\n", warnLabel)

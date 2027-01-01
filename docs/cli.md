@@ -156,6 +156,7 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
 - **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
 - **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
+- **Opt-in Antigravity 3p bucket failover**: by default `subhop auto` watches `agy` Gemini quota so exhausting 3p (Claude/GPT) does not interrupt Gemini sessions or lock out accounts with high Gemini headroom. Enable `auto_include_3p` (`subhop auto install --include-3p`, `subhop config set auto_include_3p true`, or `SUBHOP_AUTO_INCLUDE_3P=1`) to trigger failover when either Gemini or 3p runs out, preferring dual-healthy backups without stranding partial-bucket headroom or ping-ponging between complementary single-bucket accounts.
 - **Opt-in last-resort pay-per-token fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved pay-per-token account (Claude/Codex API key or Antigravity GCP Pay-As-You-Go) only when every OAuth account is exhausted. Once active on a pay-per-token account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
 - **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
 
@@ -164,7 +165,7 @@ subhop auto status                                   # show config, daemon state
 subhop auto tick --dry-run                           # preview one failover check without switching
 subhop auto tick --provider agy --trigger-pct 1      # run one immediate check for agy
 subhop auto run --interval 60s --provider agy,claude # run foreground loop until SIGINT/SIGTERM
-subhop auto install --interval 60s --provider agy    # install systemd --user timer (Linux) or launchd agent (macOS)
+subhop auto install --interval 60s --provider all --include-3p # install systemd --user timer (Linux) or launchd agent (macOS)
 subhop auto off                                      # disable auto-failover and pause installed scheduler
 subhop auto on                                       # re-enable auto-failover and resume installed scheduler
 subhop auto uninstall                                # remove background scheduler and disable auto-failover
@@ -476,6 +477,7 @@ subhop verify
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
 | `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
 | `SUBHOP_AUTO_INCLUDE_API_KEY` | Override `auto_include_api_key` (`true`/`false`/`1`/`0`; default `false`). Enables last-resort failover to saved API-key accounts when all OAuth accounts are exhausted and automatic return to OAuth on recovery |
+| `SUBHOP_AUTO_INCLUDE_3P` | Override `auto_include_3p` (`true`/`false`/`1`/`0`; default `false`). On `agy`, also auto-failover when 3p (Claude/GPT) quota hits `auto_trigger_pct` |
 | `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` | Override `claude_auto_approve_moves` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; default `true`). Controls automatic `~/.claude.json` `approvedAccountMoves` writes and `<configHome>/settings.json` switch-dialog suppression env vars (`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1"`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY="1"`, `DISABLE_COST_WARNINGS="1"`), preventing Claude Code's "This session belongs to another account" modal across OAuth <-> OAuth and OAuth <-> API-key switches, inline feedback survey prompts, and `$5` API-key cost threshold modals (explicit user string overrides such as `"0"` or `"false"` are preserved). Set to `0` or `false` to stop future writes while leaving existing entries untouched; setting `claude_auto_approve_moves` back to `true` via `subhop config set` syncs immediately |
 | `SUBHOP_EXPORT_PASSPHRASE` | Passphrase for non-interactive `export`/`import` |
 | `SUBHOP_NO_UPDATE_CHECK` | Disable update checks (also honors `DO_NOT_TRACK`) |

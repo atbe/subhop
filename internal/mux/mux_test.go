@@ -945,16 +945,17 @@ func TestP1RegressionGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("conversation_before_double_dash_and_backslash_quoting", func(t *testing.T) {
+	t.Run("double_dash_tail_dropped_and_backslash_quoting", func(t *testing.T) {
 		orig := []string{"agy", "--add-dir", `dir with space\`, "--", "extra"}
 		got, _, err := BuildRelaunchCommand(orig, sampleValidUUID)
 		if err != nil {
 			t.Fatalf("BuildRelaunchCommand: %v", err)
 		}
-		convIdx := strings.Index(got, "--conversation="+sampleValidUUID)
-		dashIdx := strings.Index(got, " -- ")
-		if convIdx < 0 || dashIdx < 0 || convIdx > dashIdx {
-			t.Fatalf("expected --conversation before --, got %q", got)
+		if strings.Contains(got, " -- ") || strings.Contains(got, "extra") {
+			t.Fatalf("expected -- tail to be dropped (agy rejects positional args), got %q", got)
+		}
+		if !strings.HasSuffix(got, "--conversation="+sampleValidUUID) {
+			t.Fatalf("expected --conversation suffix, got %q", got)
 		}
 		if !strings.Contains(got, `'dir with space'\\''`) {
 			t.Fatalf("expected POSIX+fish-safe backslash quoting, got %q", got)
