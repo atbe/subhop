@@ -237,7 +237,10 @@ func (p *Provider) Run(ctx context.Context, acct store.AccountRecord, opts provi
 			return code, err
 		}
 		reg, rerr := p.vault.LoadRegistry()
-		if rerr != nil || reg == nil {
+		if rerr != nil {
+			return code, rerr
+		}
+		if reg == nil {
 			return code, nil
 		}
 		newGen := reg.ActiveGen(ProviderName)

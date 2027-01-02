@@ -241,20 +241,6 @@ func isFlagLikeToken(tok string) bool {
 	return strings.HasPrefix(t, "-") && t != "-"
 }
 
-func isKnownGrokFlagToken(tok string) bool {
-	if !isFlagLikeToken(tok) {
-		return false
-	}
-	if tok == "--" {
-		return true
-	}
-	name := tok
-	if eqIdx := strings.IndexByte(tok, '='); eqIdx > 0 {
-		name = tok[:eqIdx]
-	}
-	return grokNonInteractiveFlags[name] || grokSafeBoolFlags[name] || grokSafeValueFlags[name] || grokStrippedBoolFlags[name] || grokStrippedValueFlags[name] || grokAllValueFlags[name]
-}
-
 // ValidateGrokReloadArgv verifies that origArgv contains only non-secret allowlisted
 // startup flags (plus stripped resume/debug flags) before replaying into a terminal.
 func ValidateGrokReloadArgv(origArgv []string) error {

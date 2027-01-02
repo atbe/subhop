@@ -252,12 +252,13 @@ func TestPickAccountInteractiveRawModeArrowKeysTabRefreshAndRestoreOnLinuxPTY(t 
 
 	waitForRawMode(t, slave)
 
-	// Drive Down, Up, Tab (Claude), r (refresh), Tab (Antigravity), Tab (Codex), Tab (All), Down (ag_main), Enter.
+	// Drive Down, Up, Tab (Claude), r (refresh), Tab (Antigravity), Tab (Codex), Tab (Grok), Tab (All), Down (ag_main), Enter.
 	steps := [][]byte{
 		[]byte("\x1b[B"),
 		[]byte("\x1b[A"),
 		[]byte("\t"),
 		[]byte("r"),
+		[]byte("\t"),
 		[]byte("\t"),
 		[]byte("\t"),
 		[]byte("\t"),
