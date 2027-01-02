@@ -140,6 +140,8 @@ func bucketMatches(b provider.Bucket, q string) bool {
 		return strings.Contains(idLow, "fable") || strings.Contains(grpLow, "fable")
 	case "codex":
 		return strings.Contains(idLow, "codex") || strings.Contains(grpLow, "codex")
+	case "grok":
+		return strings.Contains(idLow, "grok") || strings.Contains(grpLow, "grok")
 	default:
 		return strings.Contains(idLow, q) || strings.Contains(grpLow, q)
 	}

@@ -115,6 +115,7 @@ var defaultTUIFilters = []tuiFilter{
 	{key: "claude", label: "Claude"},
 	{key: "agy", label: "Antigravity"},
 	{key: "codex", label: "Codex"},
+	{key: "grok", label: "Grok"},
 }
 
 func providerDisplayLabel(prov string) string {
@@ -125,6 +126,8 @@ func providerDisplayLabel(prov string) string {
 		return "Antigravity"
 	case "codex":
 		return "Codex"
+	case "grok":
+		return "Grok"
 	default:
 		if prov == "" {
 			return "All"
@@ -141,6 +144,7 @@ func buildTUIFilters(providerNames []string, slots []provider.Slot) []tuiFilter 
 		"claude": true,
 		"agy":    true,
 		"codex":  true,
+		"grok":   true,
 	}
 	add := func(name string) {
 		k := strings.ToLower(strings.TrimSpace(name))
@@ -643,6 +647,11 @@ func compactTabLabel(f tuiFilter, termWidth int) string {
 			return "Cdx"
 		}
 		return "Codex"
+	case "grok":
+		if termWidth < 48 {
+			return "Grk"
+		}
+		return "Grok"
 	default:
 		return truncateDisplayWidth(f.label, 6)
 	}
@@ -1544,7 +1553,7 @@ func PickAccountInteractive(ctx context.Context, in io.Reader, out io.Writer, op
 		switch val {
 		case "":
 			val = "all"
-		case "all", "claude", "agy", "codex":
+		case "all", "claude", "agy", "codex", "grok":
 		default:
 			return
 		}

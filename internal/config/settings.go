@@ -78,7 +78,7 @@ func (s Settings) NormalizeStored() Settings {
 		s.SchemaVersion = d.SchemaVersion
 	}
 	switch strings.ToLower(strings.TrimSpace(s.DefaultProvider)) {
-	case "claude", "agy", "codex":
+	case "claude", "agy", "codex", "grok":
 		s.DefaultProvider = strings.ToLower(strings.TrimSpace(s.DefaultProvider))
 	default:
 		s.DefaultProvider = ""
@@ -96,7 +96,7 @@ func (s Settings) NormalizeStored() Settings {
 		s.TUILayout = ""
 	}
 	switch strings.ToLower(strings.TrimSpace(s.TUITab)) {
-	case "all", "claude", "agy", "codex":
+	case "all", "claude", "agy", "codex", "grok":
 		s.TUITab = strings.ToLower(strings.TrimSpace(s.TUITab))
 	default:
 		s.TUITab = ""
@@ -161,12 +161,12 @@ func normalizeProviderList(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	seen := make(map[string]bool, 3)
+	seen := make(map[string]bool, 4)
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.ToLower(strings.TrimSpace(part))
 		switch p {
-		case "claude", "agy", "codex":
+		case "claude", "agy", "codex", "grok":
 			if !seen[p] {
 				seen[p] = true
 				out = append(out, p)
@@ -213,7 +213,7 @@ func (s Settings) Normalize() Settings {
 	}
 	if tab := strings.ToLower(strings.TrimSpace(os.Getenv("SUBHOP_TUI_TAB"))); tab != "" {
 		switch tab {
-		case "all", "claude", "agy", "codex":
+		case "all", "claude", "agy", "codex", "grok":
 			s.TUITab = tab
 		case "default", "none", "unset":
 			s.TUITab = ""

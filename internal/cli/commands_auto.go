@@ -239,15 +239,15 @@ type autoCommonFlags struct {
 
 func registerAutoPolicyFlags(fs *flag.FlagSet, g GlobalFlags, defaults autoTickOptions, includeDaemon bool) (*autoCommonFlags, map[string]bool) {
 	cf := &autoCommonFlags{}
-	fs.Var(&cf.providers, "provider", "target provider(s), comma-separated or repeatable (claude|agy|codex|all)")
+	fs.Var(&cf.providers, "provider", "target provider(s), comma-separated or repeatable (claude|agy|codex|grok|all)")
 	cf.strategy = fs.String("strategy", string(defaults.Strategy), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
-	cf.bucket = fs.String("bucket", defaults.Bucket, "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	cf.bucket = fs.String("bucket", defaults.Bucket, "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex|grok)")
 	cf.triggerPct = fs.Float64("trigger-pct", defaults.TriggerPct, "switch when active account remaining %% is at or below this value")
 	cf.minPct = fs.Float64("min-pct", defaults.MinPct, "minimum remaining %% required on candidate account")
 	cf.minGainPct = fs.Float64("min-gain-pct", defaults.MinGainPct, "minimum %% headroom gain over active account required to switch")
 	cf.cooldown = fs.Duration("cooldown", defaults.Cooldown, "minimum time between automatic switches per provider")
 	cf.maxPerHour = fs.Int("max-per-hour", defaults.MaxPerHour, "maximum automatic switches per provider in a rolling 1h window")
-	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex multiplexer panes after switching")
+	cf.reload = fs.Bool("reload", defaults.Reload, "reload active/quota-stalled agy/codex/grok multiplexer panes after switching")
 	cf.noReload = fs.Bool("no-reload", false, "skip reloading multiplexer panes after switching")
 	cf.include3P = fs.Bool("include-3p", defaults.Include3P, "on agy, also auto-switch when 3p (Claude/GPT) quota runs out")
 	cf.includeAPIKey = fs.Bool("include-api-key", defaults.IncludeAPIKey, "allow pay-per-token API-key fallback when no OAuth account is eligible (auto-returns to OAuth on recovery)")
@@ -415,6 +415,15 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 	if err != nil {
 		return rep, err
 	}
+	if !opts.DryRun && a.Registry != nil {
+		if len(opts.Providers) > 0 {
+			if adoptPS, perr := a.resolveAutoProviders(reg, opts.Providers); perr == nil {
+				reg = a.autoAdoptLiveProviders(ctx, reg, adoptPS)
+			}
+		} else {
+			reg = a.autoAdoptLiveProviders(ctx, reg, a.Registry.All())
+		}
+	}
 	ps, err := a.resolveAutoProviders(reg, opts.Providers)
 	if err != nil {
 		return rep, err
@@ -562,7 +571,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 			prevRecover := filterRecoverExitedPending(autofailover.PrunePendingReloads(st.Providers[p.Name()].PendingReloads, now, dec.TargetID))
 			var deferredItems []autofailover.PendingReload
 			var reloadReport *mux.Report
-			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex") {
+			if swRes.Switched && opts.Reload && (p.Name() == "agy" || p.Name() == "codex" || p.Name() == "grok") {
 				prevHints := recoveryHintsFromPending(prevRecover)
 				switchStaleSources := copyStringBoolMap(staleSourceIDs)
 				if dec.ActiveID != "" {
@@ -606,7 +615,7 @@ func (a *App) executeAutoTick(ctx context.Context, opts autoTickOptions) (autoTi
 				out.PendingReloads = len(st.Providers[p.Name()].PendingReloads)
 				stateDirty = true
 			}
-		} else if !opts.DryRun && (p.Name() == "agy" || p.Name() == "codex") {
+		} else if !opts.DryRun && (p.Name() == "agy" || p.Name() == "codex" || p.Name() == "grok") {
 			prevPaneReloads := st.Providers[p.Name()].PaneReloads
 			prunedPaneReloads := autofailover.PrunePaneReloads(prevPaneReloads, now, activeID)
 			if !paneReloadsEqual(prevPaneReloads, prunedPaneReloads) {

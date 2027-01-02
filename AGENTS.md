@@ -1,6 +1,6 @@
 # subhop Contributor & Agent Instructions
 
-`subhop` is a zero-dependency Go 1.24 single-binary CLI for safely managing and switching local accounts across Claude Code (`claude`) and Antigravity (`agy`).
+`subhop` is a zero-dependency Go 1.24 single-binary CLI for safely managing and switching local accounts across Claude Code (`claude`), Antigravity (`agy`), OpenAI Codex (`codex`), and Grok CLI (`grok`).
 
 ## Architecture & Source Layout
 
@@ -10,7 +10,9 @@
 - `internal/provider`: Provider abstraction, normalized quota model (remaining % + reset timestamps), and lease-based `usage-cache.json` with AIMD backoff.
 - `internal/claude`: Claude Code credential/metadata adapter, outgoing credential classification, single-use refresh-token consume serialization, `CLAUDE_CONFIG_DIR` isolated `run`, and scratch-dir login.
 - `internal/agy`: Antigravity credential/keyring/file sync adapter, per-account `installation_id` and `settings.json` `gcp` sync, runtime OAuth client discovery (no hardcoded secrets), local fast-path + isolated-TLS quota lookup, and Desktop guard.
-- `internal/mux`: Pure stdlib `rex` and `tmux` multiplexer integration for live `agy` session discovery, pane classification, process argv flag preservation, strict UUID conversation extraction, and safe reload.
+- `internal/codex`: OpenAI Codex CLI (`CODEX_HOME/auth.json`) adapter, OAuth refresh with single-use serialization, ChatGPT usage fetch, API-key fallback, and isolated `run`.
+- `internal/grok`: Grok CLI (`GROK_HOME/auth.json`) adapter, unified xAI OIDC + Cursor session snapshot preservation, direct Connect-RPC usage fetch with `grok usage --json` fallback, API-key fallback, and isolated `run`.
+- `internal/mux`: Pure stdlib `rex` and `tmux` multiplexer integration for live `agy`, `codex`, and `grok` session discovery, pane classification, process argv flag preservation, strict UUID conversation extraction, and safe reload.
 - `internal/cli`: Stdlib `flag` CLI commands, interactive TTY picker, JSON output, `NO_COLOR` support, `doctor`, `upgrade`, `verify`, and dynamic shell completions.
 - `specs/`: `everystate` TLA+ formal specification (`SwitchProtocol.tla`, `SwitchProtocol.cfg`, `SwitchProtocolBuggy.cfg`).
 - `docs/`: Architecture and user guides.

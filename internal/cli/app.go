@@ -279,7 +279,7 @@ func printHelp(w io.Writer, build config.BuildInfo) {
 	if ver == "" {
 		ver = "dev"
 	}
-	_, _ = fmt.Fprintf(w, `subhop (%s) - unified, crash-safe account switcher for Claude Code, Antigravity, and Codex CLIs
+	_, _ = fmt.Fprintf(w, `subhop (%s) - unified, crash-safe account switcher for Claude Code, Antigravity, Codex, and Grok CLIs
 
 Usage:
   subhop [global-flags] <command> [flags]
@@ -309,8 +309,8 @@ Account Commands:
   disable        Exclude a saved account from best/rotate (explicit use still works)
   enable         Re-enable a disabled account for automatic best/rotate selection
   priority       Set account priority tier (0-1000) for priority-weekly-first ranking
-  run            Launch an isolated parallel CLI session (supports --best; Claude, Codex, or Agy)
-  reload         Reload live agy/codex multiplexer panes (rex/tmux) with exact session & flag preservation
+  run            Launch an isolated parallel CLI session (supports --best; Claude, Codex, Grok, or Agy)
+  reload         Reload live agy/codex/grok multiplexer panes (rex/tmux) with exact session & flag preservation
 
 Quota & Rotation Commands:
   usage          Show normalized remaining %% and reset countdowns (--refresh for live fetch)
@@ -385,7 +385,7 @@ func (a *App) resolveTUITab(explicitFilter string) (tab string, explicit bool) {
 	switch strings.ToLower(strings.TrimSpace(a.Settings.TUITab)) {
 	case "all":
 		return "", false
-	case "claude", "agy", "codex":
+	case "claude", "agy", "codex", "grok":
 		return strings.ToLower(strings.TrimSpace(a.Settings.TUITab)), false
 	default:
 		return strings.ToLower(strings.TrimSpace(a.Settings.DefaultProvider)), false
@@ -425,7 +425,7 @@ func (a *App) persistTUIView(patch TUIViewPatch) error {
 		switch raw {
 		case "", "default", "none", "unset":
 			tabVal = ""
-		case "all", "claude", "agy", "codex":
+		case "all", "claude", "agy", "codex", "grok":
 			tabVal = raw
 		default:
 			return fmt.Errorf("invalid tui_tab %q", patch.Tab)

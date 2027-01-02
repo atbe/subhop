@@ -20,6 +20,7 @@ const (
 	DefaultClaimTTL        = 90 * time.Second
 	DefaultClaudeFreshness = 180 * time.Second
 	DefaultCodexFreshness  = 180 * time.Second
+	DefaultGrokFreshness   = 180 * time.Second
 	DefaultAgyFreshness    = 60 * time.Second
 	Edge429Backoff         = 5 * time.Minute
 	Post429MinInterval     = 6 * time.Minute

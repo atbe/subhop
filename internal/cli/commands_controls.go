@@ -25,7 +25,7 @@ func (a *App) cmdSetDisabled(ctx context.Context, g GlobalFlags, args []string, 
 		verb = "disable"
 	}
 	fs := a.newFlagSet(verb)
-	provFlag := fs.String("provider", "", "provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "provider (claude|agy|codex|grok)")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"provider": true})); err != nil {
 		return 2
@@ -106,7 +106,7 @@ func (a *App) cmdSetDisabled(ctx context.Context, g GlobalFlags, args []string, 
 
 func (a *App) cmdPriority(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("priority")
-	provFlag := fs.String("provider", "", "provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "provider (claude|agy|codex|grok)")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	// Separate flags from positionals while keeping negative numbers (e.g. "-1")
 	// as positionals so Go's flag package does not reject them as unknown flags.

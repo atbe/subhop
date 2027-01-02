@@ -41,6 +41,8 @@ func freshnessForProvider(provName string) time.Duration {
 		return provider.DefaultClaudeFreshness
 	case "codex":
 		return provider.DefaultCodexFreshness
+	case "grok":
+		return provider.DefaultGrokFreshness
 	default:
 		return provider.DefaultAgyFreshness
 	}
@@ -184,7 +186,7 @@ func (a *App) loadQuotas(
 		inactiveStaggered []quotaFetchTask
 	)
 	for _, task := range tasks {
-		if task.prov.Name() == "claude" || task.prov.Name() == "codex" {
+		if task.prov.Name() == "claude" || task.prov.Name() == "codex" || task.prov.Name() == "grok" {
 			if task.isActive {
 				activeStaggered = append(activeStaggered, task)
 			} else {
@@ -358,7 +360,7 @@ func (a *App) fetchSingleQuota(ctx context.Context, t quotaFetchTask, force bool
 
 func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("usage")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex|grok)")
 	refresh := fs.Bool("refresh", false, "bypass cache freshness floor and fetch live quota")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -378,6 +380,7 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	reg = a.autoAdoptLiveProviders(ctx, reg, ps)
 
 	liveByProv := make(map[string]provider.LiveIdentity, len(ps))
 	var warnings []string
@@ -480,8 +483,8 @@ func (a *App) cmdUsage(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("rotate")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to rotate (claude|agy|codex)")
-	familyFlag := fs.String("family", "", "optional quota bucket family filter (gemini|3p|claude|fable|codex)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to rotate (claude|agy|codex|grok)")
+	familyFlag := fs.String("family", "", "optional quota bucket family filter (gemini|3p|claude|fable|codex|grok)")
 	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (alias for --family)")
 	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
 	minRem := fs.Int("min-remaining", a.Settings.MinBackupQuota, "minimum remaining %% required on target account")
@@ -520,6 +523,9 @@ func (a *App) cmdRotate(ctx context.Context, g GlobalFlags, args []string) int {
 	reg, err := a.Vault.LoadRegistry()
 	if err != nil {
 		return a.fail(g, 1, err)
+	}
+	if !*dryRun {
+		reg = a.autoAdoptLiveProviders(ctx, reg, []provider.Provider{p})
 	}
 	accts := reg.AccountsForProvider(p.Name())
 	if len(accts) < 2 {

@@ -31,7 +31,7 @@ subhop status --provider claude
 subhop status --no-usage --json
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--no-usage`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex|grok>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
 ### `subhop whoami` (`current`, `active`)
 
@@ -43,7 +43,7 @@ subhop current --provider agy
 subhop active --quota --json
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--quota`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex|grok>`, `--quota`, `--json`, `--no-color`, `--color`.
 
 ### `subhop list` (`ls`)
 
@@ -54,7 +54,7 @@ subhop list
 subhop ls --provider agy --json
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--no-usage`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex|grok>`, `--no-usage`, `--json`, `--no-color`, `--color`.
 
 ### `subhop use` (`switch`)
 
@@ -64,7 +64,7 @@ When run on an interactive terminal without a target, `subhop use` (or bare `sub
 
 For `claude`, `subhop use` writes `.credentials.json` first and `~/.claude.json` second with strictly advancing mtime and bumped `profileFetchedAt` so already-running `claude` sessions adopt the new account automatically without restart (unless `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or a non-first-party `ANTHROPIC_BASE_URL` overrides disk credentials, which `subhop doctor` flags).
 
-For `agy` and `codex`, `subhop use` updates the active account for all new launches. Pass `--reload` (or run `subhop reload`) to restart already-running panes in `rex` or `tmux` with exact conversation-ID resume, original CLI flags preserved, and an automatic continuation prompt.
+For `agy`, `codex`, and `grok`, `subhop use` updates the active account for all new launches. Pass `--reload` (or run `subhop reload`) to restart already-running panes in `rex` or `tmux` with exact conversation-ID resume, original CLI flags preserved, and an automatic continuation prompt.
 
 ```sh
 subhop use                                # interactive TTY picker
@@ -77,18 +77,18 @@ subhop use agy main --sync-desktop --close-desktop --relaunch
 ```
 
 Flags:
-- `--provider <claude|agy|codex>`: disambiguate target provider
+- `--provider <claude|agy|codex|grok>`: disambiguate target provider
 - `--best`: automatically select and switch to the best healthy account (supports `--strategy`, `--bucket`, `--min-pct`, `--dry-run`, `--reload`)
 - `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy when `--best` is set
-- `--bucket <name>`: optional quota bucket filter when `--best` is set (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
+- `--bucket <name>`: optional quota bucket filter when `--best` is set (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`, `grok`)
 - `--min-pct <pct>`: minimum remaining % threshold when `--best` is set (default `5`)
-- `--include-api-key`: with `--best`, allow saved pay-per-token accounts (Claude/Codex API keys and Antigravity GCP Pay-As-You-Go profiles) strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
+- `--include-api-key`: with `--best`, allow saved pay-per-token accounts (Claude/Codex/Grok API keys and Antigravity GCP Pay-As-You-Go profiles) strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
 - `--dry-run`: preview without mutating live credentials (also previews `--reload` without sending terminal input)
 - `--force`: quarantine unrecognized/corrupt live credentials into `backups/foreign-*.enc` and proceed (when combined with `--reload`, also interrupts busy panes)
 - `--sync-desktop`: (`agy`) also sync Antigravity Desktop profile state
 - `--close-desktop`: (`agy`) stop running Desktop / `agy --hub` before syncing
 - `--relaunch`: (`agy`) relaunch Desktop after syncing
-- `--reload`: (`agy`, `codex`) reload active (quota-stalled) multiplexer panes (`rex`/`tmux`) after switching, leaving idle panes alone
+- `--reload`: (`agy`, `codex`, `grok`) reload active (quota-stalled) multiplexer panes (`rex`/`tmux`) after switching, leaving idle panes alone
 - `--mux <auto|rex|tmux>`: multiplexer backend for `--reload` (default `auto`)
 - `--session <name>`: restrict `--reload` to one multiplexer session
 - `--pane <id>` / `--block <id>`: restrict `--reload` to specific pane/block IDs (repeatable)
@@ -117,12 +117,12 @@ subhop use agy --best --reload                       # equivalent flag on use, w
 ```
 
 Flags:
-- `--provider <claude|agy|codex>`: target provider (or positional `[provider]`)
+- `--provider <claude|agy|codex|grok>`: target provider (or positional `[provider]`)
 - `--all`: switch every multi-account provider to its best healthy account (single-account providers skipped cleanly)
 - `--strategy <most-headroom|weekly-first|5h-first|priority-weekly-first>`: ranking strategy (default from `config.json` `default_strategy`, or `most-headroom`)
-- `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`)
+- `--bucket <name>`: case-insensitive bucket filter (`gemini`, `claude`, `fable`, `claude/gpt`, `codex`, `grok`)
 - `--min-pct <pct>`: skip accounts at or below this remaining % (default `5`)
-- `--include-api-key`: allow saved pay-per-token accounts (Claude/Codex API keys and Antigravity GCP Pay-As-You-Go profiles) strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
+- `--include-api-key`: allow saved pay-per-token accounts (Claude/Codex/Grok API keys and Antigravity GCP Pay-As-You-Go profiles) strictly as last-resort fallback when no OAuth account is eligible (default from `config.json` `auto_include_api_key`, `false`)
 - `--dry-run`: print ranked candidates per provider without switching
 - `--reload` (plus `--mux`, `--session`, `--pane`, `--block`, `--include-idle`, `--all`, `--force`, `--include-self`, `--prompt`, `--no-prompt`, `--timeout`): reload active multiplexer panes after switching
 - `--json`, `--no-color`, `--color`
@@ -140,7 +140,7 @@ subhop statusline --json
 ```
 
 Flags:
-- `--provider <agy|claude|codex>`: filter to a single provider
+- `--provider <agy|claude|codex|grok>`: filter to a single provider
 - `--format <compact|short|json>`: output format (default `compact`)
 - `--warn-pct <pct>`: warn threshold (default from `config.json` `warn_pct`, or `15`; marks `<= warn-pct` in red with `!`)
 - `--max-age <duration>`: mark cached quotas older than this duration with a stale `~` indicator (default `10m`)
@@ -155,9 +155,9 @@ Built-in anti-thrash guards (formally verified in `specs/AutoFailover.tla`):
 - **Hysteresis**: candidate must have remaining headroom `>= min_pct` (default `5%`) AND `>= active_pct + min_gain_pct` (default `+5%`).
 - **Cooldown**: enforces a per-provider switch cooldown (default `5m`, persisted in `<DataDir>/auto-state.json`).
 - **Rolling rate cap**: caps automatic switches per provider within a rolling `1h` window (default `6/hr`).
-- **Safe active-only reload**: after switching `agy` or `codex`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
+- **Safe active-only reload**: after switching `agy`, `codex`, or `grok`, reloads quota-stalled `rex`/`tmux` panes immediately, defers busy panes until they finish or stall for catch-up reload, and leaves idle (non-working) panes completely alone (cleanly skipping if no multiplexer is running). `claude` hot-swaps natively.
 - **Opt-in Antigravity 3p bucket failover**: by default `subhop auto` watches `agy` Gemini quota so exhausting 3p (Claude/GPT) does not interrupt Gemini sessions or lock out accounts with high Gemini headroom. Enable `auto_include_3p` (`subhop auto install --include-3p`, `subhop config set auto_include_3p true`, or `SUBHOP_AUTO_INCLUDE_3P=1`) to trigger failover when either Gemini or 3p runs out, preferring dual-healthy backups without stranding partial-bucket headroom or ping-ponging between complementary single-bucket accounts.
-- **Opt-in last-resort pay-per-token fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved pay-per-token account (Claude/Codex API key or Antigravity GCP Pay-As-You-Go) only when every OAuth account is exhausted. Once active on a pay-per-token account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
+- **Opt-in last-resort pay-per-token fallback & auto-return**: when `auto_include_api_key` is enabled (`subhop config set auto_include_api_key true`, `SUBHOP_AUTO_INCLUDE_API_KEY=1`, or `--include-api-key`; default `false`), `subhop auto` always prefers eligible OAuth accounts first and falls back to a saved pay-per-token account (Claude/Codex/Grok API key or Antigravity GCP Pay-As-You-Go) only when every OAuth account is exhausted. Once active on a pay-per-token account, each tick checks whether any OAuth account has recovered (`remaining >= max(auto_min_pct, auto_trigger_pct + auto_min_gain_pct)`, fresh non-stale quota, respecting cooldown and rate cap) and automatically switches back to the best recovered OAuth account.
 - **Kill switch**: `SUBHOP_AUTO_DISABLE=1` immediately disables all auto-failover ticks without modifying `config.json`.
 
 ```sh
@@ -173,7 +173,7 @@ subhop auto uninstall                                # remove background schedul
 
 ### `subhop watch`
 
-Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `3 agy panes (1 stalled, 1 idle, 1 busy)`). Pass `--auto` to run automatic limit failover on each refresh cycle.
+Persistent alt-screen live quota dashboard refreshing strictly on `UsageCache` cadence (never busting the 180s Claude/Codex/Grok floor, 60s Agy floor, or active HTTP 429 backoffs). Displays non-blocking background `rex`/`tmux` live session badges (e.g. `3 agy panes (1 stalled, 1 idle, 1 busy)`). Pass `--auto` to run automatic limit failover on each refresh cycle.
 
 ```sh
 subhop watch
@@ -194,16 +194,16 @@ Keys (shared with the interactive `subhop` picker where applicable):
 - `a`: set or edit alias inline without leaving the TUI
 - `d`: toggle `disabled` state on the highlighted account inline
 - `r`: manual quota refresh (strictly honoring active HTTP 429 backoffs)
-- `R`: reload quota-stalled `agy`/`codex` panes inline without leaving the TUI (or tap the inline `[Reload]` pill on the `sessions:` badge when stalled panes exist)
+- `R`: reload quota-stalled `agy`/`codex`/`grok` panes inline without leaving the TUI (or tap the inline `[Reload]` pill on the `sessions:` badge when stalled panes exist)
 - `?`: open the interactive Actions & Shortcuts menu (tap any row to execute, or press `Esc`/`?`/`q` to close)
-- `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex`)
+- `Tab` / `Shift+Tab` (`←` / `→`): cycle provider filter (`All` / `Claude` / `Antigravity` / `Codex` / `Grok`)
 - `1`-`9`: jump to slot
 - `q` / `Esc` / `Ctrl+C`: quit cleanly and restore terminal state
 - Mouse & touch (SGR 1006 / X10): click or tap provider tabs, `[sort:...]`, `[view:...]`, account rows or 2-column bento cards (highlights without accidental switching), scroll wheel / swipe-scroll, empty-state `[Clear filter]` / `[Show All]` buttons, and keycap footer actions (press-and-release with drag-off cancellation); set `SUBHOP_NO_MOUSE=1` to opt out of mouse capture
 
 ### `subhop reload`
 
-Reload running `agy` or `codex` TUI panes in `rex` or `tmux` so they pick up newly switched credentials without losing conversation context or startup flags (`--dangerously-skip-permissions`, `--mode`, `--model`, `--effort`, `--add-dir`, `--agent`, `--project`, `--sandbox`, `--remote-control`, `--settings`, etc.).
+Reload running `agy`, `codex`, or `grok` TUI panes in `rex` or `tmux` so they pick up newly switched credentials without losing conversation context or startup flags (`--dangerously-skip-permissions`, `--mode`, `--model`, `--effort`, `--add-dir`, `--agent`, `--project`, `--sandbox`, `--remote-control`, `--settings`, etc.).
 
 Before exiting each pane, `subhop reload`:
 1. Classifies panes as `stalled` (quota-stalled mid-work, reloaded by default), `busy` (actively streaming or running tools, skipped by default or deferred by `subhop auto`), `idle` (sitting at prompt and not currently working, left alone by default), `self` (`REX_BLOCK` / `TMUX_PANE`), or `other` (non-target shells, always ignored).
@@ -216,6 +216,7 @@ Note: `claude` adopts credential switches natively without restart (`subhop relo
 ```sh
 subhop reload --dry-run                   # preview detected agy panes and preserved flags
 subhop reload --provider codex --dry-run  # preview detected codex panes
+subhop reload --provider grok --dry-run   # preview detected grok panes
 subhop reload --session work              # reload quota-stalled panes in session "work" (leaves idle alone)
 subhop reload --include-idle              # also reload idle panes that are not currently working
 subhop reload --block 01a25828 --force    # interrupt and reload a specific busy block
@@ -225,7 +226,7 @@ subhop reload --prompt "resume task"      # custom continuation prompt
 ```
 
 Flags:
-- `--provider <agy|codex|claude>`: target provider (default `agy`)
+- `--provider <agy|codex|grok|claude>`: target provider (default `agy`)
 - `--mux <auto|rex|tmux>`: terminal multiplexer backend (default `auto`)
 - `--session <name>`: restrict to one multiplexer session
 - `--pane <id>` / `--block <id>`: target specific pane/block IDs (repeatable)
@@ -241,7 +242,7 @@ Flags:
 
 ### `subhop add`
 
-Adopt the currently logged-in `claude`, `agy`, or `codex` CLI session into the encrypted vault without re-authenticating (including an active Claude Code managed API key), or store a managed Anthropic API key directly into the vault without passing raw keys in `argv`.
+Adopt the currently logged-in `claude`, `agy`, `codex`, or `grok` CLI session into the encrypted vault without re-authenticating (including an active Claude Code managed API key), or store a managed API key directly into the vault without passing raw keys in `argv`. Note that non-dry-run commands (`status`, `list`, `usage`, `use`, `best`, `watch`, `auto tick`) also automatically adopt any authenticated live session when that provider currently has zero saved accounts.
 
 ```sh
 subhop add --provider claude --alias work
@@ -250,10 +251,11 @@ subhop add --provider claude --api-key-env ANTHROPIC_API_KEY --alias api-fallbac
 printf '%s\n' "$ANTHROPIC_API_KEY" | subhop add --provider claude --api-key-stdin --alias api-fallback
 subhop add --provider agy --alias main --json
 subhop add --provider codex --alias personal
+subhop add --provider grok --alias main
 ```
 
 Flags:
-- `--provider <claude|agy|codex>`
+- `--provider <claude|agy|codex|grok>`
 - `--alias <name>`
 - `--api-key`: (`claude`) store a managed Anthropic API key (`sk-ant-...`; rejects OAuth `sk-ant-oat`/`sk-ant-ort` tokens) by reading from `--api-key-env`, stdin (piped or `--api-key-stdin`), or a no-echo TTY prompt without activating it by default
 - `--api-key-env <VAR>`: (`claude`) read the Anthropic API key from environment variable `<VAR>` (implies `--api-key`)
@@ -270,10 +272,11 @@ subhop login --provider claude --alias personal
 subhop login --provider agy --alias consumer --method native
 subhop login --provider agy --gcp --project my-gcp-proj --region us --alias paygo
 subhop login --provider codex --alias work --activate
+subhop login --provider grok --alias personal --activate
 ```
 
 Flags:
-- `--provider <claude|agy|codex>`
+- `--provider <claude|agy|codex|grok>`
 - `--alias <name>`
 - `--method <native|oauth>`: `native` (default) or PKCE `oauth`
 - `--gcp`, `--project <id>`, `--region <global|us|eu>`: (`agy`) GCP PayGo profile options
@@ -290,7 +293,7 @@ subhop remove claude old-acct --yes
 subhop rm agy paygo -y --json
 ```
 
-Flags: `--provider <claude|agy|codex>`, `-y`/`--yes` (required in non-TTY mode), `--json`.
+Flags: `--provider <claude|agy|codex|grok>`, `-y`/`--yes` (required in non-TTY mode), `--json`.
 
 ### `subhop alias`, `subhop disable`, `subhop enable`, `subhop priority`
 
@@ -306,15 +309,16 @@ subhop enable agy backup
 subhop priority agy main 100
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--json`.
+Flags: `--provider <claude|agy|codex|grok>`, `--json`.
 
 ### `subhop run`
 
-Launch an isolated session for `claude`, `agy`, or `codex`, forwarding all arguments after `--` and returning the child exit code:
+Launch an isolated session for `claude`, `agy`, `codex`, or `grok`, forwarding all arguments after `--` and returning the child exit code:
 
 - **Claude Code (`claude`)**: uses a dedicated `CLAUDE_CONFIG_DIR` under `<DataDir>/sessions/claude/<id>/` while preserving your global active login.
 - **Antigravity (`agy`)**: uses an isolated per-account profile home under `<DataDir>/sessions/agy-profiles/<id>/` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, syncing refreshed tokens back strictly to the owning account's vault slot so background refreshes never clobber another active account. Omitting `<target>` on `agy` follows the active account (`--follow-active` default) and supports generation-aware handoff on clean exit.
 - **OpenAI Codex (`codex`)**: uses an isolated `CODEX_HOME` per slot so parallel Codex runs never collide.
+- **Grok CLI (`grok`)**: uses an isolated `GROK_HOME` per slot (`<DataDir>/sessions/grok/<id>/`), syncing refreshed tokens back to the owning slot on exit.
 - **`--best`**: resolves the healthiest eligible slot via `internal/rank` (reusing `UsageCache` with zero extra quota bursts) and launches directly on that account.
 
 ```sh
@@ -326,7 +330,7 @@ subhop run agy main --follow-active --cross-account-resume --resume conv-123 -- 
 ```
 
 Flags:
-- `--provider <claude|agy|codex>`
+- `--provider <claude|agy|codex|grok>`
 - `--best`: pick the best healthy account automatically (supports `--strategy`, `--bucket`, `--min-pct`)
 - `--share-history`: share history/project dirs (default from `config.json`, `true`)
 - `--follow-active`: observe registry `ActivationGen` on clean exit and hand off to the newly active account (default when `<target>` is omitted on `agy`)
@@ -347,7 +351,7 @@ subhop usage --provider agy --refresh
 subhop usage --refresh --json
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--refresh`, `--json`, `--no-color`, `--color`.
+Flags: `--provider <claude|agy|codex|grok>`, `--refresh`, `--json`, `--no-color`, `--color`.
 
 ### `subhop rotate`
 
@@ -360,7 +364,7 @@ subhop rotate --provider agy --family 3p --force --json
 ```
 
 Flags:
-- `--provider <claude|agy|codex>`
+- `--provider <claude|agy|codex|grok>`
 - `--family <gemini|3p>`: filter `agy` quota buckets to Gemini models or 3rd-party (Claude/GPT) models
 - `--threshold <pct>`: rotate when active remaining % is `<=` threshold (default `10`)
 - `--min-remaining <pct>`: minimum remaining % required on backup target (default `25`)
@@ -375,7 +379,7 @@ Flags:
 
 ### `subhop init`
 
-One-step onboarding: creates `config.json` (if missing), detects and adopts live `claude`, `agy`, and `codex` sessions, and runs a read-only `doctor` summary.
+One-step onboarding: creates `config.json` (if missing), detects and adopts live `claude`, `agy`, `codex`, and `grok` sessions, and runs a read-only `doctor` summary.
 
 ```sh
 subhop init
@@ -395,7 +399,7 @@ subhop doctor --fix
 subhop doctor --provider agy --json
 ```
 
-Flags: `--provider <claude|agy|codex>`, `--fix`, `--dry-run`, `--json`.
+Flags: `--provider <claude|agy|codex|grok>`, `--fix`, `--dry-run`, `--json`.
 
 ### `subhop export` & `subhop import`
 
@@ -475,7 +479,7 @@ subhop verify
 | `SUBHOP_HOME` | Override vault directory (default: `~/.config/subhop` on Linux, `~/Library/Application Support/subhop` on macOS, `%APPDATA%\subhop` on Windows) |
 | `NO_COLOR` | Disable ANSI colors when set |
 | `SUBHOP_AGY_STORAGE` | Override Antigravity credential backend (`auto`, `file`, `keyring`) |
-| `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex` panes after switch without prompting when set to `1`/`true` |
+| `SUBHOP_AUTO_RELOAD` | Auto-reload active/quota-stalled `agy`/`codex`/`grok` panes after switch without prompting when set to `1`/`true` |
 | `SUBHOP_AUTO_INCLUDE_API_KEY` | Override `auto_include_api_key` (`true`/`false`/`1`/`0`; default `false`). Enables last-resort failover to saved API-key accounts when all OAuth accounts are exhausted and automatic return to OAuth on recovery |
 | `SUBHOP_AUTO_INCLUDE_3P` | Override `auto_include_3p` (`true`/`false`/`1`/`0`; default `false`). On `agy`, also auto-failover when 3p (Claude/GPT) quota hits `auto_trigger_pct` |
 | `SUBHOP_CLAUDE_AUTO_APPROVE_MOVES` | Override `claude_auto_approve_moves` (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; default `true`). Controls automatic `~/.claude.json` `approvedAccountMoves` writes and `<configHome>/settings.json` switch-dialog suppression env vars (`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1"`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY="1"`, `DISABLE_COST_WARNINGS="1"`), preventing Claude Code's "This session belongs to another account" modal across OAuth <-> OAuth and OAuth <-> API-key switches, inline feedback survey prompts, and `$5` API-key cost threshold modals (explicit user string overrides such as `"0"` or `"false"` are preserved). Set to `0` or `false` to stop future writes while leaving existing entries untouched; setting `claude_auto_approve_moves` back to `true` via `subhop config set` syncs immediately |
@@ -484,6 +488,7 @@ subhop verify
 | `SUBHOP_AGY_CLIENT_ID` / `SUBHOP_AGY_CLIENT_SECRET` | Optional override for Antigravity OAuth client discovery |
 | `CLAUDE_CONFIG_DIR` / `CLAUDE_SECURESTORAGE_CONFIG_DIR` | Respected identically to Claude Code's native path resolution |
 | `CODEX_HOME` | Respected identically to OpenAI Codex CLI's native path resolution |
+| `GROK_HOME` | Respected identically to Grok CLI's native path resolution |
 
 ---
 

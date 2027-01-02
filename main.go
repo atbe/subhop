@@ -13,6 +13,7 @@ import (
 	"github.com/atbe/subhop/internal/cli"
 	"github.com/atbe/subhop/internal/codex"
 	"github.com/atbe/subhop/internal/config"
+	"github.com/atbe/subhop/internal/grok"
 	"github.com/atbe/subhop/internal/provider"
 	"github.com/atbe/subhop/internal/store"
 )
@@ -108,10 +109,13 @@ func run(args []string) int {
 	claudeProv.SetVersion(build.Version)
 	codexProv := codex.New(paths, vault, settings)
 	codexProv.SetVersion(build.Version)
+	grokProv := grok.New(paths, vault, settings)
+	grokProv.SetVersion(build.Version)
 	reg := provider.NewRegistry(
 		claudeProv,
 		agy.New(paths, vault, settings),
 		codexProv,
+		grokProv,
 	)
 
 	app := &cli.App{

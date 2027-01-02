@@ -19,8 +19,11 @@ func inspectPaneProcessForProvider(ctx context.Context, _ string, pane Pane, pro
 		return ProcInfo{}, err
 	}
 	isTargetArgv := IsInteractiveAgyArgv
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		isTargetArgv = IsInteractiveCodexArgv
+	case "grok":
+		isTargetArgv = IsInteractiveGrokArgv
 	}
 
 	cmd := exec.CommandContext(ctx, "ps", "-ww", "-eo", "pid=,ppid=,tty=,args=")
@@ -206,6 +209,7 @@ func splitDarwinArgs(s string) []string {
 	valueFlagWithSpacePath := map[string]bool{
 		"--add-dir":    true,
 		"--cd":         true,
+		"--cwd":        true,
 		"-C":           true,
 		"--log-file":   true,
 		"--plugin-dir": true,

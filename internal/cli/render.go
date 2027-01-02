@@ -54,6 +54,7 @@ func makePalette(color bool) palette {
 var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}`),
 	regexp.MustCompile(`sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}`),
+	regexp.MustCompile(`xai-[A-Za-z0-9_-]{16,}`),
 	regexp.MustCompile(`ya29\.[A-Za-z0-9._-]{8,}`),
 	regexp.MustCompile(`1//[A-Za-z0-9._-]{8,}`),
 	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}`),
@@ -126,7 +127,7 @@ func RenderQuotaBarWidth(remPct float64, barWidth int, p palette) string {
 	return fmt.Sprintf("%s%s%s%s%s %3.0f%%%s", col, fullCells, p.gray, emptyCells, col, clamped, p.reset)
 }
 
-// RenderProviderTag renders a color-coded provider badge (claude / agy / codex).
+// RenderProviderTag renders a color-coded provider badge (claude / agy / codex / grok).
 func RenderProviderTag(prov string, p palette) string {
 	name := strings.ToLower(strings.TrimSpace(prov))
 	switch name {
@@ -136,6 +137,8 @@ func RenderProviderTag(prov string, p palette) string {
 		return p.cyan + p.bold + "agy" + p.reset
 	case "codex":
 		return p.green + p.bold + "codex" + p.reset
+	case "grok":
+		return p.amber + p.bold + "grok" + p.reset
 	default:
 		return p.bold + name + p.reset
 	}
@@ -364,6 +367,8 @@ func classifyQuotaError(rawErr string, backoffUntil *time.Time, now time.Time) s
 		return "agy CLI not found"
 	case strings.Contains(errLow, "codex binary not found"):
 		return "codex CLI not found"
+	case strings.Contains(errLow, "grok binary not found"):
+		return "grok CLI not found"
 	case strings.Contains(errLow, "deferred by cache lease"):
 		if backoffUntil != nil && now.Before(*backoffUntil) {
 			return fmt.Sprintf("rate-limited (retry %s)", FormatCountdown(backoffUntil, now))
@@ -699,6 +704,8 @@ func groupQuotaBuckets(prov string, buckets []provider.Bucket) []quotaGroupRow {
 		if lbl == "" {
 			if strings.EqualFold(prov, "codex") {
 				lbl = "Codex"
+			} else if strings.EqualFold(prov, "grok") {
+				lbl = "Grok"
 			} else {
 				lbl = "Claude"
 			}

@@ -44,7 +44,7 @@ func printStatuslineHelp(w io.Writer) {
 0ms strictly cache-only status bar snippet (never makes network calls or mutates cache leases).
 
 Flags:
-  --provider <name>      Filter by provider (agy|claude|codex)
+  --provider <name>      Filter by provider (agy|claude|codex|grok)
   --format <fmt>         Output format: compact, short, or json (default: compact)
   --warn-pct <0-100>     Warn when remaining % is at or below this threshold (default: config warn_pct or 15)
   --max-age <duration>   Append subtle stale marker (~) when cached quota is older than this duration (default: 10m)
@@ -90,7 +90,7 @@ func (a *App) cmdStatusline(ctx context.Context, g GlobalFlags, args []string) i
 
 	fs := a.newFlagSet("statusline")
 	fs.Usage = func() { printStatuslineHelp(a.Stderr) }
-	provFlag := fs.String("provider", "", "filter by provider (agy|claude|codex)")
+	provFlag := fs.String("provider", "", "filter by provider (agy|claude|codex|grok)")
 	formatFlag := fs.String("format", "compact", "output format (compact|short|json)")
 	warnPctFlag := fs.Float64("warn-pct", warnDefault, "warn when remaining %% is at or below this threshold")
 	maxAgeFlag := fs.Duration("max-age", defaultStatuslineMaxAge, "mark cached quota stale (~) when older than duration")

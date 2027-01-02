@@ -15,7 +15,7 @@ const defaultWatchTickInterval = 5 * time.Second
 
 func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("watch")
-	provFlag := fs.String("provider", "", "initial provider tab filter (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "initial provider tab filter (claude|agy|codex|grok)")
 	layoutFlag := fs.String("layout", g.Layout, "initial TUI layout (matrix|table|split|cards|classic)")
 	intervalFlag := fs.Duration("interval", defaultWatchTickInterval, "local redraw and cache-cadence poll check interval")
 	autoFlag := fs.Bool("auto", false, "automatically switch away when an active account hits its configured limit")
@@ -63,6 +63,7 @@ func (a *App) cmdWatch(ctx context.Context, g GlobalFlags, args []string) int {
 		return a.fail(g, 1, err)
 	}
 	watchProviders := a.Registry.All()
+	reg = a.autoAdoptLiveProviders(ctx, reg, watchProviders)
 
 	// 0ms first frame from cache; background fetches strictly honor UsageCache floors & 429 backoffs.
 	cachedSlots, _, _ := a.buildSlotsWithOptions(ctx, reg, watchProviders, true, quotaFetchOptions{
