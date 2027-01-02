@@ -75,10 +75,10 @@ func (a *App) executeReload(ctx context.Context, req reloadRequest) (reloadOutco
 			Skipped:  true,
 			Note:     "claude reloads credentials natively without restarting sessions",
 		}, nil
-	case "agy", "codex":
+	case "agy", "codex", "grok":
 		// Supported below.
 	default:
-		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy, codex, or claude)", prov)
+		return reloadOutcome{}, fmt.Errorf("unknown provider %q (expected agy, codex, grok, or claude)", prov)
 	}
 
 	m := req.Mux
@@ -200,6 +200,12 @@ type PaneSummary struct {
 	CodexBusy       int
 	CodexSelf       int
 	CodexReloadable int
+	GrokTotal       int
+	GrokStalled     int
+	GrokIdle        int
+	GrokBusy        int
+	GrokSelf        int
+	GrokReloadable  int
 }
 
 func (a *App) probeProviderPaneSummary(ctx context.Context, prov string) PaneSummary {
@@ -254,6 +260,21 @@ func (a *App) probePaneSummary(ctx context.Context) PaneSummary {
 			sum.CodexReloadable = cx.Reloadable
 		}
 	}
+	if a.isProviderName("grok") {
+		gx := a.probeProviderPaneSummary(ctx, "grok")
+		if gx.Available {
+			sum.Available = true
+			if sum.MuxName == "" {
+				sum.MuxName = gx.MuxName
+			}
+			sum.GrokTotal = gx.TotalAgy
+			sum.GrokStalled = gx.Stalled
+			sum.GrokIdle = gx.Idle
+			sum.GrokBusy = gx.Busy
+			sum.GrokSelf = gx.Self
+			sum.GrokReloadable = gx.Reloadable
+		}
+	}
 	return sum
 }
 
@@ -287,7 +308,7 @@ func formatProviderPaneSegment(prov string, total, stalled, idle, busy, self int
 
 // FormatPaneBadge renders a concise live multiplexer pane badge (empty when no managed panes exist).
 func FormatPaneBadge(s PaneSummary, p palette) string {
-	if !s.Available || (s.TotalAgy == 0 && s.CodexTotal == 0) {
+	if !s.Available || (s.TotalAgy == 0 && s.CodexTotal == 0 && s.GrokTotal == 0) {
 		return ""
 	}
 	var segs []string
@@ -297,8 +318,11 @@ func FormatPaneBadge(s PaneSummary, p palette) string {
 	if seg := formatProviderPaneSegment("codex", s.CodexTotal, s.CodexStalled, s.CodexIdle, s.CodexBusy, s.CodexSelf); seg != "" {
 		segs = append(segs, seg)
 	}
+	if seg := formatProviderPaneSegment("grok", s.GrokTotal, s.GrokStalled, s.GrokIdle, s.GrokBusy, s.GrokSelf); seg != "" {
+		segs = append(segs, seg)
+	}
 	text := strings.Join(segs, " · ")
-	if s.Reloadable > 0 || s.CodexReloadable > 0 {
+	if s.Reloadable > 0 || s.CodexReloadable > 0 || s.GrokReloadable > 0 {
 		return p.cyan + text + p.reset
 	}
 	return p.dim + text + p.reset
@@ -353,14 +377,35 @@ func (a *App) reloadStalledPanesInline(ctx context.Context) (string, PaneSummary
 		}
 	}
 
+	if a.isProviderName("grok") {
+		if gxOut, gxErr := a.executeReload(ctx, reloadRequest{
+			Provider: "grok",
+			MuxKind:  "auto",
+			Prompt:   mux.DefaultContinuationPrompt,
+		}); gxErr == nil && !gxOut.Skipped && gxOut.Report != nil && gxOut.Report.Summary.MatchedPanes > 0 {
+			rep := gxOut.Report
+			if rep.Summary.Reloaded > 0 || rep.Summary.Failed > 0 {
+				noun := "panes"
+				if rep.Summary.Reloaded == 1 {
+					noun = "pane"
+				}
+				m := fmt.Sprintf("Reloaded %d grok %s", rep.Summary.Reloaded, noun)
+				if rep.Summary.Failed > 0 {
+					m += fmt.Sprintf(" (%d failed)", rep.Summary.Failed)
+				}
+				msgs = append(msgs, m)
+			}
+		}
+	}
+
 	updated := a.probePaneSummary(ctx)
 	if len(msgs) > 0 {
 		return strings.Join(msgs, "; "), updated, nil
 	}
-	if updated.TotalAgy == 0 && updated.CodexTotal == 0 {
-		return "No live agy/codex panes found", updated, nil
+	if updated.TotalAgy == 0 && updated.CodexTotal == 0 && updated.GrokTotal == 0 {
+		return "No live agy/codex/grok panes found", updated, nil
 	}
-	return fmt.Sprintf("No quota-stalled panes to reload (%d total)", updated.TotalAgy+updated.CodexTotal), updated, nil
+	return fmt.Sprintf("No quota-stalled panes to reload (%d total)", updated.TotalAgy+updated.CodexTotal+updated.GrokTotal), updated, nil
 }
 
 // probeReloadablePanes performs a fast read-only dry-run discovery to count
@@ -371,7 +416,7 @@ func (a *App) probeReloadablePanes(ctx context.Context, prov string) int {
 
 func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("reload")
-	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|codex|claude)")
+	provFlag := fs.String("provider", "agy", "provider to reload live sessions for (agy|codex|grok|claude)")
 	muxFlag := fs.String("mux", "auto", "terminal multiplexer backend (auto|rex|tmux)")
 	sessionFlag := fs.String("session", "", "restrict reload to a specific multiplexer session")
 	var paneFlags stringSliceFlag
@@ -380,8 +425,8 @@ func (a *App) cmdReload(ctx context.Context, g GlobalFlags, args []string) int {
 	allFlag := fs.Bool("all", false, "reload all panes (interrupt busy panes and include idle panes)")
 	forceFlag := fs.Bool("force", false, "also interrupt and reload busy panes")
 	includeIdle := fs.Bool("include-idle", false, "also reload idle panes that are not currently working")
-	includeSelf := fs.Bool("include-self", false, "include caller's own block/pane if running agy")
-	resumeExited := fs.Bool("resume-exited", false, "also recover panes where agy/codex exited to a bare shell prompt")
+	includeSelf := fs.Bool("include-self", false, "include caller's own block/pane if running agy/codex/grok")
+	resumeExited := fs.Bool("resume-exited", false, "also recover panes where agy/codex/grok exited to a bare shell prompt")
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending a continuation prompt after resume")
 	dryRun := fs.Bool("dry-run", false, "discover and classify panes without sending any terminal input")

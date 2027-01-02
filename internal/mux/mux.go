@@ -121,7 +121,7 @@ type RecoveryHint struct {
 
 // ReloadOptions controls pane selection, interruption, timeouts, and continuation prompting.
 type ReloadOptions struct {
-	Provider           string // "agy" (default) or "codex"
+	Provider           string // "agy" (default), "codex", or "grok"
 	Session            string
 	Panes              []Pane // optional pre-discovered panes snapshot; skips m.ListPanes when non-nil
 	PaneIDs            []string
@@ -1358,21 +1358,37 @@ func reloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 	}
 	origArgv := procInfo.Argv
 	origPID := procInfo.PID
-	if opts.Provider == "codex" {
+	switch opts.Provider {
+	case "codex":
 		if verr := ValidateCodexReloadArgv(origArgv); verr != nil {
+			res.Status = StatusSkipped
+			res.Reason = verr.Error()
+			return res
+		}
+	case "grok":
+		if verr := ValidateGrokReloadArgv(origArgv); verr != nil {
 			res.Status = StatusSkipped
 			res.Reason = verr.Error()
 			return res
 		}
 	}
 	origConvID, _ := extractArgvConversationIDForProvider(opts.Provider, origArgv)
+	if origConvID == "" && opts.Provider == "grok" && origPID > 0 {
+		if sid, ok := LookupGrokActiveSessionByPID(origPID); ok {
+			origConvID = sid
+		}
+	}
 	var previewCmd string
 	var preservedFlags []string
 	var origBin string
-	if opts.Provider == "codex" {
+	switch opts.Provider {
+	case "codex":
 		origBin, _ = PreserveCodexArgs(origArgv)
 		previewCmd, preservedFlags = PreviewCodexRelaunchCommand(origArgv)
-	} else {
+	case "grok":
+		origBin, _ = PreserveGrokArgs(origArgv)
+		previewCmd, preservedFlags = PreviewGrokRelaunchCommand(origArgv)
+	default:
 		origBin, _ = PreserveAgyArgs(origArgv)
 		previewCmd, preservedFlags = PreviewRelaunchCommand(origArgv)
 	}
@@ -1464,12 +1480,15 @@ func reloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 		if IsValidUUID(origConvID) && !hasGoodbyeEmptyExit(exitCap) {
 			// Process exited cleanly without printing a parseable stdout UUID, but we captured
-			// the authoritative conversation UUID from its pre-exit argv.
+			// the authoritative conversation UUID from its pre-exit argv or active_sessions.json.
 			res.ConversationID = origConvID
 			var berr error
-			if opts.Provider == "codex" {
+			switch opts.Provider {
+			case "codex":
 				relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(origArgv, origConvID)
-			} else {
+			case "grok":
+				relaunchCmd, preserved, berr = BuildGrokRelaunchCommand(origArgv, origConvID)
+			default:
 				relaunchCmd, preserved, berr = BuildRelaunchCommand(origArgv, origConvID)
 			}
 			if berr != nil {
@@ -1486,6 +1505,15 @@ func reloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 				res.Error = berr.Error()
 				return res
 			}
+		} else if opts.Provider == "grok" {
+			var berr error
+			relaunchCmd, preserved, berr = BuildGrokRelaunchCommand(origArgv, "")
+			if berr != nil {
+				res.Status = StatusFailed
+				res.Error = berr.Error()
+				return res
+			}
+			usedFallbackContinue = true
 		} else {
 			// agy exited cleanly without printing any conversation UUID (e.g. fresh empty session).
 			// Recover with `agy <preserved_flags> -c` so the pane is never left orphaned at bare shell.
@@ -1502,9 +1530,12 @@ func reloadPane(ctx context.Context, m Multiplexer, pane Pane, opts ReloadOption
 		}
 		res.ConversationID = convID
 		var berr error
-		if opts.Provider == "codex" {
+		switch opts.Provider {
+		case "codex":
 			relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(origArgv, convID)
-		} else {
+		case "grok":
+			relaunchCmd, preserved, berr = BuildGrokRelaunchCommand(origArgv, convID)
+		default:
 			relaunchCmd, preserved, berr = BuildRelaunchCommand(origArgv, convID)
 		}
 		if berr != nil {
@@ -1614,7 +1645,7 @@ func interruptBusyPane(ctx context.Context, m Multiplexer, pane Pane, opts Reloa
 }
 
 func hasBlockingAgyModal(prov, capture string) bool {
-	if normalizeMuxProvider(prov) == "codex" {
+	if normalizeMuxProvider(prov) != "agy" {
 		return false
 	}
 	lines := nonEmptyLines(capture)
@@ -1630,7 +1661,7 @@ func hasBlockingAgyModal(prov, capture string) bool {
 }
 
 func isAgyPromptReady(prov, capture string) bool {
-	if normalizeMuxProvider(prov) == "codex" {
+	if normalizeMuxProvider(prov) != "agy" {
 		return false
 	}
 	return containsAnyFold(filterAgyFooterLines(tailSlice(nonEmptyLines(capture), 3)), "? for shortcuts")
@@ -1791,10 +1822,14 @@ func hasUnsentDraftInput(capture string) bool {
 }
 
 func extractInputDraftForProvider(prov, capture string) (string, bool) {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return extractCodexInputDraft(capture)
+	case "grok":
+		return extractGrokInputDraft(capture)
+	default:
+		return extractAgyInputDraft(capture)
 	}
-	return extractAgyInputDraft(capture)
 }
 
 // isPartialExitCommand reports whether draft looks like a truncated or unsubmitted `/exit`
@@ -1830,20 +1865,33 @@ func hasMalformedConversationLine(capture string) bool {
 }
 
 func extractArgvConversationIDForProvider(prov string, origArgv []string) (string, bool) {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return ExtractCodexArgvConversationID(origArgv)
+	case "grok":
+		return ExtractGrokArgvConversationID(origArgv)
+	default:
+		return ExtractArgvConversationID(origArgv)
 	}
-	return ExtractArgvConversationID(origArgv)
 }
 
 func buildFallbackRelaunchCommand(prov string, origArgv []string, origConvID string) (string, []string) {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		if IsValidUUID(origConvID) {
 			if cmd, flags, err := BuildCodexRelaunchCommand(origArgv, origConvID); err == nil {
 				return cmd, flags
 			}
 		}
 		cmd, flags, _ := BuildCodexRelaunchCommand(origArgv, "")
+		return cmd, flags
+	case "grok":
+		if IsValidUUID(origConvID) {
+			if cmd, flags, err := BuildGrokRelaunchCommand(origArgv, origConvID); err == nil {
+				return cmd, flags
+			}
+		}
+		cmd, flags, _ := BuildGrokRelaunchCommand(origArgv, "")
 		return cmd, flags
 	}
 	if IsValidUUID(origConvID) {
@@ -1866,8 +1914,11 @@ func hasGoodbyeEmptyExit(capture string) bool {
 }
 
 func isExitedAgentCapture(prov, capture string, analysis PaneAnalysis) bool {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return analysis.Reason == "codex exited to shell"
+	case "grok":
+		return analysis.Reason == "grok exited to shell"
 	}
 	if analysis.Reason == "agy exited to shell" {
 		return true
@@ -1997,17 +2048,27 @@ func tryRecoverExitedPane(
 
 	execBin := strings.TrimSpace(hint.Executable)
 	if execBin == "" {
-		if opts.Provider == "codex" {
+		switch opts.Provider {
+		case "codex":
 			execBin = "codex"
-		} else {
+		case "grok":
+			execBin = "grok"
+		default:
 			execBin = "agy"
 		}
 	}
 	syntheticArgv := make([]string, 0, len(hint.PreservedFlags)+1)
 	syntheticArgv = append(syntheticArgv, execBin)
 	syntheticArgv = append(syntheticArgv, hint.PreservedFlags...)
-	if opts.Provider == "codex" {
+	switch opts.Provider {
+	case "codex":
 		if verr := ValidateCodexReloadArgv(syntheticArgv); verr != nil {
+			res.Status = StatusFailed
+			res.Error = verr.Error()
+			return res, true
+		}
+	case "grok":
+		if verr := ValidateGrokReloadArgv(syntheticArgv); verr != nil {
 			res.Status = StatusFailed
 			res.Error = verr.Error()
 			return res, true
@@ -2020,9 +2081,12 @@ func tryRecoverExitedPane(
 	if convID != "" {
 		res.ConversationID = convID
 		var berr error
-		if opts.Provider == "codex" {
+		switch opts.Provider {
+		case "codex":
 			relaunchCmd, preserved, berr = BuildCodexRelaunchCommand(syntheticArgv, convID)
-		} else {
+		case "grok":
+			relaunchCmd, preserved, berr = BuildGrokRelaunchCommand(syntheticArgv, convID)
+		default:
 			relaunchCmd, preserved, berr = BuildRelaunchCommand(syntheticArgv, convID)
 		}
 		if berr != nil {
@@ -2232,37 +2296,55 @@ func normalizeMuxProvider(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "codex":
 		return "codex"
+	case "grok":
+		return "grok"
 	default:
 		return "agy"
 	}
 }
 
 func classifyPaneForProvider(prov string, pane Pane, capture string) PaneAnalysis {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return ClassifyCodexPane(pane, capture)
+	case "grok":
+		return ClassifyGrokPane(pane, capture)
+	default:
+		return ClassifyPane(pane, capture)
 	}
-	return ClassifyPane(pane, capture)
 }
 
 func extractAllMatchesForProvider(prov, capture string) []convMatch {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return extractAllCodexConversationMatches(capture)
+	case "grok":
+		return extractAllGrokConversationMatches(capture)
+	default:
+		return extractAllConversationMatches(capture)
 	}
-	return extractAllConversationMatches(capture)
 }
 
 func hasUnsentDraftForProvider(prov, capture string) bool {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return hasUnsentCodexDraftInput(capture)
+	case "grok":
+		return hasUnsentGrokDraftInput(capture)
+	default:
+		return hasUnsentDraftInput(capture)
 	}
-	return hasUnsentDraftInput(capture)
 }
 
 func hasMalformedConversationLineForProvider(prov, capture string) bool {
-	if normalizeMuxProvider(prov) == "codex" {
+	switch normalizeMuxProvider(prov) {
+	case "codex":
 		return hasMalformedCodexConversationLine(capture)
+	case "grok":
+		return hasMalformedGrokConversationLine(capture)
+	default:
+		return hasMalformedConversationLine(capture)
 	}
-	return hasMalformedConversationLine(capture)
 }
 
 func extractNewPostExitConversationIDForProvider(prov, postCap string, preMatchCount int, preTail string) (string, bool) {
@@ -2283,7 +2365,7 @@ func extractNewPostExitConversationIDForProvider(prov, postCap string, preMatchC
 
 	isNew := len(allMatches) > preMatchCount
 	if !isNew {
-		if normalizeMuxProvider(prov) == "codex" {
+		if normalizeMuxProvider(prov) == "codex" || normalizeMuxProvider(prov) == "grok" {
 			if tailFingerprint(postCap) != preTail {
 				isNew = true
 			}

@@ -52,6 +52,7 @@ type LiveIdentity struct {
 	AuthMethod       string `json:"auth_method,omitempty"`
 	Fingerprint      string `json:"fingerprint,omitempty"`
 	Wiped            bool   `json:"wiped,omitempty"`
+	Corrupt          bool   `json:"corrupt,omitempty"`
 	KeyringFileDrift bool   `json:"keyring_file_drift,omitempty"`
 }
 

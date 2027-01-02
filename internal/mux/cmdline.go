@@ -665,6 +665,9 @@ func SanitizePersistedFlags(prov string, flags []string) []string {
 	case "codex":
 		_, preserved := PreserveCodexArgs(append([]string{"codex"}, flags...))
 		return preserved
+	case "grok":
+		_, preserved := PreserveGrokArgs(append([]string{"grok"}, flags...))
+		return preserved
 	case "claude":
 		return preserveClaudeFlags(flags)
 	default:

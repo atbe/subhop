@@ -49,9 +49,41 @@ func (a *App) newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
+// autoAdoptLiveProviders automatically captures currently authenticated live CLI sessions
+// into the vault for any provider in ps that currently has zero saved accounts.
+// Only called by non-dry-run commands; read-only queries (whoami, statusline, doctor)
+// and dry-run previews never mutate the vault.
+func (a *App) autoAdoptLiveProviders(ctx context.Context, reg *store.Registry, ps []provider.Provider) *store.Registry {
+	if a == nil || a.Vault == nil || reg == nil || len(ps) == 0 {
+		return reg
+	}
+	adopted := false
+	for _, p := range ps {
+		if p == nil || len(reg.AccountsForProvider(p.Name())) > 0 {
+			continue
+		}
+		if j, jErr := a.Vault.PendingJournalFor(p.Name()); jErr != nil || j != nil {
+			continue
+		}
+		live, err := p.InspectLive(ctx, nil)
+		if err != nil || !live.Found || live.Wiped || live.Corrupt || live.KeyringFileDrift || live.MatchedID != "" {
+			continue
+		}
+		if _, cerr := p.CaptureLive(ctx, ""); cerr == nil {
+			adopted = true
+		}
+	}
+	if adopted {
+		if updated, err := a.Vault.LoadRegistry(); err == nil && updated != nil {
+			return updated
+		}
+	}
+	return reg
+}
+
 func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("status")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex|grok)")
 	noUsage := fs.Bool("no-usage", false, "skip reading cached quota headroom")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -71,6 +103,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	reg = a.autoAdoptLiveProviders(ctx, reg, ps)
 
 	slots, liveByProv, warnings := a.buildSlotsWithOptions(ctx, reg, ps, !*noUsage, quotaFetchOptions{
 		AutoFetch:    !*noUsage,
@@ -178,7 +211,7 @@ func (a *App) cmdStatus(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("list")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "filter by provider (claude|agy|codex|grok)")
 	noUsage := fs.Bool("no-usage", false, "skip reading cached quota headroom")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	noColor := fs.Bool("no-color", g.NoColor, "disable ANSI colors")
@@ -198,6 +231,7 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	reg = a.autoAdoptLiveProviders(ctx, reg, ps)
 	slots, _, warnings := a.buildSlotsWithOptions(ctx, reg, ps, !*noUsage, quotaFetchOptions{
 		AutoFetch:    !*noUsage,
 		ForceRefresh: false,
@@ -212,7 +246,7 @@ func (a *App) cmdList(ctx context.Context, g GlobalFlags, args []string) int {
 		})
 	}
 	if len(slots) == 0 {
-		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts. Run 'subhop init' or 'subhop add --provider <claude|agy>'.")
+		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts. Run 'subhop init' or 'subhop add --provider <claude|agy|codex|grok>'.")
 		return 0
 	}
 
@@ -481,6 +515,9 @@ func (a *App) cmdInteractiveDashboard(ctx context.Context, g GlobalFlags) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	if a.Registry != nil {
+		reg = a.autoAdoptLiveProviders(ctx, reg, a.Registry.All())
+	}
 	if len(reg.Accounts) == 0 {
 		_, _ = fmt.Fprintln(a.Stdout, "No saved accounts yet. Run 'subhop init' to adopt your live logins, or 'subhop --help' for all commands.")
 		return 0
@@ -524,8 +561,8 @@ func (a *App) executeSwitchWithReload(
 		return a.fail(g, 1, err)
 	}
 
-	// Honor persisted auto_reload setting on real agy/codex switches when --reload wasn't explicitly set.
-	if reloadReq == nil && (rec.Provider == "agy" || rec.Provider == "codex") && a.Settings.AutoReload && (res.Switched || opts.Force) && !opts.DryRun {
+	// Honor persisted auto_reload setting on real agy/codex/grok switches when --reload wasn't explicitly set.
+	if reloadReq == nil && (rec.Provider == "agy" || rec.Provider == "codex" || rec.Provider == "grok") && a.Settings.AutoReload && (res.Switched || opts.Force) && !opts.DryRun {
 		reloadReq = &reloadRequest{
 			Provider: rec.Provider,
 			MuxKind:  "auto",
@@ -534,9 +571,9 @@ func (a *App) executeSwitchWithReload(
 	}
 
 	printedSwitch := false
-	// Interactive one-flow reload UX for agy/codex switches in TUI/interactive `subhop use`:
+	// Interactive one-flow reload UX for agy/codex/grok switches in TUI/interactive `subhop use`:
 	// probe live quota-stalled panes and offer inline [Y/n] reload without a second command.
-	if reloadReq == nil && offerInteractiveReload && (rec.Provider == "agy" || rec.Provider == "codex") && (res.Switched || opts.Force) &&
+	if reloadReq == nil && offerInteractiveReload && (rec.Provider == "agy" || rec.Provider == "codex" || rec.Provider == "grok") && (res.Switched || opts.Force) &&
 		!opts.DryRun && !g.JSON && !g.Quiet && a.IsTTY() {
 		if n := a.probeReloadablePanes(ctx, rec.Provider); n > 0 {
 			a.printSwitchResultText(g, rec, res, opts, true)
@@ -661,15 +698,17 @@ func (a *App) printSwitchAdoptionNote(prov string) {
 		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new agy launches (already-running unmanaged agy keeps its in-memory session; run 'subhop reload', pass '--reload', or use 'subhop run agy' for managed handoff)")
 	case "codex":
 		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new codex launches (already-running codex keeps its in-memory session; run 'subhop reload --provider codex', pass '--reload', or use 'subhop run codex' for isolated sessions)")
+	case "grok":
+		_, _ = fmt.Fprintln(a.Stdout, "active account updated for new grok launches (already-running grok keeps its in-memory session; run 'subhop reload --provider grok', pass '--reload', or use 'subhop run grok' for isolated sessions)")
 	}
 }
 
 func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("use")
-	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "target provider (claude|agy|codex|grok)")
 	bestFlag := fs.Bool("best", false, "select and switch to the best healthy account")
 	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
-	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex|grok)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
 	includeAPIKey := fs.Bool("include-api-key", a.Settings.AutoIncludeAPIKey, "with --best, allow API-key accounts strictly as last-resort fallback")
 	dryRun := fs.Bool("dry-run", false, "preview switch without mutating live credentials")
@@ -790,6 +829,15 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	if !*dryRun && a.Registry != nil {
+		if provFilter != "" {
+			if ps, perr := a.selectedProviders(provFilter); perr == nil {
+				reg = a.autoAdoptLiveProviders(ctx, reg, ps)
+			}
+		} else {
+			reg = a.autoAdoptLiveProviders(ctx, reg, a.Registry.All())
+		}
+	}
 
 	var target string
 	pickedInteractively := false
@@ -878,7 +926,7 @@ func (a *App) cmdUse(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("add")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to adopt live session from (claude|agy|codex)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to adopt live session from (claude|agy|codex|grok)")
 	aliasFlag := fs.String("alias", "", "short alias for the account")
 	apiKeyFlag := fs.Bool("api-key", false, "add a managed API-key account (reads key from --api-key-env, stdin, or no-echo prompt)")
 	apiKeyEnv := fs.String("api-key-env", "", "environment variable containing the API key (implies --api-key)")
@@ -989,7 +1037,7 @@ func (a *App) cmdAdd(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("login")
-	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to log into (claude|agy|codex)")
+	provFlag := fs.String("provider", a.Settings.DefaultProvider, "provider to log into (claude|agy|codex|grok)")
 	aliasFlag := fs.String("alias", "", "short alias for the account")
 	methodFlag := fs.String("method", "native", "login method (native|oauth)")
 	gcpFlag := fs.Bool("gcp", false, "agy: authenticate as GCP PayGo account")
@@ -1061,7 +1109,7 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdRemove(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("remove")
-	provFlag := fs.String("provider", "", "provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "provider (claude|agy|codex|grok)")
 	yes := fs.Bool("yes", false, "skip confirmation prompt")
 	yesShort := fs.Bool("y", false, "skip confirmation prompt")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
@@ -1142,7 +1190,7 @@ func (a *App) cmdRemove(ctx context.Context, g GlobalFlags, args []string) int {
 
 func (a *App) cmdAlias(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("alias")
-	provFlag := fs.String("provider", "", "provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "provider (claude|agy|codex|grok)")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
 	if err := fs.Parse(reorderFlags(args, map[string]bool{"provider": true})); err != nil {
 		return 2
@@ -1229,10 +1277,10 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 	}
 
 	fs := a.newFlagSet("run")
-	provFlag := fs.String("provider", "", "provider supporting isolated sessions (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "provider supporting isolated sessions (claude|agy|codex|grok)")
 	bestFlag := fs.Bool("best", false, "resolve and launch the best healthy account for the provider")
 	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "with --best, ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
-	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	bucketFlag := fs.String("bucket", "", "with --best, optional quota bucket filter (gemini|claude|fable|claude/gpt|codex|grok)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "with --best, skip accounts at or below this remaining %%")
 	shareHist := fs.Bool("share-history", a.Settings.ShareHistoryOnRun, "share Claude history and project dirs")
 	followActive := fs.Bool("follow-active", false, "follow active account switches on clean exit (default when account omitted on agy)")
@@ -1364,6 +1412,7 @@ func (a *App) cmdRun(ctx context.Context, g GlobalFlags, args []string) int {
 	if err != nil {
 		return a.fail(g, 1, err)
 	}
+	reg = a.autoAdoptLiveProviders(ctx, reg, []provider.Provider{p})
 
 	var rec store.AccountRecord
 	if target == "" {

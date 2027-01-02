@@ -149,7 +149,7 @@ _subhop_completions() {
       return 0
       ;;
     --bucket)
-      COMPREPLY=( $(compgen -W "gemini claude fable claude/gpt codex" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "gemini claude fable claude/gpt codex grok" -- "${cur}") )
       return 0
       ;;
     --format)
@@ -360,7 +360,7 @@ _subhop() {
     'usage:Show normalized remaining quota and reset timers'
     'rotate:Switch to the highest-headroom eligible account'
     'run:Launch an isolated parallel CLI session (--best supported)'
-    'reload:Reload live agy/codex multiplexer panes with exact conversation resume'
+    'reload:Reload live agy/codex/grok multiplexer panes with exact conversation resume'
     'export:Write an encrypted PBKDF2 + AES-256-GCM archive'
     'import:Restore accounts from an encrypted archive'
     'backup:List, create, or restore vault backups'
@@ -389,7 +389,7 @@ _subhop() {
         '--layout[TUI layout]:layout:(matrix table split cards classic)' \
         '--best[Select and switch to best healthy account]' \
         '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
-        '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
+        '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex grok)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
         '--include-api-key[Allow API-key fallback when no OAuth account is eligible]' \
         '--dry-run[Preview switch without mutating credentials]' \
@@ -404,7 +404,7 @@ _subhop() {
         '--provider[Target provider]:provider:_subhop_providers' \
         '--all[Switch every multi-account provider to its best healthy account]' \
         '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
-        '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
+        '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex grok)' \
         '--min-pct[Skip accounts at or below remaining percent]:pct:' \
         '--include-api-key[Allow API-key fallback when no OAuth account is eligible]' \
         '--dry-run[Preview ranked best without switching]' \
@@ -419,7 +419,7 @@ _subhop() {
         '--provider[Target provider]:provider:_subhop_providers' \
         '--best[Select best healthy account before launching session]' \
         '--strategy[Ranking strategy with --best]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
-        '--bucket[Quota bucket filter with --best]:bucket:(gemini claude fable claude/gpt codex)' \
+        '--bucket[Quota bucket filter with --best]:bucket:(gemini claude fable claude/gpt codex grok)' \
         '--min-pct[Skip accounts at or below remaining percent with --best]:pct:' \
         '--follow-active[Follow active account switches on clean exit]' \
         '--cross-account-resume[Allow resuming across distinct accounts]' \
@@ -454,14 +454,14 @@ _subhop() {
         _arguments \
           '--provider[Target provider(s)]:provider:_subhop_providers' \
           '--strategy[Ranking strategy]:strategy:(most-headroom weekly-first 5h-first priority-weekly-first)' \
-          '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex)' \
+          '--bucket[Quota bucket filter]:bucket:(gemini claude fable claude/gpt codex grok)' \
           '--trigger-pct[Switch when active remaining percent <= value]:pct:' \
           '--min-pct[Minimum candidate remaining percent]:pct:' \
           '--min-gain-pct[Minimum headroom gain over active]:pct:' \
           '--cooldown[Per-provider switch cooldown]:duration:' \
           '--max-per-hour[Max switches per provider per hour]:count:' \
           '--interval[Polling interval for run/install]:duration:' \
-          '--reload[Reload active/quota-stalled agy/codex panes after switch]' \
+          '--reload[Reload active/quota-stalled agy/codex/grok panes after switch]' \
           '--no-reload[Skip pane reload after switch]' \
           '--include-3p[Also auto-switch agy when 3p Claude/GPT quota runs out]' \
           '--include-api-key[Allow API-key fallback when no OAuth account is eligible]' \
@@ -506,10 +506,10 @@ _subhop() {
       _arguments '--with-aliases[Add shb/shw/shs aliases]' '--with-prompt[Add 0ms cache-only prompt helper]' '--json[Output JSON]' '1:shell:(bash zsh fish)'
       ;;
     whoami|current|active)
-      _arguments '--provider[Provider (claude|agy|codex)]:provider:(claude agy codex)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
+      _arguments '--provider[Provider (claude|agy|codex|grok)]:provider:(claude agy codex grok)' '--quota[Include compact quota suffix]' '--json[Output JSON]'
       ;;
     reload)
-      _arguments '--provider[Provider (agy|codex|claude)]:provider:(agy codex claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Reload all panes including busy and idle]' '--force[Also interrupt and reload busy panes]' '--include-idle[Also reload idle panes]' '--include-self[Include caller pane]' '--resume-exited[Recover exited agy/codex panes]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
+      _arguments '--provider[Provider (agy|codex|grok|claude)]:provider:(agy codex grok claude)' '--mux[Multiplexer (auto|rex|tmux)]:mux:(auto rex tmux)' '--session[Restrict to session]:session:' '*--pane[Target pane/block ID]:id:' '*--block[Target block ID]:id:' '--all[Reload all panes including busy and idle]' '--force[Also interrupt and reload busy panes]' '--include-idle[Also reload idle panes]' '--include-self[Include caller pane]' '--resume-exited[Recover exited agy/codex/grok panes]' '--prompt[Continuation prompt]:text:' '--no-prompt[Skip continuation prompt]' '--dry-run[Preview without sending input]' '--timeout[Per-pane timeout]:duration:' '--json[Output JSON]'
       ;;
     upgrade|update)
       _arguments '--check[Check without modifying binary]' '--version[Install specific tag]:tag:' '--json[Output JSON]'
@@ -546,7 +546,7 @@ complete -c subhop -n "__fish_use_subcommand" -a "priority" -d "Set account prio
 complete -c subhop -n "__fish_use_subcommand" -a "usage" -d "Show quota and reset timers"
 complete -c subhop -n "__fish_use_subcommand" -a "rotate" -d "Rotate to highest-headroom account"
 complete -c subhop -n "__fish_use_subcommand" -a "run" -d "Launch isolated parallel session"
-complete -c subhop -n "__fish_use_subcommand" -a "reload" -d "Reload live agy/codex multiplexer panes"
+complete -c subhop -n "__fish_use_subcommand" -a "reload" -d "Reload live agy/codex/grok multiplexer panes"
 complete -c subhop -n "__fish_use_subcommand" -a "export" -d "Export encrypted account archive"
 complete -c subhop -n "__fish_use_subcommand" -a "import" -d "Import encrypted account archive"
 complete -c subhop -n "__fish_use_subcommand" -a "backup" -d "Manage vault backups"
@@ -567,7 +567,7 @@ complete -c subhop -n "__fish_seen_subcommand_from use switch remove rm alias ru
 complete -c subhop -n "__fish_seen_subcommand_from use switch run" -l best -d "Select best healthy account"
 complete -c subhop -n "__fish_seen_subcommand_from best" -l all -d "Switch every multi-account provider to best"
 complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l strategy -xa "most-headroom weekly-first 5h-first priority-weekly-first" -d "Ranking strategy"
-complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l bucket -xa "gemini claude fable claude/gpt codex" -d "Quota bucket filter"
+complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l bucket -xa "gemini claude fable claude/gpt codex grok" -d "Quota bucket filter"
 complete -c subhop -n "__fish_seen_subcommand_from best use switch run" -l min-pct -x -d "Minimum remaining percent"
 complete -c subhop -n "__fish_seen_subcommand_from best watch" -a "(subhop __complete providers 2>/dev/null)"
 complete -c subhop -n "__fish_seen_subcommand_from statusline" -l format -xa "compact short json" -d "Output format"

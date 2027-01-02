@@ -53,9 +53,9 @@ func (a *App) defaultRankStrategy() rank.Strategy {
 
 func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("best")
-	provFlag := fs.String("provider", "", "target provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "target provider (claude|agy|codex|grok)")
 	strategyFlag := fs.String("strategy", string(a.defaultRankStrategy()), "ranking strategy (most-headroom|weekly-first|5h-first|priority-weekly-first)")
-	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex)")
+	bucketFlag := fs.String("bucket", "", "optional quota bucket filter (gemini|claude|fable|claude/gpt|codex|grok)")
 	minPctFlag := fs.Float64("min-pct", rank.DefaultMinPct, "skip accounts at or below this remaining %%")
 	includeAPIKey := fs.Bool("include-api-key", a.Settings.AutoIncludeAPIKey, "allow API-key accounts strictly as last-resort fallback when no OAuth account is eligible")
 	dryRun := fs.Bool("dry-run", false, "preview ranked best account without switching")
@@ -63,7 +63,7 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	syncDesktop := fs.Bool("sync-desktop", false, "sync Antigravity Desktop profile in addition to CLI")
 	closeDesktop := fs.Bool("close-desktop", false, "stop running Antigravity Desktop before switching")
 	relaunch := fs.Bool("relaunch", false, "relaunch Antigravity Desktop after switching")
-	reloadFlag := fs.Bool("reload", false, "after switching agy/codex, reload live multiplexer panes with exact conversation resume")
+	reloadFlag := fs.Bool("reload", false, "after switching agy/codex/grok, reload live multiplexer panes with exact conversation resume")
 	muxFlag := fs.String("mux", "auto", "multiplexer backend for --reload (auto|rex|tmux)")
 	sessionFlag := fs.String("session", "", "restrict --reload to a specific multiplexer session")
 	var paneFlags stringSliceFlag
@@ -71,7 +71,7 @@ func (a *App) cmdBest(ctx context.Context, g GlobalFlags, args []string) int {
 	fs.Var(&paneFlags, "block", "alias for --pane when using --reload (repeatable)")
 	allFlag := fs.Bool("all", false, "switch every multi-account provider to its best healthy account (or with provider + --reload, also reload busy and idle panes)")
 	includeIdle := fs.Bool("include-idle", false, "with --reload, also reload idle panes that are not currently working")
-	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy/codex")
+	includeSelf := fs.Bool("include-self", false, "with --reload, include caller's own block/pane if running agy/codex/grok")
 	promptFlag := fs.String("prompt", mux.DefaultContinuationPrompt, "continuation prompt sent after --reload resume")
 	noPrompt := fs.Bool("no-prompt", false, "skip sending continuation prompt after --reload resume")
 	timeoutFlag := fs.Duration("timeout", 0, "per-pane timeout override for --reload")
@@ -190,6 +190,15 @@ func (a *App) executeBest(ctx context.Context, g GlobalFlags, opts bestCommandOp
 	reg, err := a.Vault.LoadRegistry()
 	if err != nil {
 		return a.fail(g, 1, err)
+	}
+	if !opts.DryRun && a.Registry != nil {
+		if opts.Provider != "" && !opts.AllProviders {
+			if ps, perr := a.selectedProviders(opts.Provider); perr == nil {
+				reg = a.autoAdoptLiveProviders(ctx, reg, ps)
+			}
+		} else {
+			reg = a.autoAdoptLiveProviders(ctx, reg, a.Registry.All())
+		}
 	}
 
 	rankOpts := rank.Options{
@@ -496,7 +505,7 @@ func (a *App) switchBestCandidate(
 	out.Result = &swResCopy
 
 	reloadReq := opts.ReloadReq
-	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex") && a.Settings.AutoReload && (swRes.Switched || opts.SwitchOpts.Force) {
+	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex" || res.Provider == "grok") && a.Settings.AutoReload && (swRes.Switched || opts.SwitchOpts.Force) {
 		reloadReq = &reloadRequest{
 			Provider: res.Provider,
 			MuxKind:  "auto",
@@ -505,9 +514,9 @@ func (a *App) switchBestCandidate(
 	}
 
 	printedSwitch := false
-	// Mirror `subhop use`: on interactive TTY switches for agy/codex without explicit --reload
+	// Mirror `subhop use`: on interactive TTY switches for agy/codex/grok without explicit --reload
 	// or auto_reload, probe live quota-stalled panes and offer inline [Y/n] reload.
-	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex") && (swRes.Switched || opts.SwitchOpts.Force) &&
+	if reloadReq == nil && (res.Provider == "agy" || res.Provider == "codex" || res.Provider == "grok") && (swRes.Switched || opts.SwitchOpts.Force) &&
 		!g.JSON && !g.Quiet && a.IsTTY() {
 		if n := a.probeReloadablePanes(ctx, res.Provider); n > 0 {
 			a.printSwitchResultText(g, res.Best.Record, swRes, opts.SwitchOpts, true)

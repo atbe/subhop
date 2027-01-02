@@ -1,6 +1,6 @@
 # Architecture: `subhop`
 
-`subhop` is a single, zero-dependency Go 1.24 static binary for managing multiple accounts across AI coding CLIs (`claude` and `agy`, extensible to `codex` and future providers).
+`subhop` is a single, zero-dependency Go 1.24 static binary for managing multiple accounts across AI coding CLIs (`claude`, `agy`, `codex`, and `grok`).
 
 Design goals:
 - **Zero external Go dependencies**: Go 1.24 stdlib only (`CGO_ENABLED=0`, using `os.Root`, `crypto/pbkdf2`, `crypto/aes`, `crypto/cipher`), trivial cross-compilation (`linux`/`darwin`/`windows` x `amd64`/`arm64`).
@@ -33,6 +33,8 @@ subhop/
     ├── provider/                     # Provider interface, normalized quota model, lease-based usage cache, rotate
     ├── claude/                       # Claude Code provider (files, macOS Keychain, locks, usage, run, login)
     ├── agy/                          # Antigravity provider (files, OS keyring, install IDs, GCP PayGo, usage, login)
+    ├── codex/                        # OpenAI Codex provider (CODEX_HOME auth.json, OAuth refresh, usage, run, login)
+    ├── grok/                         # Grok CLI provider (GROK_HOME auth.json, xAI OIDC + unified session, usage, run, login)
     └── cli/                          # Subcommands, interactive TTY picker, JSON output, doctor, completions, upgrade
 ```
 
@@ -46,7 +48,9 @@ main
       ├── internal/store    (imports config, lock)
       ├── internal/provider (imports config, lock, store)
       ├── internal/claude   (imports config, lock, store, provider)
-      └── internal/agy      (imports config, lock, store, provider)
+      ├── internal/agy      (imports config, lock, store, provider)
+      ├── internal/codex    (imports config, lock, store, provider)
+      └── internal/grok     (imports config, lock, store, provider)
 ```
 
 No sibling imports between `internal/claude` and `internal/agy`. Lower layers (`config`, `lock`, `store`, `provider`) never import `cli` or concrete providers. Every provider includes a compile-time interface assertion: `var _ provider.Provider = (*Provider)(nil)`.

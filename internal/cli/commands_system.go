@@ -1130,10 +1130,10 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 		switch v {
 		case "", "none", "unset":
 			s.DefaultProvider = ""
-		case "claude", "agy", "codex":
+		case "claude", "agy", "codex", "grok":
 			s.DefaultProvider = v
 		default:
-			return fmt.Errorf("invalid default_provider %q (expected claude, agy, codex, or none)", rawVal)
+			return fmt.Errorf("invalid default_provider %q (expected claude, agy, codex, grok, or none)", rawVal)
 		}
 	case "default_strategy":
 		v := strings.ToLower(val)
@@ -1160,10 +1160,10 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 		switch v {
 		case "", "none", "unset", "default":
 			s.TUITab = ""
-		case "all", "claude", "agy", "codex":
+		case "all", "claude", "agy", "codex", "grok":
 			s.TUITab = v
 		default:
-			return fmt.Errorf("invalid tui_tab %q (expected all, claude, agy, codex, or default)", rawVal)
+			return fmt.Errorf("invalid tui_tab %q (expected all, claude, agy, codex, grok, or default)", rawVal)
 		}
 	case "tui_sort":
 		v := strings.ToLower(val)
@@ -1265,10 +1265,10 @@ func applyConfigValue(s *config.Settings, key, rawVal string) error {
 		for _, part := range strings.Split(v, ",") {
 			p := strings.TrimSpace(part)
 			switch p {
-			case "claude", "agy", "codex":
+			case "claude", "agy", "codex", "grok":
 				cleaned = append(cleaned, p)
 			default:
-				return fmt.Errorf("invalid auto_providers entry %q (expected claude, agy, codex, or all)", p)
+				return fmt.Errorf("invalid auto_providers entry %q (expected claude, agy, codex, grok, or all)", p)
 			}
 		}
 		s.AutoProviders = strings.Join(cleaned, ",")
@@ -1616,8 +1616,8 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("export")
 	outFlag := fs.String("out", "", "output path for encrypted archive")
 	outShort := fs.String("o", "", "output path for encrypted archive")
-	provFlag := fs.String("provider", "", "export only accounts for one provider (claude|agy|codex)")
-	provShort := fs.String("p", "", "export only accounts for one provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "export only accounts for one provider (claude|agy|codex|grok)")
+	provShort := fs.String("p", "", "export only accounts for one provider (claude|agy|codex|grok)")
 	passFile := fs.String("passphrase-file", "", "read passphrase from regular file")
 	passStdin := fs.Bool("passphrase-stdin", false, "read passphrase from stdin")
 	jsonOut := fs.Bool("json", g.JSON, "output JSON")
@@ -1673,6 +1673,9 @@ func (a *App) cmdExport(ctx context.Context, g GlobalFlags, args []string) int {
 	if res.Providers["codex"] > 0 {
 		warnings = append(warnings, fmt.Sprintf("archive includes %d Codex account(s): OpenAI OAuth refresh tokens are single-use and must not be active on multiple machines simultaneously", res.Providers["codex"]))
 	}
+	if res.Providers["grok"] > 0 {
+		warnings = append(warnings, fmt.Sprintf("archive includes %d Grok account(s): xAI/Grok OAuth refresh tokens may rotate on refresh and should not be active on multiple machines simultaneously", res.Providers["grok"]))
+	}
 	if g.JSON {
 		out := map[string]any{
 			"ok":        true,
@@ -1702,8 +1705,8 @@ func (a *App) cmdImport(ctx context.Context, g GlobalFlags, args []string) int {
 	fs := a.newFlagSet("import")
 	inFlag := fs.String("in", "", "input path of encrypted archive")
 	inShort := fs.String("i", "", "input path of encrypted archive")
-	provFlag := fs.String("provider", "", "import only accounts for one provider (claude|agy|codex)")
-	provShort := fs.String("p", "", "import only accounts for one provider (claude|agy|codex)")
+	provFlag := fs.String("provider", "", "import only accounts for one provider (claude|agy|codex|grok)")
+	provShort := fs.String("p", "", "import only accounts for one provider (claude|agy|codex|grok)")
 	purge := fs.Bool("purge", false, "replace existing vault accounts (scoped to --provider when set) with imported archive")
 	yes := fs.Bool("yes", false, "confirm destructive --purge without prompting")
 	yesShort := fs.Bool("y", false, "confirm destructive --purge without prompting")

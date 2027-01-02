@@ -224,6 +224,8 @@ func shortGroupLabel(label string) string {
 		return "Fbl"
 	case "codex":
 		return "Cdx"
+	case "grok":
+		return "Grk"
 	default:
 		return truncateDisplayWidth(sanitizeSingleLine(label), 4)
 	}
@@ -237,6 +239,8 @@ func shortProviderCode(prov string) string {
 		return "agy"
 	case "codex":
 		return "cdx"
+	case "grok":
+		return "grk"
 	default:
 		return truncateDisplayWidth(sanitizeSingleLine(prov), 3)
 	}
@@ -254,6 +258,8 @@ func renderShortProviderTag(prov string, disabled bool, p palette) string {
 		return p.cyan + p.bold + code + p.reset
 	case "codex":
 		return p.green + p.bold + code + p.reset
+	case "grok":
+		return p.amber + p.bold + code + p.reset
 	default:
 		return p.bold + code + p.reset
 	}

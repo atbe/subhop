@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-    <img alt="subhop: live-quota, crash-safe account switching for Claude Code, Antigravity, and Codex" src="docs/assets/banner-dark.svg" width="840" />
+    <img alt="subhop: live-quota, crash-safe account switching for Claude Code, Antigravity, Codex, and Grok" src="docs/assets/banner-dark.svg" width="840" />
   </picture>
 </p>
 
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>Hop between Claude Code, Antigravity, and OpenAI Codex accounts in one keypress.</strong><br/>
+  <strong>Hop between Claude Code, Antigravity, OpenAI Codex, and Grok CLI accounts in one keypress.</strong><br/>
   Live remaining-quota bars, burn-rate pace cues, 0ms prompt statusline, TLA+ verified crash recovery, and zero Go dependencies.
 </p>
 
@@ -53,11 +53,11 @@ Every tagged release publishes SHA-256 checksums, an SPDX 2.3 SBOM, and GitHub S
 ## Quickstart
 
 ```sh
-# 1. Adopt active Claude Code, Antigravity, and Codex logins, warm quotas, and audit health
+# 1. Adopt active Claude Code, Antigravity, Codex, and Grok logins, warm quotas, and audit health
 subhop init
 subhop doctor --fix
 
-# 2. Open the interactive 3-provider TUI (arrows, / filter, s sort, v view, b best, Enter switch)
+# 2. Open the interactive 4-provider TUI (arrows, / filter, s sort, v view, b best, Enter switch)
 subhop
 
 # 3. Switch to the healthiest account in one command (or across every multi-account provider)
@@ -73,7 +73,7 @@ subhop run claude work -- -p "Review this diff"
 subhop watch
 subhop statusline --format compact
 
-# 6. Reload running agy/codex multiplexer panes (rex/tmux) with conversation-ID preservation
+# 6. Reload running agy/codex/grok multiplexer panes (rex/tmux) with conversation-ID preservation
 subhop reload --session work --dry-run
 ```
 
@@ -89,7 +89,7 @@ Inside the interactive TUI (`subhop`, `subhop use`, or `subhop watch`):
 - `r` : refresh live quotas asynchronously (strictly honoring active HTTP 429 backoffs)
 - `R` : reload quota-stalled `rex`/`tmux` panes inline while showing live session badges (plus a tappable `[Reload]` pill when stalled panes exist)
 - `?` : open the interactive Actions & Shortcuts overlay (tappable full-width action rows and shortcut legend)
-- `Tab` (`←` / `→`): filter `All` / `Claude` / `Antigravity` / `Codex`; `1`-`9` jumps to a slot; `Enter` switches; `q` / `Esc` exits
+- `Tab` (`←` / `→`): filter `All` / `Claude` / `Antigravity` / `Codex` / `Grok`; `1`-`9` jumps to a slot; `Enter` switches; `q` / `Esc` exits
 - Mouse & touch (SGR 1006 / X10): click or tap top provider tabs, `[sort:...]`, `[view:...]`, account rows or 2-column bento cards (selects without accidental switching), scroll wheel to move selection, empty-state `[Clear filter]` / `[Show All]`, or keycap footer actions (`[↑]` `[↓]`, `Enter switch`, `b best`, `v view`, `/ filter`, `r refresh`, `? more`, `q quit` with press-and-release drag-off cancel); set `SUBHOP_NO_MOUSE=1` to disable mouse capture
 
 ---
@@ -100,9 +100,10 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 
 `subhop` treats account switching like a crash-recoverable transaction:
 - **Lock-ordered atomic swaps**: Cooperates with Claude Code's native `proper-lockfile` lock triad, classifies outgoing credentials before saving (never overwriting a healthy backup with a wiped or foreign session), writes via `temp + fsync + rename`, and journals every live surface for automatic rollback.
-- **Unified 3-provider quotas & pace**: Reports **% remaining** uniformly across Claude Code, Antigravity (Gemini + Claude/GPT `5h`/`7d`), and OpenAI Codex (`5h`/`7d`), with exact local reset times (`resets in 2h 41m (Dec 8 18:10 PST)`) and burn-rate pace cues (`fast ~1h40m left`, `surplus`).
+- **Unified 4-provider quotas & pace**: Reports **% remaining** uniformly across Claude Code, Antigravity (Gemini + Claude/GPT `5h`/`7d`), OpenAI Codex (`5h`/`7d`), and Grok CLI (billing cycle), with exact local reset times (`resets in 2h 41m (Dec 8 18:10 PST)`) and burn-rate pace cues (`fast ~1h40m left`, `surplus`).
+- **Automatic live adoption**: On first run (`status`, `list`, `usage`, `use`, `best`, `watch`, or `auto tick`), any provider with zero saved vault slots and an authenticated live CLI login is adopted automatically without a manual `subhop add`.
 - **Single-use refresh protection**: Records a durable refresh intent before consuming a single-use grant and reconciles rollback generations (`max(backupGen, journalGen)`) so recovery never reinstalls a spent token.
-- **Zero-restart Claude hot-swap & isolated parallel runs**: Commits `.credentials.json` first and `~/.claude.json` second with advancing mtime + `profileFetchedAt` so running `claude` sessions adopt switches automatically. `subhop run` isolates `claude` (`CLAUDE_CONFIG_DIR`), `agy` (`<DataDir>/sessions/agy-profiles/<id>/`), and `codex` (`CODEX_HOME`), supporting `--best` slot selection and `--follow-active` handoff.
+- **Zero-restart Claude hot-swap & isolated parallel runs**: Commits `.credentials.json` first and `~/.claude.json` second with advancing mtime + `profileFetchedAt` so running `claude` sessions adopt switches automatically. `subhop run` isolates `claude` (`CLAUDE_CONFIG_DIR`), `agy` (`<DataDir>/sessions/agy-profiles/<id>/`), `codex` (`CODEX_HOME`), and `grok` (`GROK_HOME`), supporting `--best` slot selection and `--follow-active` handoff.
 - **Encrypted vault, zero hardcoded secrets**: Encrypts snapshots at rest with `AES-256-GCM` (`subhop-enc:v1:`, `0700`/`0600`), anchors reads with Go 1.24 `os.Root` (`O_NOFOLLOW`), discovers Antigravity OAuth client metadata from the local `agy` binary at runtime, and isolates per-account HTTP/TLS transports.
 
 ---
@@ -130,8 +131,8 @@ Copying dotfiles by hand breaks as soon as two terminals run at once: single-use
 | `auto` | Automatic limit detection and failover with cooldown, hysteresis, rate cap, and optional user timer (`status`, `tick`, `run`, `on`, `off`, `install`, `uninstall`) |
 | `statusline` | 0ms strictly cache-only status bar snippet (`--format compact\|short\|json`, `--warn-pct`, `--max-age`, `--no-color`) |
 | `watch` | Persistent alt-screen live quota dashboard (`/`, `s`, `v`, `b`, `a`, `d`, `r`, `R`, `--layout`, `--auto`, live pane badges) |
-| `reload` | Reload live `agy` or `codex` panes in `rex`/`tmux` with conversation-ID & startup-flag preservation (`--provider`, `--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
-| `run` | Launch an isolated parallel `claude`, `agy`, or `codex` session (`--best`, `--follow-active`, `--cross-account-resume`, `--resume <id>`) |
+| `reload` | Reload live `agy`, `codex`, or `grok` panes in `rex`/`tmux` with conversation-ID & startup-flag preservation (`--provider`, `--dry-run`, `--session`, `--prompt`, `--no-prompt`) |
+| `run` | Launch an isolated parallel `claude`, `agy`, `codex`, or `grok` session (`--best`, `--follow-active`, `--cross-account-resume`, `--resume <id>`) |
 | `add` / `login` | Adopt the live CLI account or run an isolated login (`--provider`, `--alias`, `--activate`) |
 | `usage` / `rotate` | Inspect normalized remaining % (`--refresh`) or rotate via the shared ranking engine (`--family`, `--dry-run`) |
 | `alias` / `disable` / `enable` / `priority` / `remove` | Manage aliases, disable/enable accounts for auto-selection, set priority tiers (`0`-`1000`), or remove vault slots |
